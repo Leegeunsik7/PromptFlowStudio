@@ -175,6 +175,61 @@ public class PlutoVideoLearningMemoryTests : IDisposable
         Assert.Contains("PlutoLearn.RecordPositiveOutcome(", ws, StringComparison.Ordinal);
     }
 
+    // ── ✍️ Step 2.1 — 👎 1줄 메모 → 표적 회피 규칙 ──
+
+    [Fact]
+    public void CustomNote_BecomesTargetedAvoidRule_AppliedToSimilarPromptsOnly_AndPersists()
+    {
+        var mem = new PlutoVideoLearningMemoryService(MemPath);
+        var r = mem.RecordFailureAndGetRefinement(Toddler, PlutoFeedbackReason.BodyMotionDistortion, customNote: "손에 공이 2개 생김");
+
+        var note = Assert.Single(mem.Snapshot(), x => x.Reason == PlutoVideoLearningMemoryService.NoteReasonLabel);
+        Assert.Equal("손에 공이 2개 생김", note.CustomNote);
+        Assert.Contains("malformed hands", note.NegativeTerms);
+        Assert.Contains("duplicated objects", note.NegativeTerms);
+        Assert.Contains("손에 공이 2개 생김", note.NegativeTerms);
+        Assert.Contains("duplicated objects", r.MergedNegative, StringComparison.Ordinal);   // 즉시 보완 레시피에 반영
+
+        var similar = mem.GetLearnedGuidanceForPrompt(ToddlerSimilar);
+        Assert.Contains(note.Id, similar.RuleIds);
+        Assert.DoesNotContain(note.Id, mem.GetLearnedGuidanceForPrompt(Unrelated).RuleIds);
+
+        // 같은 메모 재입력 → 신규 규칙 없이 강화 · 재시작 후 유지
+        mem.RecordFailureAndGetRefinement(Toddler, PlutoFeedbackReason.BodyMotionDistortion, customNote: "  손에 공이 2개 생김 ");
+        var reloaded = new PlutoVideoLearningMemoryService(MemPath);
+        var again = Assert.Single(reloaded.Snapshot(), x => x.Reason == PlutoVideoLearningMemoryService.NoteReasonLabel);
+        Assert.Equal(2, again.Hits);
+        Assert.Equal("손에 공이 2개 생김", again.CustomNote);
+    }
+
+    [Fact]
+    public void CustomNote_IsSanitized_LengthCapped_AndBlankNoteAddsNoRule()
+    {
+        Assert.Null(PlutoVideoLearningMemoryService.SanitizeFeedbackNote(null));
+        Assert.Null(PlutoVideoLearningMemoryService.SanitizeFeedbackNote(" \r\n\t "));
+        Assert.Null(PlutoVideoLearningMemoryService.SanitizeFeedbackNote("<>{}`\"\\"));
+        var injected = PlutoVideoLearningMemoryService.SanitizeFeedbackNote("배경이\r\n너무   밝음 <b>{x}</b>")!;
+        Assert.Equal("배경이 너무 밝음 bx/b", injected);
+        Assert.Equal(-1, injected.IndexOfAny(new[] { '<', '>', '{', '}', '\r', '\n' }));
+        var clean = PlutoVideoLearningMemoryService.SanitizeFeedbackNote("배경이\n너무\t밝음");
+        Assert.Equal("배경이 너무 밝음", clean);
+        var longNote = PlutoVideoLearningMemoryService.SanitizeFeedbackNote(new string('가', 500));
+        Assert.Equal(PlutoVideoLearningMemoryService.MaxFeedbackNoteChars, longNote!.Length);
+        var emoji = PlutoVideoLearningMemoryService.SanitizeFeedbackNote(new string('a', PlutoVideoLearningMemoryService.MaxFeedbackNoteChars - 1) + "😀😀");
+        Assert.False(char.IsHighSurrogate(emoji![^1]));   // 서러게이트 쌍 중간 절단 금지
+
+        var (anchor, neg) = PlutoVideoLearningMemoryService.AvoidanceForNote("배경이 너무 밝음");
+        Assert.Contains("overexposed", neg);
+        Assert.Contains("distracting cluttered background", neg);
+        Assert.Contains("overexposed", anchor, StringComparison.Ordinal);
+
+        var mem = new PlutoVideoLearningMemoryService(MemPath);
+        var before = mem.LearnedRuleCount;
+        mem.RecordFailureAndGetRefinement(Toddler, PlutoFeedbackReason.LightingReadability, customNote: "   ");
+        Assert.Equal(before + 1, mem.LearnedRuleCount);   // 사유 규칙만(메모 규칙 없음)
+        Assert.DoesNotContain(mem.Snapshot(), x => x.Reason == PlutoVideoLearningMemoryService.NoteReasonLabel);
+    }
+
     [Fact]
     public void DiParity_MainFormAndMauiProgram_RegisterLearningMemory()
     {

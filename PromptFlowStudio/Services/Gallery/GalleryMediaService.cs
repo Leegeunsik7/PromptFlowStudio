@@ -743,6 +743,8 @@ public sealed class GalleryMediaService
                             if (qcDiag is not null) qc = GalleryQcStatus.Degraded;
                             else if (Str(md, MetaKeyQcSelfHealed) == "true") { qc = GalleryQcStatus.SelfHealed; qcDiag = Str(md, MetaKeyQcDiagnosis) is { Length: > 0 } dq ? dq : null; }
                         }
+                        // 🛡️ 5초 단일 생성 사이드카는 원문을 항상 기록 — 명시적 wasRefined:false 는 '원문 그대로 렌더'(앵커·표정 구문만 붙은 최종 프롬프트를 보정본으로 오표시 방지)
+                        if (r.TryGetProperty("wasRefined", out var wr) && wr.ValueKind == JsonValueKind.False) rawPrompt = null;
                         if (r.TryGetProperty("createdAt", out var c) && c.ValueKind == JsonValueKind.String && c.TryGetDateTime(out var cv)) created = cv;
                     }
                 }

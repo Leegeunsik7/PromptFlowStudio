@@ -618,7 +618,61 @@ public sealed class GeminiPromptService : PromptFlowStudio.Services.Pluto.IPluto
         return "16:9";
     }
 
-    /// <summary>generateContent 이미지 요청 페이로드(IMAGE 모달리티 · 비율 고정).</summary>
+    private static readonly string[] SeedLightingCues =
+    {
+        "golden hour", "blue hour", "sunset", "sunrise", "dusk", "dawn", "night", "neon", "moonlight", "candlelight", "backlit", "rim light",
+        "soft lighting", "soft light", "warm lighting", "warm light", "cool light", "high key", "low key", "moody", "overcast", "bright daylight",
+        "daylight", "studio lighting", "cinematic lighting", "volumetric", "foggy", "misty", "pastel", "film grain", "noir", "dramatic lighting",
+    };
+
+    private static readonly string[] SeedFramingCues =
+    {
+        "extreme close-up", "medium close-up", "close-up", "closeup", "medium shot", "wide shot", "full shot", "establishing shot", "aerial",
+        "drone", "bird's-eye", "overhead", "top-down", "low angle", "high angle", "eye level", "over-the-shoulder", "pov", "first-person",
+        "dutch angle", "macro", "shallow depth of field", "bokeh", "symmetrical", "centered",
+    };
+
+    /// <summary>화면비 → 첫 프레임 구도 지시(세로 9:16 = 중앙 세로 구도 · 1:1 = 중앙 정사각 · 그 외 가로 와이드).</summary>
+    internal static string SeedFramingForAspect(string aspectRatio) => aspectRatio switch
+    {
+        "9:16" => "vertical portrait composition with the main subject centered and full headroom, nothing important cut off at the sides",
+        "1:1" => "square centered composition with balanced margins",
+        _ => "wide horizontal cinematic composition with the subject placed on the rule of thirds",
+    };
+
+    /// <summary>
+    /// 🎯 시드-영상 톤 정렬 — 영상 프롬프트의 조명/구도 키워드를 추출해 첫 프레임 지시에 명시(시드 이미지가 영상과 다른 조명·구도로 뽑혀 I2V 첫 프레임이 튀는 문제 방지).
+    /// 키워드 없음 → 빈 문자열(대소문자 무시 · 중복 제거 · 각 최대 4).
+    /// </summary>
+    internal static string ExtractSeedToneCues(string? prompt)
+    {
+        if (string.IsNullOrWhiteSpace(prompt)) return "";
+        var lower = prompt.ToLowerInvariant();
+        var sb = new StringBuilder(160);
+        AppendCues(sb, "lighting and color mood: ", SeedLightingCues, lower);
+        AppendCues(sb, "camera framing: ", SeedFramingCues, lower);
+        return sb.ToString();
+    }
+
+    private static void AppendCues(StringBuilder sb, string label, string[] cues, string lower)
+    {
+        var picked = new List<string>(4);
+        foreach (var c in cues)
+        {
+            if (!lower.Contains(c, StringComparison.Ordinal)) continue;
+            var covered = false;   // "close-up" ⊂ "extreme close-up" · "soft light" ⊂ "soft lighting" 등 부분 중복 제거
+            for (var i = 0; i < picked.Count && !covered; i++)
+                covered = picked[i].Contains(c, StringComparison.Ordinal) || c.Contains(picked[i], StringComparison.Ordinal);
+            if (covered) continue;
+            picked.Add(c);
+            if (picked.Count >= 4) break;
+        }
+        if (picked.Count == 0) return;
+        if (sb.Length > 0) sb.Append("; ");
+        sb.Append(label).Append(string.Join(", ", picked));
+    }
+
+    /// <summary>generateContent 이미지 요청 페이로드(IMAGE 모달리티 · 비율 고정 · 화면비 구도 · 영상 톤 정렬).</summary>
     internal static string BuildFirstFrameImagePayload(string prompt, string aspectRatio) => new JsonObject
     {
         ["contents"] = new JsonArray(new JsonObject
@@ -627,7 +681,9 @@ public sealed class GeminiPromptService : PromptFlowStudio.Services.Pluto.IPluto
             ["parts"] = new JsonArray(new JsonObject
             {
                 ["text"] = "Generate ONE photorealistic still image that will be used as the very first frame of a short video. "
-                         + "Aspect ratio " + aspectRatio + ". No text, captions, watermarks or borders. Scene: " + prompt,
+                         + "Aspect ratio " + aspectRatio + ", " + SeedFramingForAspect(aspectRatio) + ". No text, captions, watermarks or borders. "
+                         + (ExtractSeedToneCues(prompt) is { Length: > 0 } tone ? "Match the video's look exactly — " + tone + ". " : "")
+                         + "Scene: " + prompt,
             }),
         }),
         ["generationConfig"] = new JsonObject

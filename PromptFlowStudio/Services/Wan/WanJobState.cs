@@ -62,9 +62,16 @@ public sealed class WanJobState : IProgress<WanProgress>, IProgress<double>
     /// 새 생성 작업 시작(진행 중이면 무시). 원격 생성 완료 후 자동으로 로컬 다운로드까지 진행한다.
     ///   호출부(컴포넌트)는 fire-and-forget(<c>_ = StartAsync(req)</c>)로 부르고 진행은 <see cref="OnChange"/>로 받는다.
     /// </summary>
-    public async Task StartAsync(WanVideoRequest request)
+    public Task StartAsync(WanVideoRequest request) => StartAsync(request, null);
+
+    /// <summary>
+    /// 사이드카 확장 메타(원문/보정본 · 모델 계열) 동반 시작 — 완료 시 <see cref="CompletedRenderMeta"/> 가 QC 결과를 합쳐 돌려준다.
+    /// </summary>
+    public async Task StartAsync(WanVideoRequest request, PromptFlowStudio.Services.Gallery.SingleRenderMeta? renderMeta)
     {
         if (IsBusy) return;
+        ClearQc();   // 🩺 새 작업 — 이전 작업의 QC 배지가 즉시 실패(키 없음) 경로에서도 남지 않도록 먼저 정리
+        RenderMeta = renderMeta;
         if (!_wan.Enabled) { Fail("Wan API 키가 구성되지 않았습니다 — 관리자 설정 › 영상(Wan) 에서 키를 등록하세요."); return; }
 
         _cts?.Dispose();
@@ -74,7 +81,6 @@ public sealed class WanJobState : IProgress<WanProgress>, IProgress<double>
         LastPrompt = request.Prompt;
         VideoUrl = null; LocalPath = null; RemoteUrl = null; IsLocal = false;
         Error = null; TaskId = null; Percent = 0; Elapsed = TimeSpan.Zero;
-        QcSelfHealed = false; QcDegraded = false; QcDiagnosis = null;
         SetPhase(WanJobPhase.Submitting, "생성 요청 제출 중…");
 
         try
@@ -107,6 +113,7 @@ public sealed class WanJobState : IProgress<WanProgress>, IProgress<double>
                 {
                     // 🩺 렌더 후 QC — Completed 방송 전(결함 클립에 메타·Foley·정합성 측정이 붙지 않도록) · 최대 1회 안정화 재시도
                     var report = await RunQcAsync(dl.LocalPath, ct).ConfigureAwait(false);
+                    if (report is { Checked: true }) QcChecked = true;
                     if (report is { Checked: true, IsSevere: true })
                     {
                         RecordQcLearning(request.Prompt, report.SummaryKo);
@@ -160,6 +167,22 @@ public sealed class WanJobState : IProgress<WanProgress>, IProgress<double>
     public bool QcDegraded { get; private set; }
     /// <summary>QC 진단 요약(재시도 사유 또는 최종 경고) · 없으면 null.</summary>
     public string? QcDiagnosis { get; private set; }
+    /// <summary>이번 작업에서 QC 가 실제 판정을 냈는지(생략/분석 실패 = false).</summary>
+    public bool QcChecked { get; private set; }
+
+    /// <summary>시작 시 전달된 사이드카 확장 메타(원문/보정본 · 모델 계열) · 없으면 null.</summary>
+    public PromptFlowStudio.Services.Gallery.SingleRenderMeta? RenderMeta { get; private set; }
+
+    /// <summary>
+    /// 완료 클립용 사이드카 메타 — 시작 메타 + 이번 작업 QC 결과(QC 판정 · 자가 치유 · 경고 · 진단). 시작 메타가 없으면 null.
+    /// </summary>
+    public PromptFlowStudio.Services.Gallery.SingleRenderMeta? CompletedRenderMeta()
+        => RenderMeta is { } m ? m with { QcChecked = QcChecked, QcSelfHealed = QcSelfHealed, QcDegraded = QcDegraded, QcDiagnosis = QcDiagnosis } : null;
+
+    private void ClearQc()
+    {
+        QcSelfHealed = false; QcDegraded = false; QcDiagnosis = null; QcChecked = false;
+    }
 
     /// <summary>🧠 자기학습 메모리 — 설정 시 QC 결함을 회피 규칙으로 기록(null = 기록 생략).</summary>
     public PromptFlowStudio.Services.AI.PlutoVideoLearningMemoryService? LearningMemory { get; set; }
@@ -227,6 +250,8 @@ public sealed class WanJobState : IProgress<WanProgress>, IProgress<double>
         Phase = WanJobPhase.Idle; Percent = 0; StatusText = "대기 중";
         VideoUrl = null; LocalPath = null; RemoteUrl = null; IsLocal = false;
         Error = null; TaskId = null; Elapsed = TimeSpan.Zero;
+        ClearQc();   // 🩺 초기 화면 복귀 시 이전 클립의 'QC 자가 치유됨/경고' 배지 잔존 방지
+        RenderMeta = null;
         OnChange?.Invoke();
     }
 

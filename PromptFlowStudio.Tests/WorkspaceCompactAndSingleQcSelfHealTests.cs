@@ -178,6 +178,153 @@ public class WorkspaceCompactAndSingleQcSelfHealTests : IDisposable
         Assert.Equal(2, PlutoConflictMergeService.MergeableCompanions.Count);
     }
 
+    // ── Step 2.1 — 5초 단일 생성 원문/보정본 메타 · QC 잔존 배지 · 시드 톤 정렬 ──
+
+    private const string Refined = "a toddler runs across the park chasing soap bubbles, golden hour, soft lighting, close-up, steady camera";
+
+    private static string WriteSidecar(string path, PromptFlowStudio.Services.Gallery.SingleRenderMeta? meta, string? prompt = Refined)
+    {
+        File.WriteAllBytes(path, new byte[4096]);
+        Assert.True(PromptFlowStudio.Services.Gallery.WorkspaceRehydration.WriteIfMissing(path, prompt, VideoDurationMode.Sec5_Single, meta?.WorkspaceSize ?? "1280*720", meta?.Seed ?? 0, meta));
+        return File.ReadAllText(PromptFlowStudio.Services.Gallery.GalleryMediaService.MetaPathFor(path));
+    }
+
+    [Fact]
+    public async Task SingleRender_Sidecar_PersistsRawRefinedModelAndQc_AndGalleryShowsRefined()
+    {
+        var (state, _, _) = Make();
+        var probes = 0;
+        state.QualityProbe = (_, _) => Task.FromResult(++probes == 1 ? Frozen : Clean);
+        var start = new PromptFlowStudio.Services.Gallery.SingleRenderMeta(Prompt, Refined, true, "Wan26") { WorkspaceSize = "720*1280", Seed = 42 };
+        await state.StartAsync(new WanVideoRequest { Prompt = Refined, Size = "720*1280", Seed = 42 }, start);
+        Assert.Equal(WanJobPhase.Completed, state.Phase);
+
+        var meta = state.CompletedRenderMeta();
+        Assert.NotNull(meta);
+        Assert.True(meta!.QcChecked);
+        Assert.True(meta.QcSelfHealed);
+        Assert.Equal("selfHealed", meta.QcStatus);
+
+        var json = WriteSidecar(state.LocalPath!, meta);
+        using (var doc = System.Text.Json.JsonDocument.Parse(json))
+        {
+            var r = doc.RootElement;
+            Assert.Equal(Prompt, r.GetProperty("rawPrompt").GetString());
+            Assert.Equal(Refined, r.GetProperty("refinedPrompt").GetString());
+            Assert.True(r.GetProperty("wasRefined").GetBoolean());
+            Assert.Equal("Wan26", r.GetProperty("modelFamily").GetString());
+            Assert.Equal("selfHealed", r.GetProperty("qcStatus").GetString());
+            Assert.Equal("720x1280", r.GetProperty("resolution").GetString());
+            Assert.Equal(42, r.GetProperty("seed").GetInt64());
+            Assert.Equal(5, r.GetProperty("durationSec").GetInt32());
+        }
+
+        var item = new PromptFlowStudio.Services.Gallery.GalleryMediaService().ScanGalleryItems(_dir).Single(i => i.FilePath == state.LocalPath);
+        Assert.True(item.IsRefinedPrompt);   // 이전: 5초 단일 생성은 rawPrompt 누락 → '원문' 오표시
+        Assert.Equal(Prompt, item.RawPrompt);
+        Assert.Equal("Wan26", item.ModelFamily);
+        Assert.Equal(PromptFlowStudio.Services.Gallery.GalleryQcStatus.SelfHealed, item.QcStatus);
+    }
+
+    [Fact]
+    public void SingleRender_Sidecar_Unrefined_StaysOriginal_AndDegradedQcSurfaces()
+    {
+        // 앵커·표정 구문만 붙은 최종 프롬프트(≠ 원문)라도 wasRefined:false 면 갤러리는 '원문' 유지
+        var plain = WriteSidecar(Path.Combine(_dir, "plain.mp4"),
+            new PromptFlowStudio.Services.Gallery.SingleRenderMeta(Prompt, null, false, "Wan21") { QcChecked = true }, Prompt + ", same baby face");
+        Assert.Contains("\"wasRefined\":false", plain, StringComparison.Ordinal);
+        Assert.Contains("\"qcStatus\":\"passed\"", plain, StringComparison.Ordinal);
+        Assert.DoesNotContain(PromptFlowStudio.Services.Gallery.GalleryMediaService.MetaKeyRawPrompt, plain, StringComparison.Ordinal);
+
+        WriteSidecar(Path.Combine(_dir, "warn.mp4"),
+            new PromptFlowStudio.Services.Gallery.SingleRenderMeta(Prompt, Refined, true, "Wan26") { QcChecked = true, QcSelfHealed = true, QcDegraded = true, QcDiagnosis = "정지 화면" });
+        var items = new PromptFlowStudio.Services.Gallery.GalleryMediaService().ScanGalleryItems(_dir);
+        var p = items.Single(i => i.Title == "plain");
+        var w = items.Single(i => i.Title == "warn");
+        Assert.False(p.IsRefinedPrompt);
+        Assert.Null(p.RawPrompt);
+        Assert.Equal("Wan21", p.ModelFamily);
+        Assert.Equal(PromptFlowStudio.Services.Gallery.GalleryQcStatus.Degraded, w.QcStatus);
+        Assert.Equal("정지 화면", w.QcDiagnosis);
+
+        // 하위 호환 — 기존 5개 인자 오버로드는 확장 필드 없이 기록
+        var legacy = WriteSidecar(Path.Combine(_dir, "legacy.mp4"), null);
+        Assert.DoesNotContain("rawPrompt", legacy, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Reset_AndNewStart_ClearStaleQcBadge_AndRenderMeta()
+    {
+        var (state, _, _) = Make();
+        state.QualityProbe = (_, _) => Task.FromResult(Frozen);   // 재시도 후에도 결함 → Degraded
+        await state.StartAsync(new WanVideoRequest { Prompt = Prompt }, new PromptFlowStudio.Services.Gallery.SingleRenderMeta(Prompt, null, false, "Wan26"));
+        Assert.True(state.QcDegraded);
+        Assert.NotNull(state.RenderMeta);
+
+        state.Reset();
+        Assert.False(state.QcSelfHealed);
+        Assert.False(state.QcDegraded);
+        Assert.False(state.QcChecked);
+        Assert.Null(state.QcDiagnosis);
+        Assert.Null(state.RenderMeta);
+        Assert.Null(state.CompletedRenderMeta());
+
+        // 같은 인스턴스에서 새 작업이 즉시 실패(키 해제)해도 이전 QC 배지가 남지 않음
+        var wan = new ToggleWan();
+        var s2 = new WanJobState(wan, new FakeMedia(_dir), new WanEngineTests.FakeWanConfig()) { QualityProbe = (_, _) => Task.FromResult(Frozen) };
+        await s2.StartAsync(new WanVideoRequest { Prompt = Prompt });
+        Assert.True(s2.QcDegraded);
+        wan.On = false;
+        await s2.StartAsync(new WanVideoRequest { Prompt = Prompt }, new PromptFlowStudio.Services.Gallery.SingleRenderMeta(Prompt, null, false, null));
+        Assert.Equal(WanJobPhase.Failed, s2.Phase);
+        Assert.False(s2.QcDegraded);
+        Assert.False(s2.QcSelfHealed);
+        Assert.Null(s2.QcDiagnosis);
+    }
+
+    [Fact]
+    public void SeedPayload_AlignsLightingFramingAndAspect_WithVideoPrompt()
+    {
+        var cues = GeminiPromptService.ExtractSeedToneCues(Refined);
+        Assert.Contains("golden hour", cues, StringComparison.Ordinal);
+        Assert.Contains("soft lighting", cues, StringComparison.Ordinal);
+        Assert.DoesNotContain("soft light,", cues, StringComparison.Ordinal);   // 부분 중복 제거
+        Assert.Contains("camera framing: close-up", cues, StringComparison.Ordinal);
+        Assert.Equal("", GeminiPromptService.ExtractSeedToneCues("a red ball"));
+        Assert.Contains("medium close-up", GeminiPromptService.ExtractSeedToneCues("medium close-up of a chef"), StringComparison.Ordinal);
+
+        var vertical = GeminiPromptService.BuildFirstFrameImagePayload(Refined, "9:16");
+        Assert.Contains("vertical portrait composition", vertical, StringComparison.Ordinal);
+        Assert.Contains("Match the video", vertical, StringComparison.Ordinal);
+        Assert.Contains("golden hour", vertical, StringComparison.Ordinal);
+        Assert.DoesNotContain("Match the video", GeminiPromptService.BuildFirstFrameImagePayload("a red ball", "1:1"), StringComparison.Ordinal);
+        Assert.Contains("square centered composition", GeminiPromptService.BuildFirstFrameImagePayload("a red ball", "1:1"), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Workspace_WiresSingleRenderMeta_SeedAlignment_AndFeedbackNote()
+    {
+        var ws = WorkspaceSource();
+        Assert.Contains("_ = State.StartAsync(req, renderMeta);", ws, StringComparison.Ordinal);
+        Assert.Contains("var rm = State.CompletedRenderMeta();", ws, StringComparison.Ordinal);
+        Assert.Contains("PromptFlowStudio.Services.Render.VideoDurationMode.Sec5_Single,\n", ws.Replace("\r\n", "\n"), StringComparison.Ordinal);   // 렌더 중 모드 변경 무관
+        Assert.Contains("cut1Ref = await ResolveAutoAnchorAsync(emo.Prompt, cut1Ref);", ws, StringComparison.Ordinal);   // 시드 = 실제 렌더 프롬프트
+        Assert.Contains("data-pluto-feedback-note=\"1\"", ws, StringComparison.Ordinal);
+        Assert.Contains("customNote: note", ws, StringComparison.Ordinal);
+    }
+
+    private sealed class ToggleWan : IWanApiService
+    {
+        public bool On = true;
+        public bool Enabled => On;
+        public Task<WanSubmitResult> SubmitAsync(WanVideoRequest request, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<WanTaskResult> QueryAsync(string taskId, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<(bool Ok, string Message)> ValidateKeyAsync(string apiKey, string baseUrl, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<WanUploadResult> UploadImageAsync(string localImagePath, string? model = null, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<WanGenerationResult> GenerateAsync(WanVideoRequest request, IProgress<WanProgress>? progress = null, CancellationToken ct = default)
+            => Task.FromResult(new WanGenerationResult(true, WanTaskStatus.Succeeded, "https://example.invalid/t.mp4", "ok", "toggle" + Guid.NewGuid().ToString("N"), TimeSpan.FromSeconds(1)));
+    }
+
     // ── fakes ──
 
     private sealed class FakeWan : IWanApiService

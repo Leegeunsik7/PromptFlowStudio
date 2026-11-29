@@ -13,6 +13,26 @@ public sealed record WorkspaceRehydrationSnapshot(
     string AspectRatio, string WorkspaceSize, long Seed, bool HasMetadata);
 
 /// <summary>
+/// 🛡️ 5초 단일 생성 사이드카 확장 메타 — 원문/보정본 · 보정 여부 · 모델 계열 · 렌더 후 QC 결과.
+///   멀티 듀레이션 큐 경로(<c>rawPrompt</c> · <c>metadata["prompt.raw"]</c> · <c>QcSelfHealed</c>/<c>QcDegraded</c>)와 같은 키로 기록해 갤러리 '보정/원문' · QC 배지가 일치한다.
+/// </summary>
+public sealed record SingleRenderMeta(string? RawPrompt, string? RefinedPrompt, bool WasRefined, string? ModelFamily)
+{
+    /// <summary>렌더 후 QC 가 실제로 판정했는지(생략/실패 = false).</summary>
+    public bool QcChecked { get; init; }
+    public bool QcSelfHealed { get; init; }
+    public bool QcDegraded { get; init; }
+    public string? QcDiagnosis { get; init; }
+    /// <summary>시작 시점 요청 사이즈(<c>1280*720</c> 등) — 렌더 중 UI 화면비 변경과 무관하게 실제 클립 기준.</summary>
+    public string? WorkspaceSize { get; init; }
+    /// <summary>시작 시점 요청 시드(null = 서버 랜덤).</summary>
+    public long? Seed { get; init; }
+
+    /// <summary>degraded · selfHealed · passed · skipped.</summary>
+    public string QcStatus => QcDegraded ? "degraded" : QcSelfHealed ? "selfHealed" : QcChecked ? "passed" : "skipped";
+}
+
+/// <summary>
 /// [PromptFlowStudio] 최근 미디어 → 작업실 파라미터 역복원(Re-hydration).
 ///   ▸ 소스: 미디어 옆 <c>{이름}.meta.json</c>(<see cref="GalleryMediaService"/> 스키마) — <c>durationMode</c>/<c>cameraMotion</c>/<c>aspectRatio</c> 확장 필드 우선,
 ///     없으면 <c>durationSec</c> · 파일명(<c>_10s</c>/<c>_15s</c>/<c>ambient</c>) · 프롬프트 내 카메라 토큰 · 해상도로 추정.
@@ -148,6 +168,13 @@ public static class WorkspaceRehydration
 
     /// <summary>단일 생성 산출물 사이드카 1회 기록(갤러리 스키마 + 역복원 확장 필드). 이미 있으면 false · 실패 격리.</summary>
     public static bool WriteIfMissing(string mediaPath, string? prompt, VideoDurationMode mode, string? workspaceSize, long seed)
+        => WriteIfMissing(mediaPath, prompt, mode, workspaceSize, seed, null);
+
+    /// <summary>
+    /// 확장판 — <paramref name="extra"/> 지정 시 <c>rawPrompt</c> · <c>refinedPrompt</c> · <c>wasRefined</c> · <c>modelFamily</c> · <c>qcStatus</c> 와
+    /// 갤러리 호환 <c>metadata</c>(<c>prompt.raw</c>(보정 시) · <c>wan.family</c> · QC 키)를 함께 기록. 이미 있으면 false · 실패 격리.
+    /// </summary>
+    public static bool WriteIfMissing(string mediaPath, string? prompt, VideoDurationMode mode, string? workspaceSize, long seed, SingleRenderMeta? extra)
     {
         if (string.IsNullOrWhiteSpace(mediaPath)) return false;
         try
@@ -155,22 +182,44 @@ public static class WorkspaceRehydration
             var metaPath = GalleryMediaService.MetaPathFor(mediaPath);
             if (File.Exists(metaPath) || !File.Exists(mediaPath)) return false;
             var size = ResolveWorkspaceSize(workspaceSize, null);
-            var json = JsonSerializer.Serialize(new
+            var root = new System.Text.Json.Nodes.JsonObject
             {
-                title = Path.GetFileNameWithoutExtension(mediaPath),
-                prompt = prompt ?? "",
-                seed,
-                resolution = size.Replace('*', 'x'),
-                createdAt = DateTimeOffset.Now,
-                durationSec = SecondsOf(mode),
-                durationMode = mode.ToString(),
-                cameraMotion = ResolveCameraMotion(prompt),
-                aspectRatio = AspectOfSize(size),
-            });
-            File.WriteAllText(metaPath, json);
+                ["title"] = Path.GetFileNameWithoutExtension(mediaPath),
+                ["prompt"] = prompt ?? "",
+                ["seed"] = seed,
+                ["resolution"] = size.Replace('*', 'x'),
+                ["createdAt"] = DateTimeOffset.Now,
+                ["durationSec"] = SecondsOf(mode),
+                ["durationMode"] = mode.ToString(),
+                ["cameraMotion"] = ResolveCameraMotion(prompt),
+                ["aspectRatio"] = AspectOfSize(size),
+            };
+            if (extra is not null) AppendRenderMeta(root, prompt, extra);
+            File.WriteAllText(metaPath, root.ToJsonString());
             return true;
         }
         catch (Exception ex) { Program.Log("WorkspaceRehydration.Write", ex); return false; }
+    }
+
+    /// <summary>확장 메타 기록 — 원문은 항상 보존(<c>wasRefined</c> 로 보정 여부 명시) · 갤러리 메타 키 <c>prompt.raw</c> 는 보정 시에만.</summary>
+    private static void AppendRenderMeta(System.Text.Json.Nodes.JsonObject root, string? prompt, SingleRenderMeta extra)
+    {
+        var raw = (extra.RawPrompt ?? "").Trim();
+        if (raw.Length == 0) raw = (prompt ?? "").Trim();
+        var refined = (extra.RefinedPrompt ?? "").Trim();
+        root["rawPrompt"] = raw;
+        root["refinedPrompt"] = refined.Length > 0 ? refined : (prompt ?? "").Trim();
+        root["wasRefined"] = extra.WasRefined;
+        if (extra.ModelFamily is { Length: > 0 } fam) root["modelFamily"] = fam;
+        root["qcStatus"] = extra.QcStatus;
+        var md = new System.Text.Json.Nodes.JsonObject();
+        if (extra.WasRefined && raw.Length > 0) md[GalleryMediaService.MetaKeyRawPrompt] = raw;
+        if (extra.ModelFamily is { Length: > 0 } f2) md[GalleryMediaService.MetaKeyWanFamily] = f2;
+        if (extra.QcSelfHealed) md[GalleryMediaService.MetaKeyQcSelfHealed] = "true";
+        var diag = extra.QcDiagnosis is { Length: > 0 } dq ? dq : null;
+        if (diag is not null) md[GalleryMediaService.MetaKeyQcDiagnosis] = diag;
+        if (extra.QcDegraded) md[GalleryMediaService.MetaKeyQcDegraded] = diag ?? "QC 경고";
+        if (md.Count > 0) root["metadata"] = md;
     }
 
     private static string Str(JsonElement r, string name)

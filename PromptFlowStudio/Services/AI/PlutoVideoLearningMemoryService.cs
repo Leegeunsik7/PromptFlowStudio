@@ -34,6 +34,8 @@ public sealed class PlutoLearnedRule
     public List<string> NegativeTerms { get; set; } = new();
     /// <summary>👎 사유 라벨(avoid 전용).</summary>
     public string? Reason { get; set; }
+    /// <summary>👎 사용자 1줄 메모(정화 · 길이 상한 적용본 · avoid 메모 규칙 전용).</summary>
+    public string? CustomNote { get; set; }
     public bool AmbientOnly { get; set; }
     public double Weight { get; set; } = 1.0;
     public int Hits { get; set; }
@@ -242,13 +244,15 @@ public sealed class PlutoVideoLearningMemoryService
     /// 👎 어색함 + 사유 — 유사 프롬프트용 내구성 회피 규칙을 추가/강화하고, 즉시 강화된 보정 프롬프트(로컬 결정적)를 돌려준다.
     /// </summary>
     public PromptPreflightResult RecordFailureAndGetRefinement(string? rawPrompt, PlutoFeedbackReason reason, int targetDurationSeconds = 5,
-        string? aspectRatio = "16:9", bool isAmbientLoop = false, string? existingNegative = null)
+        string? aspectRatio = "16:9", bool isAmbientLoop = false, string? existingNegative = null, string? customNote = null)
     {
         var tokens = Tokenize(rawPrompt);
         var label = ReasonLabel(reason);
         var (anchor, neg) = AvoidanceFor(reason);
+        var note = SanitizeFeedbackNote(customNote);
         lock (_gate)
         {
+            if (note is not null) UpsertNoteRule(note, tokens);
             var rule = BestMatch("avoid", label, tokens, 1);
             if (rule is null)
             {
@@ -271,6 +275,86 @@ public sealed class PlutoVideoLearningMemoryService
         RaiseChanged();
         return PromptPreflightDirector.RefineLocal(rawPrompt, targetDurationSeconds, aspectRatio, isAmbientLoop, existingNegative,
             GetLearnedGuidanceForPrompt(rawPrompt, isAmbientLoop));
+    }
+
+    // ── ✍️ 👎 사용자 1줄 메모 → 표적 회피 규칙 ──
+    /// <summary>메모 규칙 사유 라벨.</summary>
+    public const string NoteReasonLabel = "사용자 메모";
+    /// <summary>메모 길이 상한(정화 후 · 초과분 절단).</summary>
+    public const int MaxFeedbackNoteChars = 80;
+
+    /// <summary>한국어/영어 메모 키워드 → 영문 회피 네거티브(Wan 네거티브는 영문이 가장 안정적).</summary>
+    private static readonly (string Key, string Negative)[] NoteNegativeMap =
+    {
+        ("손가락", "extra fingers"), ("손", "malformed hands"), ("hand", "malformed hands"), ("finger", "extra fingers"),
+        ("2개", "duplicated objects"), ("두 개", "duplicated objects"), ("중복", "duplicated objects"), ("복제", "duplicated objects"), ("duplicate", "duplicated objects"),
+        ("얼굴", "distorted face"), ("face", "distorted face"), ("눈동자", "asymmetric eyes"),
+        ("너무 밝", "overexposed"), ("밝", "blown-out highlights"), ("bright", "overexposed"), ("어둡", "underexposed"), ("dark", "underexposed"),
+        ("깜빡", "flickering light"), ("깜박", "flickering light"), ("flicker", "flickering light"),
+        ("흐림", "blurry"), ("흐릿", "blurry"), ("블러", "blurry"), ("blur", "blurry"),
+        ("글자", "garbled text"), ("텍스트", "garbled text"), ("자막", "garbled text"), ("text", "garbled text"),
+        ("배경", "distracting cluttered background"), ("background", "distracting cluttered background"),
+        ("튐", "jump cut"), ("점프", "jump cut"), ("흔들", "shaky camera"), ("shaky", "shaky camera"),
+        ("녹아", "melting objects"), ("뭉개","smeared details"), ("왜곡", "warped geometry"), ("다리", "extra limbs"), ("팔", "extra limbs"),
+    };
+
+    /// <summary>
+    /// 👎 1줄 메모 정화 — 제어문자/개행 → 공백 · 꺾쇠·중괄호·백틱 제거(프롬프트 주입 방지) · 공백 축약 · <see cref="MaxFeedbackNoteChars"/> 자 상한(서러게이트 쌍 보존). 비면 null.
+    /// </summary>
+    public static string? SanitizeFeedbackNote(string? note)
+    {
+        if (string.IsNullOrWhiteSpace(note)) return null;
+        var sb = new StringBuilder(Math.Min(note.Length, MaxFeedbackNoteChars + 8));
+        var space = false;
+        foreach (var ch in note)
+        {
+            if (char.IsControl(ch) || char.IsWhiteSpace(ch)) { space = sb.Length > 0; continue; }
+            if (ch is '<' or '>' or '{' or '}' or '`' or '"' or '\\') continue;
+            if (space) { sb.Append(' '); space = false; }
+            sb.Append(ch);
+            if (sb.Length >= MaxFeedbackNoteChars) break;
+        }
+        if (sb.Length > MaxFeedbackNoteChars) sb.Length = MaxFeedbackNoteChars;
+        if (sb.Length > 0 && char.IsHighSurrogate(sb[^1])) sb.Length--;
+        var s = sb.ToString().Trim();
+        return s.Length == 0 ? null : s;
+    }
+
+    /// <summary>메모 → (회피 앵커, 네거티브). 네거티브 = 키워드 매핑 영문 용어(중복 제거) + 메모 원문(정화본).</summary>
+    public static (string Anchor, string[] Negative) AvoidanceForNote(string? note)
+    {
+        var n = SanitizeFeedbackNote(note);
+        if (n is null) return ("", Array.Empty<string>());
+        var lower = n.ToLowerInvariant();
+        var negs = new List<string>(6);
+        foreach (var (key, neg) in NoteNegativeMap)
+            if (lower.Contains(key, StringComparison.Ordinal) && !ContainsIgnoreCase(negs, neg)) negs.Add(neg);
+        negs.Add(n);
+        var anchor = negs.Count > 1
+            ? "carefully avoid the previously reported flaw (" + string.Join(", ", negs.GetRange(0, negs.Count - 1)) + ")"
+            : "carefully avoid the previously reported flaw: " + n;
+        return (anchor, negs.ToArray());
+    }
+
+    /// <summary>메모 회피 규칙 추가/강화(같은 메모 · 대소문자 무시 → 가중치 +1 · 키워드 병합). lock 안에서 호출.</summary>
+    private void UpsertNoteRule(string note, List<string> tokens)
+    {
+        PlutoLearnedRule? rule = null;
+        foreach (var r in _doc.Rules)
+            if (r.Kind == "avoid" && r.Reason == NoteReasonLabel && string.Equals(r.CustomNote, note, StringComparison.OrdinalIgnoreCase)) { rule = r; break; }
+        if (rule is null)
+        {
+            var (anchor, neg) = AvoidanceForNote(note);
+            rule = new PlutoLearnedRule { Id = NewId("n"), Kind = "avoid", Reason = NoteReasonLabel, CustomNote = note, Keywords = new List<string>(tokens), PromptAnchor = anchor, NegativeTerms = new List<string>(neg), Weight = 1.5 };
+            _doc.Rules.Add(rule);
+        }
+        else
+        {
+            MergeKeywords(rule.Keywords, tokens);
+            rule.Weight += 1.0;
+        }
+        rule.Hits++;
+        rule.UpdatedUtc = DateTime.UtcNow;
     }
 
     /// <summary>🩺 자동 QC 회피 규칙 사유 라벨.</summary>
@@ -567,7 +651,7 @@ public sealed class PlutoVideoLearningMemoryService
     private static PlutoLearnedRule Clone(PlutoLearnedRule r) => new()
     {
         Id = r.Id, Kind = r.Kind, Keywords = new List<string>(r.Keywords), PromptAnchor = r.PromptAnchor, NegativeTerms = new List<string>(r.NegativeTerms),
-        Reason = r.Reason, AmbientOnly = r.AmbientOnly, Weight = r.Weight, Hits = r.Hits, UpdatedUtc = r.UpdatedUtc,
+        Reason = r.Reason, CustomNote = r.CustomNote, AmbientOnly = r.AmbientOnly, Weight = r.Weight, Hits = r.Hits, UpdatedUtc = r.UpdatedUtc,
     };
 
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };

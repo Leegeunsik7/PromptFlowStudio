@@ -977,6 +977,9 @@
                     <button class="ws-pf-btn" @onclick="() => _learnReasonOpen = !_learnReasonOpen" disabled="@_learnBusy" aria-pressed="@(_learnReasonOpen ? "true" : "false")" data-pluto-feedback-down="1" title="사유를 고르면 유사 프롬프트용 회피 규칙을 학습하고 보완된 레시피로 재생성합니다">👎 어색함 (보완 재생성)</button>
                     @if (_learnReasonOpen)
                     {
+                        <input class="ws-learn-note" type="text" maxlength="@(PromptFlowStudio.Services.AI.PlutoVideoLearningMemoryService.MaxFeedbackNoteChars)" @bind="_learnNote" @bind:event="oninput"
+                               disabled="@_learnBusy" data-pluto-feedback-note="1" aria-label="어색한 점 1줄 메모(선택)"
+                               placeholder="(선택) 1줄 메모 — 예: 손에 공이 2개 생김 · 배경이 너무 밝음" title="사유 태그와 함께 유사 프롬프트용 표적 회피 규칙으로 학습됩니다(최대 80자 · 특수기호 정화)" />
                         @foreach (var reason in PromptFlowStudio.Services.AI.PlutoVideoLearningMemoryService.AllReasons)
                         {
                             var rr = reason;
@@ -1833,6 +1836,7 @@
     .ws-learn-fb { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; font-size: 11px; }
     .ws-learn-auto { display: inline-flex; align-items: center; gap: 4px; color: var(--text-secondary); }
     .ws-learn-msg { color: var(--text-secondary); }
+    .ws-learn-note { flex: 1 1 220px; min-width: 0; max-width: 360px; padding: 3px 8px; font-size: 11px; border-radius: 6px; border: 1px solid var(--border, rgba(127,127,127,.35)); background: transparent; color: inherit; }
     .ws-magic { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; font-size: 11px; }
     .ws-pf-btn {font-size: 11px; padding: 1px 8px; border-radius: 10px; border: 1px solid var(--border, #444); background: transparent; color: inherit; cursor: pointer; }
     .ws-pf-cmp { flex-basis: 100%; display: grid; gap: 3px; padding: 6px 8px; border-radius: 6px; background: rgba(127,127,127,.08); word-break: break-word; }
@@ -6579,7 +6583,7 @@
     }
 
     // ── 🧠 플루토 자기학습 피드백 루프(👍 레시피 강화 · 👎 사유별 회피 규칙 + 보완 재생성) ──
-    private string? _learnRawPrompt, _learnRefinedPrompt, _learnMsg;
+    private string? _learnRawPrompt, _learnRefinedPrompt, _learnMsg, _learnNote;
     private bool _learnBusy, _learnReasonOpen, _learnAutoRerender = true;
 
     /// <summary>👍 잘 나옴 — 직전 생성 원문/보정본으로 성공 레시피 기록(예외 격리).</summary>
@@ -6612,11 +6616,13 @@
         {
             var ambient = _durationMode == PromptFlowStudio.Services.Render.VideoDurationMode.Sec15_AmbientSlow;
             var seconds = ambient ? (int)PromptFlowStudio.Services.Render.MultiDurationPlanner.ShotSeconds : PromptFlowStudio.Services.Render.MultiDurationPlanner.TargetSeconds(_durationMode);
-            var refined = PlutoLearn.RecordFailureAndGetRefinement(_learnRawPrompt, reason, seconds, GeminiPromptService.AspectRatioOf(_size), ambient);
+            var note = PromptFlowStudio.Services.AI.PlutoVideoLearningMemoryService.SanitizeFeedbackNote(_learnNote);   // ✍️ 1줄 메모(정화 · 80자 상한)
+            var refined = PlutoLearn.RecordFailureAndGetRefinement(_learnRawPrompt, reason, seconds, GeminiPromptService.AspectRatioOf(_size), ambient, customNote: note);
             _preflight = refined;
             _preflightReverted = false;
             _learnReasonOpen = false;
-            _learnMsg = "🧠 '" + PromptFlowStudio.Services.AI.PlutoVideoLearningMemoryService.ReasonLabel(reason) + "' 회피 규칙 학습 완료";
+            _learnNote = null;
+            _learnMsg = "🧠 '" + PromptFlowStudio.Services.AI.PlutoVideoLearningMemoryService.ReasonLabel(reason) + "'" + (note is null ? "" : " + 메모 '" + note + "'") + " 회피 규칙 학습 완료";
             if (_learnAutoRerender && !State.IsBusy && CanStart)
             {
                 _preflightOn = true;
@@ -6736,12 +6742,16 @@
         RefreshRenderMode();
         var anchored = WithIdentityAnchor(primary);   // 🍼 캐릭터 일관성 앵커(비영속 · 멱등) · 메인 비면 파트 1 폴백
         var cut1Ref = StageCut1Reference();   // 사용자 참조 우선 → 검증된 첫 화면 미리보기(토글 ON)
-        if (cut1Ref is null && _autoAnchorOn)
+        if (_durationMode != PromptFlowStudio.Services.Render.VideoDurationMode.Sec5_Single)
         {
-            cut1Ref = await ResolveAutoAnchorAsync(anchored, cut1Ref);   // 🎯 자동 첫 프레임 시드(원격만 · 로컬 폴백 PNG 무시)
-            if (State.IsBusy || _disposed) return;   // 시드 생성 대기 중 다른 경로로 생성 시작/이탈
+            if (cut1Ref is null && _autoAnchorOn)
+            {
+                cut1Ref = await ResolveAutoAnchorAsync(anchored, cut1Ref);   // 🎯 자동 첫 프레임 시드(원격만 · 로컬 폴백 PNG 무시)
+                if (State.IsBusy || _disposed) return;   // 시드 생성 대기 중 다른 경로로 생성 시작/이탈
+            }
+            EnqueueDuration(anchored, cut1Ref, antiArtifact);
+            return;
         }
-        if (_durationMode != PromptFlowStudio.Services.Render.VideoDurationMode.Sec5_Single) { EnqueueDuration(anchored, cut1Ref, antiArtifact); return; }
         _canvasQueueUrl = _canvasQueuePath = null;   // 단일 생성 — 캔버스를 라이브 진행 표시로 복귀
         // v16.20.0 미세 표정 퍼핏 — 표정 구문·정체성 유지·얼굴 보호 네거티브 비영속 주입(Neutral 은 원문 그대로).
         // v16.22.0 피사체 Identity 고정 — 프로필 정체성/의상/스타일 구문(비영속) · 얼굴 사진 I2V(사용자 이미지 우선) · 프로필 시드(핀 우선).
@@ -6751,6 +6761,12 @@
         if (antiArtifact) domainNeg = PromptFlowStudio.Services.AI.PromptPreflightDirector.MergeNegative(domainNeg, out _);   // 🛡️ 안티 아티팩트 네거티브(중복 없이)
         var (lockedPrompt, lockedNeg) = idLock is null ? (anchored, domainNeg) : EpisodicStorySeriesBuilder.ComposeScenePrompt(anchored, domainNeg, idLock);
         var emo = FacialEmotionPuppeteerEngine.Apply(lockedPrompt, lockedNeg, _emotion, _emotionIntensity);
+        if (cut1Ref is null && _autoAnchorOn)
+        {
+            // 🎯 시드-영상 톤 정렬 — 정체성·표정 구문까지 합성된 '실제 렌더 프롬프트'로 첫 프레임 생성(조명·구도·화면비 일치)
+            cut1Ref = await ResolveAutoAnchorAsync(emo.Prompt, cut1Ref);
+            if (State.IsBusy || _disposed) return;   // 시드 생성 대기 중 다른 경로로 생성 시작/이탈
+        }
         var faceRef = idLock?.FaceImagePath is { } fp && File.Exists(fp) ? fp : null;
         var req = new WanVideoRequest
         {
@@ -6762,7 +6778,15 @@
             Seed = _canvas.EffectiveSeed ?? (idLock is { Seed: > 0 } ? idLock.Seed : null),   // 핀 해제 시 프로필 시드 → 없으면 서버 랜덤
             Tuning = _canvas.Snapshot(),             // 값 형식 스냅숏(0B)
         };
-        _ = State.StartAsync(req);    // fire-and-forget — 진행은 OnChange 로 반영된다.
+        // 🛡️ 5초 단일 생성도 멀티 듀레이션 큐와 같은 원문/보정본 · 모델 계열 · QC 메타를 사이드카에 기록(갤러리 '보정/원문' 오표시 방지)
+        var wasRefined = antiArtifact && _learnRawPrompt is { } rawP && _learnRefinedPrompt is { } refP
+            && !string.Equals(rawP.Trim(), refP.Trim(), StringComparison.Ordinal);
+        var renderMeta = new PromptFlowStudio.Services.Gallery.SingleRenderMeta(_learnRawPrompt, antiArtifact ? _learnRefinedPrompt : null, wasRefined, Cfg.ModelFamily.ToString())
+        {
+            WorkspaceSize = req.Size,
+            Seed = req.Seed,
+        };
+        _ = State.StartAsync(req, renderMeta);    // fire-and-forget — 진행은 OnChange 로 반영된다.
     }
 
     /// <summary>이미지 선택/드롭 — 원본을 미디어 폴더에 저장(백엔드 업로드용)하고 가상호스트 썸네일을 만든다.</summary>
@@ -7351,7 +7375,10 @@
         if (State.Phase == WanJobPhase.Completed && State.IsLocal && State.LocalPath is { } mp && !string.Equals(_metaWrittenFor, mp, StringComparison.Ordinal))
         {
             _metaWrittenFor = mp;
-            PromptFlowStudio.Services.Gallery.WorkspaceRehydration.WriteIfMissing(mp, State.LastPrompt, _durationMode, _size, _canvas.EffectiveSeed ?? 0);
+            // 렌더 중 듀레이션/화면비/시드 UI 를 바꿔도 이 클립은 시작 시점 값(5초 단일 · 요청 사이즈 · 요청 시드)으로 기록
+            var rm = State.CompletedRenderMeta();
+            PromptFlowStudio.Services.Gallery.WorkspaceRehydration.WriteIfMissing(mp, State.LastPrompt, PromptFlowStudio.Services.Render.VideoDurationMode.Sec5_Single,
+                rm?.WorkspaceSize ?? _size, rm?.Seed ?? _canvas.EffectiveSeed ?? 0, rm);
         }
         if (State.Phase == WanJobPhase.Completed) _recent = Library.List(6);   // 새 결과를 퀵갤러리에 반영
         // v16.22.0 고정 캐릭터 정합성 — 완료 영상 1회 측정(fire-and-forget · 내부 예외 격리).
