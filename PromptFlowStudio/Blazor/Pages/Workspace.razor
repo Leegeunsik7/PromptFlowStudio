@@ -922,7 +922,7 @@
                     <span class="ws-pf-sum">@(_preflightReverted ? "↩ 원문으로 되돌림 — 다음 생성부터 원문 그대로 전송" : pf.SummaryKo)</span>
                     @if (!_preflightReverted && pf.LearnedRulesApplied > 0)
                     {
-                        <span class="ws-learn-ind" data-pluto-learned="@(pf.LearnedRulesApplied.ToString(CultureInfo.InvariantCulture))" title="과거 👍 성공 레시피 · 👎 실패 회피 규칙 중 이 프롬프트와 유사한 패턴을 자동 적용했습니다">🧠 플루토 학습 패턴 @(pf.LearnedRulesApplied.ToString(CultureInfo.InvariantCulture))건 적용됨</span>
+                        <a class="ws-learn-ind ws-learn-link" href="settings?tab=learning" data-pluto-learned="@(pf.LearnedRulesApplied.ToString(CultureInfo.InvariantCulture))" title="과거 👍 성공 레시피 · 👎 실패 회피 규칙 중 이 프롬프트와 유사한 패턴을 자동 적용했습니다 — 클릭하면 🧠 플루토 학습 뇌(고정 · 삭제)로 이동">🧠 플루토 학습 패턴 @(pf.LearnedRulesApplied.ToString(CultureInfo.InvariantCulture))건 적용됨</a>
                     }
                     <button class="ws-pf-btn" @onclick="() => _preflightInspect = !_preflightInspect" aria-pressed="@(_preflightInspect ? "true" : "false")" data-preflight-inspect="1">@(_preflightInspect ? "접기" : "🔍 비교")</button>
                     <button class="ws-pf-btn" @onclick="TogglePreflightRevert" data-preflight-revert="1">@(_preflightReverted ? "🛡️ 보정 다시 사용" : "↩ 원문으로")</button>
@@ -992,6 +992,7 @@
             }
             <div class="ws-learn-fb" role="group" aria-label="플루토 학습 상태" data-pluto-learn-status="1">
                 <span class="ws-learn-ind" title="플루토 자기학습 디렉터 메모리(👍 레시피 · 👎/🩺 회피 규칙)">🧠 @PlutoLearn.ToString()</span>
+                <a class="ws-pf-btn ws-learn-link" href="settings?tab=learning" data-pluto-brain-link="1" title="학습된 레시피 · 회피 규칙 열람 · 📌 고정 · 🗑️ 삭제 · 🧹 초기화">🧠 뇌 관리</a>
                 <button class="ws-pf-btn" @onclick="ImportGalleryLearningAsync" disabled="@_galleryImportBusy" data-pluto-gallery-import="1"
                         title="저장된 갤러리 영상의 메타(.meta.json) 프롬프트를 긍정 기준선 레시피로 흡수합니다 — 프롬프트 해시로 중복 제거(여러 번 눌러도 안전)">@(_galleryImportBusy ? "⏳ 흡수 중…" : "📥 기존 갤러리 학습 흡수")</button>
                 @if (_galleryImportMsg is not null) { <span class="ws-learn-msg" role="status">@_galleryImportMsg</span> }
@@ -1833,6 +1834,8 @@
     .ws-pf-badge { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; font-size: 11px; color: var(--text-secondary); }
     .ws-pf-sum { flex: 1 1 auto; min-width: 0; }
     .ws-learn-ind { font-size: 11px; padding: 1px 8px; border-radius: 10px; background: rgba(124, 92, 255, 0.16); color: #b9a8ff; }
+    a.ws-learn-link { text-decoration: none; cursor: pointer; }
+    a.ws-learn-ind.ws-learn-link:hover { background: rgba(124, 92, 255, 0.28); color: #d6ccff; }
     .ws-learn-fb { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; font-size: 11px; }
     .ws-learn-auto { display: inline-flex; align-items: center; gap: 4px; color: var(--text-secondary); }
     .ws-learn-msg { color: var(--text-secondary); }

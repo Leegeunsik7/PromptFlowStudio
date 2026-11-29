@@ -12,6 +12,7 @@
 @inject PromptFlowStudio.Services.Ui.LoginBackgroundService LoginBg
 @inject PromptFlowStudio.Services.Media.ILocalMediaService LocalMedia
 @inject PromptFlowStudio.Services.Platform.IFilePickerService FilePicker
+@inject PromptFlowStudio.Services.AI.PlutoVideoLearningMemoryService PlutoLearn
 @using PromptFlowStudio.Services.Pluto
 @using System.Globalization
 @implements IDisposable
@@ -61,6 +62,7 @@ else
         <button class="st-tab @(_tab == Tab.Deploy ? "on" : null)" @onclick="() => _tab = Tab.Deploy">🚀 보안·배포</button>
         <button class="st-tab @(_tab == Tab.Admins ? "on" : null)" @onclick="() => _tab = Tab.Admins">🛡️ 관리자 명부</button>
         <button class="st-tab @(_tab == Tab.LoginBg ? "on" : null)" data-settings-tab="loginbg" @onclick="OpenLoginBgTab">🎞️ 로그인 배경</button>
+            <button class="st-tab @(_tab == Tab.Learning ? "on" : null)" data-settings-tab="learning" @onclick="OpenLearningTab">🧠 플루토 학습 뇌</button>
     </nav>
 
     @if (!Session.IsAdmin)
@@ -331,10 +333,96 @@ else
             </div>
         </section>
     }
+    else if (_tab == Tab.Learning)
+    {
+        @* 🧠 플루토 학습 뇌 — 👍 성공 레시피 · 👎/🩺 회피 규칙 열람 · 📌 고정 · 🗑️ 삭제 · 🧹 미고정 초기화(확인 2단계). *@
+        <section class="lbr" data-learning-brain-panel="1">
+            <div class="lbr-head">
+                <div>
+                    <div class="lbr-title">🧠 플루토 학습 뇌</div>
+                    <div class="lbr-stats" data-learning-brain-stats="1">
+                        성공 레시피 <b>@(_brStats.Recipes.ToString(CultureInfo.InvariantCulture))</b>건 · 회피 규칙 <b>@(_brStats.AvoidRules.ToString(CultureInfo.InvariantCulture))</b>건 · 📌 고정 <b>@(_brStats.Pinned.ToString(CultureInfo.InvariantCulture))</b>건 · 누적 적중 <b>@(_brStats.TotalHits.ToString(CultureInfo.InvariantCulture))</b>회
+                    </div>
+                    <div class="lbr-note">📌 고정 규칙은 유사 프롬프트에서 최우선 적용되며 @(PromptFlowStudio.Services.AI.PlutoVideoLearningMemoryService.StaleDecayDays.ToString(CultureInfo.InvariantCulture))일 미사용 감쇠·정리·초기화에서 제외됩니다.</div>
+                </div>
+                <div class="lbr-actions">
+                    @if (_brConfirmReset)
+                    {
+                        <button class="dh-btn lbr-danger" data-learning-reset-confirm="1" disabled="@_brBusy" @onclick="ConfirmResetLearningAsync">⚠ 정말 초기화(고정 제외)</button>
+                        <button class="dh-btn lbr-mute" disabled="@_brBusy" @onclick="() => _brConfirmReset = false">취소</button>
+                    }
+                    else
+                    {
+                        <button class="dh-btn lbr-mute" data-learning-reset="1" disabled="@(_brBusy || _brStats.Recipes + _brStats.AvoidRules - _brStats.Pinned <= 0)" @onclick="() => _brConfirmReset = true">🧹 미고정 학습 초기화</button>
+                    }
+                </div>
+            </div>
+            <div class="lbr-chips" role="tablist">
+                @foreach (var f in BrainFilters)
+                {
+                    var fRef = f.Filter;
+                    <button class="lbr-chip @(_brFilter == f.Filter ? "on" : null)" role="tab" aria-selected="@(_brFilter == f.Filter ? "true" : "false")" data-learning-filter="@(f.Key)" @onclick="() => SetBrainFilter(fRef)">@(f.Label)</button>
+                }
+            </div>
+            @if (_brToast is { Length: > 0 } bt) { <div class="lbr-toast" role="status" data-learning-toast="1">@(bt)</div> }
+            <div class="lbr-list" data-learning-rules="@(_brRules.Count.ToString(CultureInfo.InvariantCulture))">
+                @if (_brRules.Count == 0)
+                {
+                    <div class="lb-ph">표시할 학습 규칙이 없습니다 — 작업실에서 👍/👎 피드백을 남기면 여기에 쌓입니다.</div>
+                }
+                @foreach (var r in _brRules)
+                {
+                    var rId = r.Id;
+                    <div class="lbr-row @(r.IsPinned ? "pin" : null)" data-learning-rule="@(r.Id)">
+                        <span class="lbr-kind @(r.Kind)">@(r.Kind == "recipe" ? "👍 레시피" : "👎 회피")</span>
+                        <div class="lbr-main">
+                            <div class="lbr-anchor" title="@(r.PromptAnchor)">@(BrainRuleHeadline(r))</div>
+                            <div class="lbr-kw">@(r.Keywords.Count == 0 ? "범용(키워드 없음)" : string.Join(" · ", r.Keywords.GetRange(0, Math.Min(6, r.Keywords.Count))))</div>
+                        </div>
+                        <span class="lbr-num" title="가중치">⚖ @(r.Weight.ToString("0.0", CultureInfo.InvariantCulture))</span>
+                        <span class="lbr-num" title="적중">🎯 @(r.Hits.ToString(CultureInfo.InvariantCulture))</span>
+                        <span class="lbr-time" title="마지막 활동(UTC → 로컬)">@(BrainLastActivity(r))</span>
+                        <div class="lbr-btns">
+                            <button class="lbr-btn" data-learning-pin="@(r.Id)" disabled="@_brBusy" aria-pressed="@(r.IsPinned ? "true" : "false")" @onclick="() => TogglePinAsync(rId)">@(r.IsPinned ? "📌 해제" : "📌 고정")</button>
+                            <button class="lbr-btn del" data-learning-delete="@(r.Id)" disabled="@(_brBusy || r.IsPinned)" title="@(r.IsPinned ? "고정 해제 후 삭제할 수 있습니다" : "이 규칙 삭제")" @onclick="() => DeleteRuleAsync(rId)">🗑️ 삭제</button>
+                        </div>
+                    </div>
+                }
+            </div>
+        </section>
+    }
 </div>
 }
 
 <style>
+    /* ── 🧠 플루토 학습 뇌(컴팩트 표) ── */
+    .lbr{margin-top:12px;padding:12px 14px;border-radius:14px;background:var(--card,#111a2e);border:1px solid var(--line,rgba(148,163,184,.18))}
+    .lbr-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;margin-bottom:8px}
+    .lbr-title{font-size:14.5px;font-weight:800;color:var(--ink,#f1f6ff)}
+    .lbr-stats{font-size:12.5px;margin-top:2px;color:var(--sub,#93a3b8)}
+    .lbr-stats b{color:var(--ink,#e6eefc)}
+    .lbr-note{font-size:11.5px;margin-top:2px;color:var(--sub,#93a3b8)}
+    .lbr-actions{display:flex;gap:6px;flex-wrap:wrap}
+    .lbr-danger{background:linear-gradient(135deg,#dc2626,#b91c1c)}
+    .lbr-mute{background:linear-gradient(135deg,#475569,#334155)}
+    .lbr-chips{display:flex;gap:6px;flex-wrap:wrap;margin:4px 0 8px}
+    .lbr-chip{appearance:none;cursor:pointer;font-family:inherit;font-size:12px;font-weight:700;padding:4px 11px;border-radius:999px;color:var(--sub,#93a3b8);background:transparent;border:1px solid var(--line,rgba(148,163,184,.28))}
+    .lbr-chip.on{color:#c4b5fd;border-color:#8b5cf6;background:rgba(139,92,246,.14)}
+    .lbr-toast{font-size:12px;margin-bottom:6px;color:var(--ink,#e6eefc)}
+    .lbr-list{display:flex;flex-direction:column;gap:4px;max-height:460px;overflow:auto}
+    .lbr-row{display:grid;grid-template-columns:76px minmax(0,1fr) 58px 52px 92px auto;gap:8px;align-items:center;font-size:12.5px;padding:6px 8px;border-radius:8px;background:rgba(8,13,24,.35);border:1px solid transparent}
+    .lbr-row.pin{border-color:rgba(139,92,246,.45)}
+    .lbr-kind{font-size:11.5px;font-weight:700}
+    .lbr-kind.recipe{color:#34d399}.lbr-kind.avoid{color:#f87171}
+    .lbr-main{min-width:0}
+    .lbr-anchor,.lbr-kw{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .lbr-kw{font:11px/1.3 Consolas,monospace;color:var(--sub,#93a3b8)}
+    .lbr-num,.lbr-time{color:var(--sub,#93a3b8);font-size:11.5px;white-space:nowrap}
+    .lbr-btns{display:flex;gap:4px}
+    .lbr-btn{cursor:pointer;font-family:inherit;font-size:11.5px;font-weight:700;padding:4px 8px;border-radius:7px;color:var(--ink,#e6eefc);background:rgba(148,163,184,.12);border:1px solid var(--line,rgba(148,163,184,.25))}
+    .lbr-btn.del{color:#fca5a5}
+    .lbr-btn:disabled{opacity:.45;cursor:not-allowed}
+    @@media(max-width:820px){.lbr-row{grid-template-columns:70px minmax(0,1fr) auto}.lbr-num,.lbr-time{display:none}}
     /* ── 🎬 로그인 배경 카드(컴팩트) ── */
     .lb{margin-top:12px;padding:12px 14px;border-radius:14px;background:var(--card,#111a2e);border:1px solid var(--line,rgba(148,163,184,.18))}
     .lb-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;margin-bottom:8px}
@@ -411,7 +499,94 @@ else
 </style>
 
 @code {
-    private enum Tab { Members, Mail, Video, Engines, Gemini, KeyVault, InstallPc, License, Deploy, Admins, LoginBg }
+    private enum Tab { Members, Mail, Video, Engines, Gemini, KeyVault, InstallPc, License, Deploy, Admins, LoginBg, Learning }
+
+    // ── 🧠 플루토 학습 뇌 ──
+    private static readonly (PromptFlowStudio.Services.AI.PlutoRuleFilter Filter, string Key, string Label)[] BrainFilters =
+    {
+        (PromptFlowStudio.Services.AI.PlutoRuleFilter.All, "all", "전체"),
+        (PromptFlowStudio.Services.AI.PlutoRuleFilter.Recipes, "recipe", "성공 레시피"),
+        (PromptFlowStudio.Services.AI.PlutoRuleFilter.Avoid, "avoid", "회피 규칙"),
+        (PromptFlowStudio.Services.AI.PlutoRuleFilter.Pinned, "pinned", "고정됨"),
+    };
+    private PromptFlowStudio.Services.AI.PlutoRuleFilter _brFilter = PromptFlowStudio.Services.AI.PlutoRuleFilter.All;
+    private IReadOnlyList<PromptFlowStudio.Services.AI.PlutoLearnedRule> _brRules = Array.Empty<PromptFlowStudio.Services.AI.PlutoLearnedRule>();
+    private PromptFlowStudio.Services.AI.PlutoLearningBrainStats _brStats = new(0, 0, 0, 0);
+    private bool _brBusy;            // 더블클릭/연타 경합 차단(삭제 · 고정 · 초기화 공통)
+    private bool _brConfirmReset;    // 🧹 초기화 2단계 확인
+    private bool _brSubscribed;
+    private string? _brToast;
+
+    private void OpenLearningTab()
+    {
+        _tab = Tab.Learning;
+        _brConfirmReset = false;
+        RefreshBrain();
+    }
+
+    private void SetBrainFilter(PromptFlowStudio.Services.AI.PlutoRuleFilter f)
+    {
+        _brFilter = f;
+        RefreshBrain();
+    }
+
+    private void RefreshBrain()
+    {
+        try
+        {
+            _brRules = PlutoLearn.ListRules(_brFilter);
+            _brStats = PlutoLearn.GetStats();
+        }
+        catch (Exception ex) { Program.Log("Settings.LearningBrain", ex); _brToast = "⚠ 학습 뇌 불러오기 실패: " + ex.GetType().Name; }
+    }
+
+    private static string BrainRuleHeadline(PromptFlowStudio.Services.AI.PlutoLearnedRule r)
+    {
+        if (r.Kind == "avoid")
+        {
+            var reason = string.IsNullOrEmpty(r.Reason) ? "회피" : r.Reason;
+            return r.CustomNote is { Length: > 0 } note ? reason + " — " + note : reason + " — " + (r.PromptAnchor ?? "");
+        }
+        return string.IsNullOrWhiteSpace(r.PromptAnchor) ? "(스타일 힌트 없음 · 키워드 매칭 기준선)" : r.PromptAnchor;
+    }
+
+    private static string BrainLastActivity(PromptFlowStudio.Services.AI.PlutoLearnedRule r)
+    {
+        var t = r.LastUsedUtc > r.UpdatedUtc ? r.LastUsedUtc : r.UpdatedUtc;
+        return t == default ? "—" : t.ToLocalTime().ToString("yy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>동작 공통 래퍼 — 바쁨 게이트(연타 차단) · 저장 IO 는 백그라운드 · 실패 격리.</summary>
+    private async Task RunBrainActionAsync(Func<string> action, string tag)
+    {
+        if (_brBusy) return;
+        _brBusy = true;
+        try { _brToast = await Task.Run(action); }
+        catch (Exception ex) { Program.Log(tag, ex); _brToast = "⚠ 실패: " + ex.GetType().Name; }
+        finally { _brBusy = false; if (!_disposed) RefreshBrain(); }
+    }
+
+    private Task TogglePinAsync(string id) => RunBrainActionAsync(() => PlutoLearn.TogglePinRule(id).MessageKo, "Settings.LearningPin");
+
+    private Task DeleteRuleAsync(string id) => RunBrainActionAsync(() => PlutoLearn.DeleteRule(id).MessageKo, "Settings.LearningDelete");
+
+    private Task ConfirmResetLearningAsync()
+    {
+        _brConfirmReset = false;
+        return RunBrainActionAsync(() => "🧹 미고정 학습 " + PlutoLearn.ResetUnpinnedRules().ToString(CultureInfo.InvariantCulture) + "건 초기화 — 📌 고정 규칙은 보존됨", "Settings.LearningReset");
+    }
+
+    /// <summary>학습 변경(작업실 👍/👎 · 백그라운드 QC) → UI(회로 종료 경합 흡수).</summary>
+    private void OnLearningChanged()
+    {
+        if (_disposed) return;
+        try
+        {
+            _ = InvokeAsync(() => { if (_disposed || _tab != Tab.Learning) return; RefreshBrain(); StateHasChanged(); })
+                .ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException) { }
+    }
 
     // ── 🎬 PLUTO CORE 로그인 배경 ──
     private PromptFlowStudio.Services.Ui.LoginBackgroundResolution _lbCurrent = new(PromptFlowStudio.Services.Ui.LoginBackgroundService.DefaultUrl, false, null, null);
@@ -719,6 +894,7 @@ else
         _disposed = true;
         if (_ytApiSubscribed) { YouTubeApi.Changed -= OnYouTubeApiChanged; _ytApiSubscribed = false; }
         if (_activitySubscribed) { ActivityFeed.Changed -= OnActivityChanged; _activitySubscribed = false; }
+        if (_brSubscribed) { PlutoLearn.Changed -= OnLearningChanged; _brSubscribed = false; }
     }
 
     private async Task SaveYouTubeApiAsync()
@@ -774,6 +950,7 @@ else
         if (!_ytApiSubscribed) { YouTubeApi.Changed += OnYouTubeApiChanged; _ytApiSubscribed = true; }
         RefreshActivity();
         if (!_activitySubscribed) { ActivityFeed.Changed += OnActivityChanged; _activitySubscribed = true; }
+        if (!_brSubscribed) { PlutoLearn.Changed += OnLearningChanged; _brSubscribed = true; }
     }
 
     // v5.3.2: 쿼리(?tab=) 값이 바뀔 때만 초기 활성 탭을 반영한다(사용자의 이후 탭 클릭은 보존).
@@ -790,6 +967,7 @@ else
             _appliedTabParam = TabParam;
             if (ParseTab(TabParam) is { } t) _tab = t;
         }
+        if (_tab == Tab.Learning) RefreshBrain();   // ?tab=learning 직결(작업실 🧠 배지/뇌 관리 링크)
         if (_tab == Tab.LoginBg && !_lbLoaded) _ = InvokeAsync(async () => { await RefreshLoginBgCandidatesAsync(); if (!_disposed) StateHasChanged(); });   // ?tab=loginbg 직결(갤러리 퀵 액션)
     }
 
@@ -807,6 +985,7 @@ else
         "license" => Tab.License,
         "admins" => Tab.Admins,
         "loginbg" => Tab.LoginBg,
+        "learning" => Tab.Learning,
         _ => null,
     };
 }

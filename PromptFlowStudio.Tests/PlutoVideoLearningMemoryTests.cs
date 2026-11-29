@@ -249,6 +249,192 @@ public class PlutoVideoLearningMemoryTests : IDisposable
         Assert.Equal(2, PlutoConflictMergeService.MergeableCompanions.Count);
     }
 
+    // ── 🧠 Step 2.2 — 학습 뇌 관리(📌 고정 · 🗑️ 삭제 · 🧹 초기화 · ⏳ 감쇠) + 감사 보강 ──
+
+    [Fact]
+    public void PinnedRule_TakesPriority_OverHeavierRules_InGuidance()
+    {
+        var m = new PlutoVideoLearningMemoryService(MemPath);
+        for (var i = 0; i < 3; i++) m.RecordFailureAndGetRefinement(Toddler, PlutoFeedbackReason.BodyMotionDistortion);
+        for (var i = 0; i < 2; i++) m.RecordFailureAndGetRefinement(Toddler, PlutoFeedbackReason.FramingJump);
+        for (var i = 0; i < 2; i++) m.RecordFailureAndGetRefinement(Toddler, PlutoFeedbackReason.LightingReadability);
+        for (var i = 0; i < 2; i++) m.RecordFailureAndGetRefinement(Toddler, PlutoFeedbackReason.NarrativeRepetition);
+        var qc = m.RecordRenderQualityDefect(Toddler, "frozen");   // 최저 가중치 5번째 회피 규칙
+        Assert.DoesNotContain(qc, m.GetLearnedGuidanceForPrompt(ToddlerSimilar).RuleIds);   // 상위 4 밖
+
+        Assert.True(m.TogglePinRule(qc).Ok);
+        var g = m.GetLearnedGuidanceForPrompt(ToddlerSimilar);
+        Assert.Contains(qc, g.RuleIds);
+        Assert.Contains(PlutoVideoLearningMemoryService.QcAvoidAnchor, g.PromptAnchors);
+        Assert.Equal(qc, m.ListRules(PlutoRuleFilter.Avoid)[0].Id);   // 목록도 고정 우선
+        Assert.Equal(qc, Assert.Single(m.ListRules(PlutoRuleFilter.Pinned)).Id);
+
+        var reloaded = new PlutoVideoLearningMemoryService(MemPath);
+        Assert.True(Assert.Single(reloaded.Snapshot(), r => r.Id == qc).IsPinned);   // 고정 영속
+        Assert.True(reloaded.TogglePinRule(qc).Ok);
+        Assert.False(Assert.Single(reloaded.Snapshot(), r => r.Id == qc).IsPinned);
+    }
+
+    [Fact]
+    public void DeleteRule_RemovesLearnedRule_RefusesSeedAndPinned_AndPersists()
+    {
+        var m = new PlutoVideoLearningMemoryService(MemPath);
+        var keep = m.RecordPositiveOutcome(Toddler, Toddler + ", golden hour backlight, shallow depth of field")!;
+        var drop = m.RecordRenderQualityDefect(Unrelated, "black");
+        Assert.False(m.DeleteRule("seed-subject").Ok);
+        Assert.False(m.DeleteRule("nope").Ok);
+        Assert.True(m.TogglePinRule(keep).Ok);
+        Assert.False(m.DeleteRule(keep).Ok);   // 고정 → 해제 후 삭제
+        Assert.True(m.DeleteRule(drop).Ok);
+
+        var b = new PlutoVideoLearningMemoryService(MemPath);
+        Assert.DoesNotContain(b.Snapshot(), r => r.Id == drop);
+        Assert.Contains(b.Snapshot(), r => r.Id == keep);
+        Assert.Contains(b.Snapshot(), r => r.Id == "seed-subject");
+    }
+
+    [Fact]
+    public void StaleDecay_After30Days_LowersUnpinnedOnly_OncePerDay()
+    {
+        var m = new PlutoVideoLearningMemoryService(MemPath);
+        var stale = m.RecordFailureAndGetRefinement(Toddler, PlutoFeedbackReason.BodyMotionDistortion);
+        var pinned = m.RecordPositiveOutcome(Unrelated, Unrelated + ", soft studio rim light")!;
+        m.TogglePinRule(pinned);
+        var before = m.Snapshot();
+        var avoidW = Assert.Single(before, r => r.Kind == "avoid").Weight;
+        var pinW = Assert.Single(before, r => r.Id == pinned).Weight;
+
+        Assert.Equal(0, m.ApplyStaleDecay(DateTime.UtcNow.AddDays(10)));   // 30일 미만 → 감쇠 없음
+        var later = DateTime.UtcNow.AddDays(PlutoVideoLearningMemoryService.StaleDecayDays + 2);
+        Assert.Equal(1, m.ApplyStaleDecay(later));
+        Assert.Equal(0, m.ApplyStaleDecay(later.AddHours(3)));   // 하루 1회 게이트
+        var after = new PlutoVideoLearningMemoryService(MemPath).Snapshot();   // 영속 확인
+        Assert.Equal(avoidW * PlutoVideoLearningMemoryService.StaleDecayFactor, Assert.Single(after, r => r.Kind == "avoid").Weight, 6);
+        Assert.Equal(pinW, Assert.Single(after, r => r.Id == pinned).Weight);
+        Assert.All(after, r => { if (r.Kind == "seed") Assert.Equal(1.0, r.Weight); });
+        Assert.NotNull(stale);
+    }
+
+    [Fact]
+    public void LegacyJson_WithoutPinOrUsageFields_LoadsBackwardCompatible_AndClampsWeight()
+    {
+        const string legacy = """
+        { "SchemaVersion": 1, "Rules": [
+          { "Id": "a-legacy0000001", "Kind": "avoid", "Keywords": ["toddler","bubbles"], "PromptAnchor": "old anchor", "NegativeTerms": ["blur"],
+            "Reason": "구도/시점 튐", "Weight": 999.0, "Hits": 4, "UpdatedUtc": "2026-01-02T03:04:05Z" } ],
+          "ImportedPromptHashes": [] }
+        """;
+        File.WriteAllText(MemPath, legacy);
+        var m = new PlutoVideoLearningMemoryService(MemPath);
+        var r = Assert.Single(m.ListRules());
+        Assert.False(r.IsPinned);
+        Assert.Equal(new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc), r.LastUsedUtc.ToUniversalTime());
+        Assert.True(r.Weight <= PlutoVideoLearningMemoryService.MaxWeight);
+        Assert.Contains(m.Snapshot(), x => x.Id == "seed-physics");   // seed 보충
+        Assert.Contains("old anchor", m.GetLearnedGuidanceForPrompt(ToddlerSimilar).PromptAnchors);
+    }
+
+    [Fact]
+    public void ResetUnpinned_KeepsPinnedAndSeeds_ClearsRest()
+    {
+        var m = new PlutoVideoLearningMemoryService(MemPath);
+        var keep = m.RecordPositiveOutcome(Toddler, Toddler + ", golden hour backlight")!;
+        m.RecordFailureAndGetRefinement(Unrelated, PlutoFeedbackReason.LightingReadability);
+        m.RecordRenderQualityDefect(Toddler, "frozen");
+        m.TogglePinRule(keep);
+        Assert.Equal(2, m.ResetUnpinnedRules());
+        var b = new PlutoVideoLearningMemoryService(MemPath);
+        Assert.Equal(keep, Assert.Single(b.ListRules()).Id);
+        Assert.Contains(b.Snapshot(), r => r.Id == "seed-framing");
+        Assert.Equal(new PlutoLearningBrainStats(1, 0, 1, 1), b.GetStats());
+    }
+
+    [Fact]
+    public void GuidanceUse_PersistsLastUsedUtc_SoActiveRulesDoNotDecay()
+    {
+        var m = new PlutoVideoLearningMemoryService(MemPath);
+        m.RecordFailureAndGetRefinement(Toddler, PlutoFeedbackReason.FramingJump);
+        m.GetLearnedGuidanceForPrompt(ToddlerSimilar);
+        var r = Assert.Single(new PlutoVideoLearningMemoryService(MemPath).ListRules());
+        Assert.True(DateTime.UtcNow - r.LastUsedUtc < TimeSpan.FromMinutes(5));
+    }
+
+    // ── 🔎 자율 감사 보강 ──
+
+    [Fact]
+    public void Audit_CorruptFile_IsQuarantined_AndLearningRecoveredFromBackup()
+    {
+        var m = new PlutoVideoLearningMemoryService(MemPath);
+        var id = m.RecordFailureAndGetRefinement(Toddler, PlutoFeedbackReason.BodyMotionDistortion);
+        m.RecordPositiveOutcome(Unrelated, Unrelated + ", soft studio rim light");   // 2번째 저장 → .bak = 1건 학습본
+        Assert.True(File.Exists(MemPath + PlutoVideoLearningMemoryService.BackupSuffix));
+        File.WriteAllText(MemPath, "{ truncated by power loss");
+
+        var r = new PlutoVideoLearningMemoryService(MemPath);
+        Assert.True(File.Exists(MemPath + PlutoVideoLearningMemoryService.CorruptSuffix));   // 손상본 격리(덮어써 소실 금지)
+        Assert.Equal("{ truncated by power loss", File.ReadAllText(MemPath + PlutoVideoLearningMemoryService.CorruptSuffix));
+        Assert.True(r.LearnedRuleCount >= 1);   // 백업에서 복구
+        Assert.Contains(r.Snapshot(), x => x.Kind == "avoid" && x.Reason == "인체/동작 왜곡");
+        Assert.True(new PlutoVideoLearningMemoryService(MemPath).LearnedRuleCount >= 1);   // 본 파일 재기록
+        Assert.NotNull(id);
+    }
+
+    [Fact]
+    public void Audit_RepeatedFeedback_WeightIsCapped()
+    {
+        var m = new PlutoVideoLearningMemoryService(MemPath);
+        for (var i = 0; i < 40; i++) m.RecordFailureAndGetRefinement(Toddler, PlutoFeedbackReason.BodyMotionDistortion);
+        Assert.Equal(PlutoVideoLearningMemoryService.MaxWeight, Assert.Single(m.ListRules()).Weight);
+    }
+
+    [Fact]
+    public void Audit_PinCap_EnforcedAndPrune_NeverEvictsPinned()
+    {
+        var m = new PlutoVideoLearningMemoryService(MemPath);
+        var ids = new List<string>();
+        for (var i = 0; i <= PlutoVideoLearningMemoryService.MaxPinnedRules; i++)
+            ids.Add(m.RecordPositiveOutcome("zeta" + i.ToString(System.Globalization.CultureInfo.InvariantCulture) + "q omega" + i.ToString(System.Globalization.CultureInfo.InvariantCulture) + "w")!);
+        for (var i = 0; i < PlutoVideoLearningMemoryService.MaxPinnedRules; i++) Assert.True(m.TogglePinRule(ids[i]).Ok);
+        Assert.False(m.TogglePinRule(ids[^1]).Ok);   // 51번째 거부
+
+        for (var i = 0; i < PlutoVideoLearningMemoryService.MaxRules; i++)   // 정리 유발(최저 가중치·오래된 것부터)
+            m.RecordPositiveOutcome("kappa" + i.ToString(System.Globalization.CultureInfo.InvariantCulture) + "z sigma" + i.ToString(System.Globalization.CultureInfo.InvariantCulture) + "v");
+        var snap = m.Snapshot();
+        Assert.True(snap.Count <= PlutoVideoLearningMemoryService.MaxRules);
+        Assert.Equal(PlutoVideoLearningMemoryService.MaxPinnedRules, snap.Count(r => r.IsPinned));
+    }
+
+    [Fact]
+    public async Task Audit_ConcurrentSaves_DoNotLoseWrites()
+    {
+        var m = new PlutoVideoLearningMemoryService(MemPath);
+        var tasks = new List<Task>();
+        for (var i = 0; i < 16; i++)
+        {
+            var n = i.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            tasks.Add(Task.Run(() => m.RecordPositiveOutcome("lambda" + n + "k theta" + n + "p")));
+        }
+        await Task.WhenAll(tasks);
+        Assert.Equal(16, new PlutoVideoLearningMemoryService(MemPath).LearnedRuleCount);
+        Assert.False(File.Exists(MemPath + ".tmp"));
+    }
+
+    [Fact]
+    public void SettingsAndWorkspace_WireLearningBrainTab_AndQuickLinks()
+    {
+        var root = RepoRoot();
+        var st = File.ReadAllText(Path.Combine(root, "PromptFlowStudio", "Blazor", "Pages", "Settings.razor"));
+        Assert.Contains("🧠 플루토 학습 뇌", st, StringComparison.Ordinal);
+        Assert.Contains("\"learning\" => Tab.Learning", st, StringComparison.Ordinal);
+        foreach (var label in new[] { "전체", "성공 레시피", "회피 규칙", "고정됨", "📌 고정", "🗑️ 삭제", "🧹 미고정 학습 초기화", "정말 초기화" })
+            Assert.Contains(label, st, StringComparison.Ordinal);
+        Assert.Contains("PlutoLearn.Changed += OnLearningChanged", st, StringComparison.Ordinal);
+        Assert.Contains("PlutoLearn.Changed -= OnLearningChanged", st, StringComparison.Ordinal);
+        Assert.Contains("if (_brBusy) return;", st, StringComparison.Ordinal);
+        var ws = File.ReadAllText(Path.Combine(root, "PromptFlowStudio", "Blazor", "Pages", "Workspace.razor"));
+        Assert.Equal(2, CountOf(ws, "href=\"settings?tab=learning\""));
+    }
+
     private sealed class StubHandler(Func<HttpRequestMessage, HttpResponseMessage> f) : HttpMessageHandler
     {
         public string? LastBody;

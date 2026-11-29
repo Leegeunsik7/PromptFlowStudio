@@ -40,7 +40,26 @@ public sealed class PlutoLearnedRule
     public double Weight { get; set; } = 1.0;
     public int Hits { get; set; }
     public DateTime UpdatedUtc { get; set; }
+    /// <summary>📌 사용자 고정 — 가이던스 우선 · 감쇠/정리/초기화 면제(구 JSON 누락 시 false).</summary>
+    public bool IsPinned { get; set; }
+    /// <summary>마지막으로 프롬프트 가이던스에 적용된 시각(구 JSON 누락 시 로드에서 UpdatedUtc 로 보정).</summary>
+    public DateTime LastUsedUtc { get; set; }
 }
+
+/// <summary>🧠 학습 뇌 목록 필터.</summary>
+public enum PlutoRuleFilter
+{
+    All = 0,
+    Recipes = 1,
+    Avoid = 2,
+    Pinned = 3,
+}
+
+/// <summary>🧠 학습 뇌 요약(성공 레시피 · 회피 규칙 · 고정 · 누적 적중).</summary>
+public sealed record PlutoLearningBrainStats(int Recipes, int AvoidRules, int Pinned, int TotalHits);
+
+/// <summary>규칙 관리 동작 결과(UI 토스트용 한국어 메시지).</summary>
+public sealed record PlutoRuleActionResult(bool Ok, string MessageKo);
 
 /// <summary>디스크 문서(스키마 버전 포함).</summary>
 public sealed class PlutoDirectorMemoryDocument
@@ -49,6 +68,8 @@ public sealed class PlutoDirectorMemoryDocument
     public List<PlutoLearnedRule> Rules { get; set; } = new();
     /// <summary>📥 갤러리 흡수 완료 프롬프트 해시(정규화 SHA-256 앞 16자) — 재실행 멱등.</summary>
     public List<string> ImportedPromptHashes { get; set; } = new();
+    /// <summary>마지막 오래된 규칙 감쇠 시각(하루 1회 게이트 · 재시작 반복 감쇠 방지).</summary>
+    public DateTime LastDecayUtc { get; set; }
 }
 
 /// <summary>📥 기존 갤러리 학습 흡수 결과.</summary>
@@ -81,6 +102,17 @@ public sealed class PlutoVideoLearningMemoryService
     public const int MaxRules = 200;
     public const int MaxRecipesPerGuidance = 3;
     public const int MaxAvoidPerGuidance = 4;
+    /// <summary>📌 고정 상한 — 고정 규칙은 정리(Prune) 면제이므로 상한이 없으면 MaxRules 가 무력화된다.</summary>
+    public const int MaxPinnedRules = 50;
+    /// <summary>가중치 상한 — 반복 피드백 한 건이 영구 지배하지 않도록.</summary>
+    public const double MaxWeight = 25.0;
+    public const double MinWeight = 0.1;
+    /// <summary>오래된(미고정) 규칙 감쇠 기준 일수 · 1회 감쇠 배율.</summary>
+    public const int StaleDecayDays = 30;
+    public const double StaleDecayFactor = 0.85;
+    /// <summary>마지막 정상본 백업 · 손상본 격리 접미사.</summary>
+    public const string BackupSuffix = ".bak";
+    public const string CorruptSuffix = ".corrupt";
 
     private static readonly string[] StopWords =
     {
@@ -90,6 +122,10 @@ public sealed class PlutoVideoLearningMemoryService
     };
 
     private readonly object _gate = new();
+    /// <summary>저장 직렬화 — 동시 Save 가 같은 .tmp 를 다투거나 오래된 스냅샷이 최신본을 덮어쓰지 않도록(직렬화+쓰기 원자 구간).</summary>
+    private readonly object _saveGate = new();
+    /// <summary>현재 본 파일이 정상본인가(로드/저장 성공) — 손상본을 .bak 로 복사해 백업을 오염시키지 않기 위함.</summary>
+    private bool _mainValid;
     private readonly PlutoDirectorMemoryDocument _doc;
 
     /// <summary>사용자 라이브 경로(%LocalAppData%\PromptFlowStudio\pluto_director_memory.json).</summary>
@@ -99,8 +135,10 @@ public sealed class PlutoVideoLearningMemoryService
     public PlutoVideoLearningMemoryService(string path)
     {
         FilePath = string.IsNullOrWhiteSpace(path) ? DefaultPath() : path;
-        _doc = Load(FilePath) ?? new PlutoDirectorMemoryDocument();
-        if (EnsureSeeds(_doc)) Save();
+        _doc = LoadWithRecovery(FilePath, out var recovered, out _mainValid) ?? new PlutoDirectorMemoryDocument();
+        var dirty = EnsureSeeds(_doc) | recovered;
+        dirty |= ApplyStaleDecayCore(DateTime.UtcNow) > 0;
+        if (dirty) Save();
     }
 
     public string FilePath { get; }
@@ -191,6 +229,7 @@ public sealed class PlutoVideoLearningMemoryService
         var negs = new List<string>(16);
         var ids = new List<string>(8);
         var learned = 0;
+        var touched = false;
         lock (_gate)
         {
             foreach (var r in _doc.Rules)
@@ -198,9 +237,11 @@ public sealed class PlutoVideoLearningMemoryService
                 if (r.Kind != "seed" || (r.AmbientOnly && !isAmbientLoop)) continue;
                 Add(r, anchors, negs, ids);
             }
-            learned += AddTop("recipe", tokens, MaxRecipesPerGuidance, anchors, negs, ids);
-            learned += AddTop("avoid", tokens, MaxAvoidPerGuidance, anchors, negs, ids);
+            var now = DateTime.UtcNow;
+            learned += AddTop("recipe", tokens, MaxRecipesPerGuidance, anchors, negs, ids, now, ref touched);
+            learned += AddTop("avoid", tokens, MaxAvoidPerGuidance, anchors, negs, ids, now, ref touched);
         }
+        if (touched) Save();   // 규칙별 하루 1회 이상 경과 시에만 — 사용 중 규칙이 재시작 후 감쇠되지 않도록 LastUsedUtc 영속
         return new PlutoLearnedGuidance(anchors, negs, ids, learned);
     }
 
@@ -216,7 +257,7 @@ public sealed class PlutoVideoLearningMemoryService
         lock (_gate)
         {
             foreach (var r in _doc.Rules)
-                if (r.Kind == "avoid" && Overlap(r.Keywords, tokens) > 0) { r.Weight += 0.5; r.Hits++; r.UpdatedUtc = DateTime.UtcNow; }
+                if (r.Kind == "avoid" && Overlap(r.Keywords, tokens) > 0) { r.Weight = Bump(r.Weight, 0.5); r.Hits++; r.UpdatedUtc = DateTime.UtcNow; }
             var recipe = BestMatch("recipe", null, tokens, 2);
             var hint = ExtractRecipeHint(rawPrompt, refinedPrompt);
             if (recipe is null)
@@ -227,7 +268,7 @@ public sealed class PlutoVideoLearningMemoryService
             else
             {
                 MergeKeywords(recipe.Keywords, tokens);
-                recipe.Weight += 1.0;
+                recipe.Weight = Bump(recipe.Weight, 1.0);
                 if (hint is not null) recipe.PromptAnchor = hint;
             }
             recipe.Hits++;
@@ -262,7 +303,7 @@ public sealed class PlutoVideoLearningMemoryService
             else
             {
                 MergeKeywords(rule.Keywords, tokens);
-                rule.Weight += 1.0;
+                rule.Weight = Bump(rule.Weight, 1.0);
             }
             rule.Hits++;
             rule.UpdatedUtc = DateTime.UtcNow;
@@ -351,7 +392,7 @@ public sealed class PlutoVideoLearningMemoryService
         else
         {
             MergeKeywords(rule.Keywords, tokens);
-            rule.Weight += 1.0;
+            rule.Weight = Bump(rule.Weight, 1.0);
         }
         rule.Hits++;
         rule.UpdatedUtc = DateTime.UtcNow;
@@ -384,7 +425,7 @@ public sealed class PlutoVideoLearningMemoryService
             else
             {
                 MergeKeywords(rule.Keywords, tokens);
-                rule.Weight += 1.0;
+                rule.Weight = Bump(rule.Weight, 1.0);
             }
             rule.Hits++;
             rule.UpdatedUtc = DateTime.UtcNow;
@@ -445,7 +486,7 @@ public sealed class PlutoVideoLearningMemoryService
                 else
                 {
                     MergeKeywords(recipe.Keywords, tokens);
-                    recipe.Weight += GalleryBaselineWeight;
+                    recipe.Weight = Bump(recipe.Weight, GalleryBaselineWeight);
                     recipe.PromptAnchor ??= hint;
                 }
                 recipe.Hits++;
@@ -560,7 +601,7 @@ public sealed class PlutoVideoLearningMemoryService
         return best;
     }
 
-    private int AddTop(string kind, List<string> tokens, int max, List<string> anchors, List<string> negs, List<string> ids)
+    private int AddTop(string kind, List<string> tokens, int max, List<string> anchors, List<string> negs, List<string> ids, DateTime now, ref bool touched)
     {
         if (tokens.Count == 0) return 0;
         var picked = new List<PlutoLearnedRule>(max);
@@ -568,12 +609,31 @@ public sealed class PlutoVideoLearningMemoryService
         {
             if (r.Kind != kind || Overlap(r.Keywords, tokens) == 0) continue;
             var i = 0;
-            while (i < picked.Count && picked[i].Weight >= r.Weight) i++;
+            while (i < picked.Count && RanksAtLeast(picked[i], r)) i++;
             if (i < max) { picked.Insert(i, r); if (picked.Count > max) picked.RemoveAt(max); }
         }
-        foreach (var r in picked) Add(r, anchors, negs, ids);
+        foreach (var r in picked)
+        {
+            Add(r, anchors, negs, ids);
+            if (now - r.LastUsedUtc >= TimeSpan.FromDays(1)) touched = true;
+            r.LastUsedUtc = now;
+        }
         return picked.Count;
     }
+
+    /// <summary>a 가 b 이상 순위인가 — 📌 고정 우선, 그다음 가중치.</summary>
+    private static bool RanksAtLeast(PlutoLearnedRule a, PlutoLearnedRule b)
+        => a.IsPinned != b.IsPinned ? a.IsPinned : a.Weight >= b.Weight;
+
+    /// <summary>가중치 증감 — [MinWeight, MaxWeight] 고정(NaN → 1.0).</summary>
+    private static double Bump(double w, double delta)
+    {
+        var v = w + delta;
+        return double.IsNaN(v) ? 1.0 : Math.Clamp(v, MinWeight, MaxWeight);
+    }
+
+    /// <summary>마지막 활동 시각(갱신 · 적용 중 최신).</summary>
+    private static DateTime LastActivity(PlutoLearnedRule r) => r.LastUsedUtc > r.UpdatedUtc ? r.LastUsedUtc : r.UpdatedUtc;
 
     private static void Add(PlutoLearnedRule r, List<string> anchors, List<string> negs, List<string> ids)
     {
@@ -638,7 +698,7 @@ public sealed class PlutoVideoLearningMemoryService
             for (var i = 0; i < _doc.Rules.Count; i++)
             {
                 var r = _doc.Rules[i];
-                if (r.Kind == "seed") continue;
+                if (r.Kind == "seed" || r.IsPinned) continue;   // 📌 고정은 정리 면제(상한 MaxPinnedRules)
                 if (idx < 0 || r.Weight < _doc.Rules[idx].Weight || (r.Weight == _doc.Rules[idx].Weight && r.UpdatedUtc < _doc.Rules[idx].UpdatedUtc)) idx = i;
             }
             if (idx < 0) return;
@@ -652,46 +712,233 @@ public sealed class PlutoVideoLearningMemoryService
     {
         Id = r.Id, Kind = r.Kind, Keywords = new List<string>(r.Keywords), PromptAnchor = r.PromptAnchor, NegativeTerms = new List<string>(r.NegativeTerms),
         Reason = r.Reason, CustomNote = r.CustomNote, AmbientOnly = r.AmbientOnly, Weight = r.Weight, Hits = r.Hits, UpdatedUtc = r.UpdatedUtc,
+        IsPinned = r.IsPinned, LastUsedUtc = r.LastUsedUtc,
     };
 
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
 
-    private static PlutoDirectorMemoryDocument? Load(string path)
+    /// <summary>
+    /// 본 파일 → 실패 시 손상본을 <c>.corrupt</c> 로 격리(다음 저장이 덮어써 학습이 소실되지 않도록) 후 <c>.bak</c>(마지막 정상본) 복구.
+    /// <paramref name="recoveredFromBackup"/> = 백업에서 복구됨(본 파일 재기록 필요).
+    /// </summary>
+    private static PlutoDirectorMemoryDocument? LoadWithRecovery(string path, out bool recoveredFromBackup, out bool mainValid)
     {
+        recoveredFromBackup = false;
+        var doc = Load(path, out var corrupt);
+        mainValid = doc is not null;
+        if (doc is not null) return doc;
+        if (corrupt)
+        {
+            try { File.Copy(path, path + CorruptSuffix, overwrite: true); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Program.Log("PlutoVideoLearningMemoryService.Quarantine", ex); }
+        }
+        if (!corrupt && File.Exists(path)) return null;   // IO 잠김 등 — 백업으로 덮어쓰지 않음
+        doc = Load(path + BackupSuffix, out _);
+        if (doc is not null) { recoveredFromBackup = true; Program.Log("PlutoVideoLearningMemoryService.Recovered", new InvalidDataException("백업(.bak)에서 학습 메모리 복구")); }
+        return doc;
+    }
+
+    private static PlutoDirectorMemoryDocument? Load(string path, out bool corrupt)
+    {
+        corrupt = false;
         try
         {
             if (!File.Exists(path)) return null;
             var doc = JsonSerializer.Deserialize<PlutoDirectorMemoryDocument>(File.ReadAllText(path), JsonOpts);
-            if (doc?.Rules is null) return null;
+            if (doc?.Rules is null) { corrupt = true; return null; }
             doc.Rules.RemoveAll(r => r is null || string.IsNullOrWhiteSpace(r.Id));
             doc.ImportedPromptHashes ??= new List<string>();
-            foreach (var r in doc.Rules) { r.Keywords ??= new List<string>(); r.NegativeTerms ??= new List<string>(); }
+            foreach (var r in doc.Rules) Normalize(r);
             return doc;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or NotSupportedException)
+        catch (Exception ex) when (ex is JsonException or NotSupportedException)
         {
             Program.Log("PlutoVideoLearningMemoryService.Load", ex);
-            return null;   // 손상 → seed 로 재시작(원본은 다음 저장 시 덮어씀)
-        }
-    }
-
-    /// <summary>원자적 저장(temp → move) · IO 실패는 로그만.</summary>
-    public void Save()
-    {
-        string json;
-        lock (_gate) json = JsonSerializer.Serialize(_doc, JsonOpts);
-        try
-        {
-            var dir = Path.GetDirectoryName(FilePath);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            var tmp = FilePath + ".tmp";
-            File.WriteAllText(tmp, json, new UTF8Encoding(false));
-            File.Move(tmp, FilePath, overwrite: true);
+            corrupt = true;
+            return null;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            Program.Log("PlutoVideoLearningMemoryService.Save", ex);
+            Program.Log("PlutoVideoLearningMemoryService.Load", ex);
+            return null;
         }
+    }
+
+    /// <summary>구 스키마/수기 편집 보정 — null 목록 · NaN/범위 밖 가중치 · 누락 LastUsedUtc(→ UpdatedUtc).</summary>
+    private static void Normalize(PlutoLearnedRule r)
+    {
+        r.Keywords ??= new List<string>();
+        r.NegativeTerms ??= new List<string>();
+        r.Kind ??= "seed";
+        if (double.IsNaN(r.Weight) || double.IsInfinity(r.Weight)) r.Weight = 1.0;
+        r.Weight = Math.Clamp(r.Weight, MinWeight, MaxWeight);
+        if (r.LastUsedUtc == default) r.LastUsedUtc = r.UpdatedUtc;
+        if (r.Kind == "seed") r.IsPinned = false;
+    }
+
+    /// <summary>원자적 저장(temp → move) · 직전 정상본은 <c>.bak</c> 로 보존 · 동시 저장 직렬화 · IO 실패는 로그만.</summary>
+    public void Save()
+    {
+        lock (_saveGate)
+        {
+            string json;
+            lock (_gate) json = JsonSerializer.Serialize(_doc, JsonOpts);
+            try
+            {
+                var dir = Path.GetDirectoryName(FilePath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                var tmp = FilePath + ".tmp";
+                File.WriteAllText(tmp, json, new UTF8Encoding(false));
+                if (_mainValid && File.Exists(FilePath)) File.Copy(FilePath, FilePath + BackupSuffix, overwrite: true);   // 정상본만 백업(손상본으로 .bak 오염 금지)
+                File.Move(tmp, FilePath, overwrite: true);
+                _mainValid = true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Program.Log("PlutoVideoLearningMemoryService.Save", ex);
+            }
+        }
+    }
+
+    // ── 🧠 학습 뇌 관리(목록 · 📌 고정 · 🗑️ 삭제 · 🧹 미고정 초기화 · 오래된 규칙 감쇠) ──
+
+    /// <summary>학습(비 seed) 규칙 목록 — 📌 고정 → 가중치 → 최근 활동 순(복사본).</summary>
+    public IReadOnlyList<PlutoLearnedRule> ListRules(PlutoRuleFilter filter = PlutoRuleFilter.All)
+    {
+        var list = new List<PlutoLearnedRule>();
+        lock (_gate)
+        {
+            foreach (var r in _doc.Rules)
+            {
+                if (r.Kind == "seed") continue;
+                var keep = filter switch
+                {
+                    PlutoRuleFilter.Recipes => r.Kind == "recipe",
+                    PlutoRuleFilter.Avoid => r.Kind == "avoid",
+                    PlutoRuleFilter.Pinned => r.IsPinned,
+                    _ => true,
+                };
+                if (keep) list.Add(Clone(r));
+            }
+        }
+        list.Sort(static (a, b) =>
+        {
+            if (a.IsPinned != b.IsPinned) return a.IsPinned ? -1 : 1;
+            var w = b.Weight.CompareTo(a.Weight);
+            return w != 0 ? w : LastActivity(b).CompareTo(LastActivity(a));
+        });
+        return list;
+    }
+
+    /// <summary>학습 뇌 요약 통계.</summary>
+    public PlutoLearningBrainStats GetStats()
+    {
+        int recipes = 0, avoid = 0, pinned = 0, hits = 0;
+        lock (_gate)
+        {
+            foreach (var r in _doc.Rules)
+            {
+                if (r.Kind == "recipe") recipes++;
+                else if (r.Kind == "avoid") avoid++;
+                else continue;
+                if (r.IsPinned) pinned++;
+                hits += r.Hits;
+            }
+        }
+        return new PlutoLearningBrainStats(recipes, avoid, pinned, hits);
+    }
+
+    /// <summary>📌 고정/해제 토글 — seed 불가 · 고정 상한 <see cref="MaxPinnedRules"/>.</summary>
+    public PlutoRuleActionResult TogglePinRule(string? id)
+    {
+        bool pinned;
+        lock (_gate)
+        {
+            var r = Find(id);
+            if (r is null) return new PlutoRuleActionResult(false, "⚠ 규칙을 찾을 수 없습니다(이미 삭제됨).");
+            if (r.Kind == "seed") return new PlutoRuleActionResult(false, "⚠ 기본(seed) 규칙은 항상 적용되어 고정 대상이 아닙니다.");
+            if (!r.IsPinned)
+            {
+                var n = 0;
+                foreach (var x in _doc.Rules) if (x.IsPinned) n++;
+                if (n >= MaxPinnedRules) return new PlutoRuleActionResult(false, "⚠ 고정 한도(" + MaxPinnedRules.ToString(CultureInfo.InvariantCulture) + "건) 초과 — 다른 규칙 고정을 먼저 해제하세요.");
+            }
+            r.IsPinned = !r.IsPinned;
+            pinned = r.IsPinned;
+        }
+        Save();
+        RaiseChanged();
+        return new PlutoRuleActionResult(true, pinned ? "📌 고정됨 — 유사 프롬프트에서 최우선 적용 · 감쇠/정리 면제" : "📌 고정 해제됨");
+    }
+
+    /// <summary>🗑️ 학습 규칙 1건 삭제 — seed · 📌 고정 규칙은 거부(고정 해제 후 삭제).</summary>
+    public PlutoRuleActionResult DeleteRule(string? id)
+    {
+        lock (_gate)
+        {
+            var r = Find(id);
+            if (r is null) return new PlutoRuleActionResult(false, "⚠ 규칙을 찾을 수 없습니다(이미 삭제됨).");
+            if (r.Kind == "seed") return new PlutoRuleActionResult(false, "⚠ 기본(seed) 규칙은 삭제할 수 없습니다.");
+            if (r.IsPinned) return new PlutoRuleActionResult(false, "⚠ 고정된 규칙입니다 — 📌 고정 해제 후 삭제하세요.");
+            _doc.Rules.Remove(r);
+        }
+        Save();
+        RaiseChanged();
+        return new PlutoRuleActionResult(true, "🗑️ 규칙 삭제됨");
+    }
+
+    /// <summary>
+    /// 🧹 미고정 학습 초기화 — 고정되지 않은 학습 규칙 전부 삭제 · seed 가중치 1.0 복원 · 갤러리 흡수 해시 비움(재흡수 가능). 반환 = 삭제 건수.
+    /// </summary>
+    public int ResetUnpinnedRules()
+    {
+        int removed;
+        lock (_gate)
+        {
+            removed = _doc.Rules.RemoveAll(static r => r.Kind != "seed" && !r.IsPinned);
+            foreach (var r in _doc.Rules) if (r.Kind == "seed") r.Weight = 1.0;
+            _doc.ImportedPromptHashes.Clear();
+            EnsureSeeds(_doc);
+        }
+        Save();
+        RaiseChanged();
+        return removed;
+    }
+
+    /// <summary>
+    /// ⏳ 오래된 규칙 감쇠 — 미고정 학습 규칙 중 마지막 활동이 <see cref="StaleDecayDays"/> 일을 넘긴 것의 가중치 ×<see cref="StaleDecayFactor"/>(하한 MinWeight).
+    /// 하루 1회 게이트(재시작마다 반복 감쇠 금지). 반환 = 감쇠된 규칙 수.
+    /// </summary>
+    public int ApplyStaleDecay(DateTime nowUtc)
+    {
+        var n = ApplyStaleDecayCore(nowUtc);
+        if (n > 0) { Save(); RaiseChanged(); }
+        return n;
+    }
+
+    private int ApplyStaleDecayCore(DateTime nowUtc)
+    {
+        var n = 0;
+        lock (_gate)
+        {
+            if (nowUtc - _doc.LastDecayUtc < TimeSpan.FromDays(1)) return 0;
+            _doc.LastDecayUtc = nowUtc;
+            var cutoff = nowUtc - TimeSpan.FromDays(StaleDecayDays);
+            foreach (var r in _doc.Rules)
+            {
+                if (r.Kind == "seed" || r.IsPinned || LastActivity(r) >= cutoff || r.Weight <= MinWeight) continue;
+                r.Weight = Math.Max(MinWeight, r.Weight * StaleDecayFactor);
+                n++;
+            }
+        }
+        return n;
+    }
+
+    private PlutoLearnedRule? Find(string? id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return null;
+        foreach (var r in _doc.Rules) if (string.Equals(r.Id, id, StringComparison.Ordinal)) return r;
+        return null;
     }
 
     private void RaiseChanged()
