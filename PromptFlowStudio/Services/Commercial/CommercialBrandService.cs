@@ -17,7 +17,9 @@ public sealed record BrandKitProfile(
     string LogoImagePath,
     WatermarkPlacement WatermarkPlacement,
     string BrandPrimaryColorHex,
-    string DisclaimerText);
+    string DisclaimerText,
+    string? ProductColorMaterial = null,
+    string? LightingTone = null);
 
 public sealed record CommercialAdSpec(
     CommercialAdFormat Format,
@@ -67,6 +69,9 @@ public sealed class CommercialBrandService
     public const string MetaCta = "commercial.cta";
     public const string MetaDisclaimer = "commercial.disclaimer";
     public const string MetaProductImage = "commercial.productImage";
+    /// <summary>🔒 브랜드 아이덴티티 앵커 — 제품 컬러/소재 · 조명 톤(전 샷 고정).</summary>
+    public const string MetaProductLook = "commercial.productLook";
+    public const string MetaLightingTone = "commercial.lightingTone";
     /// <summary>후처리 결과 — "burned"(번인 완료) · "virtual"(ffmpeg 부재 · 원본 유지) · "failed".</summary>
     public const string MetaOverlayApplied = "commercial.overlayApplied";
     /// <summary>외부 연동 별칭 키(작업 지시서 규격) — 표준 키 부재 시 대체 조회.</summary>
@@ -131,6 +136,9 @@ public sealed class CommercialBrandService
           .Append(", keep ").Append(SafeZoneFor(brand.WatermarkPlacement)).Append(" clear for logo watermark")
           .Append(", end card CTA \"").Append(cta).Append('"')
           .Append(", disclaimer \"").Append(disclaimer).Append('"');
+        var look = CleanAnchor(brand.ProductColorMaterial);
+        var lighting = CleanAnchor(brand.LightingTone);
+        AppendIdentityAnchors(sb, brandName, look, lighting, cta);
         var prompt = sb.ToString();
 
         var overlay = new CommercialOverlayMetadata(brandName, brand.LogoImagePath ?? "", brand.WatermarkPlacement, color, disclaimer, cta, aspect, resolution);
@@ -144,6 +152,13 @@ public sealed class CommercialBrandService
             ReferenceImagePath = productImage,
             Metadata = BuildJobMetadata(spec.Format, overlay, productImage),
         };
+        if (look is not null || lighting is not null)
+        {
+            var meta = new Dictionary<string, string>(job.Metadata!, StringComparer.Ordinal);
+            if (look is not null) meta[MetaProductLook] = look;
+            if (lighting is not null) meta[MetaLightingTone] = lighting;
+            job.Metadata = meta;
+        }
         return new CommercialPromptPackage(prompt, overlay, job);
     }
 
@@ -220,7 +235,7 @@ public sealed class CommercialBrandService
             if (fontFile is not null) fc.Append("fontfile=").Append(PromptFlowStudio.Services.Media.FontResolver.EscapeDrawPath(fontFile)).Append(':');
             fc.Append("fontcolor=white:fontsize=h/40:box=1:boxcolor=black@0.45:boxborderw=8:x=(w-text_w)/2:y=h-text_h-24[vout]");
         }
-        else fc.Append(";[v1]null[vout]");
+        else fc.Append(fc.Length > 0 ? ";[v1]null[vout]" : "[0:v]null[vout]");   // 로고·디스클레이머 모두 없으면 원본 패스스루(선행 ';' 필터 그래프 파손 방지)
 
         args.Add("-filter_complex"); args.Add(fc.ToString());
         args.Add("-map"); args.Add("[vout]");
@@ -230,6 +245,35 @@ public sealed class CommercialBrandService
         args.Add("-movflags"); args.Add("+faststart");
         args.Add(output);
         return args.ToArray();
+    }
+
+    /// <summary>
+    /// 🔒 브랜드 아이덴티티 앵커 — 브랜드명 · 제품 컬러/소재 · 조명 톤 · CTA 프레이밍을 "모든 샷 동일" 지시로 고정.
+    ///   제품 룩/조명 모두 미입력 시 생략(기존 프롬프트 계약 유지).
+    /// </summary>
+    public static void AppendIdentityAnchors(StringBuilder sb, string brandName, string? productLook, string? lightingTone, string cta)
+    {
+        ArgumentNullException.ThrowIfNull(sb);
+        if (productLook is null && lightingTone is null) return;
+        sb.Append(", identity lock across every shot: \"").Append(brandName).Append("\" product");
+        if (productLook is not null) sb.Append(" in exact ").Append(productLook).Append(" color and material");
+        if (lightingTone is not null) sb.Append(", ").Append(lightingTone).Append(" lighting tone held constant");
+        sb.Append(", final frame frames the product beside CTA \"").Append(cta).Append('"');
+    }
+
+    /// <summary>앵커 입력 정리 — 제어문자/따옴표 제거 · 80자 상한 · 빈 값 null.</summary>
+    public static string? CleanAnchor(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var sb = new StringBuilder(raw.Length);
+        foreach (var c in raw.Trim())
+        {
+            if (char.IsControl(c) || c == '"') continue;
+            sb.Append(c);
+            if (sb.Length >= 80) break;
+        }
+        var s = sb.ToString().Trim().TrimEnd(',', '.', ' ');
+        return s.Length == 0 ? null : s;
     }
 
     private static string LookFor(CommercialAdFormat format) => format switch

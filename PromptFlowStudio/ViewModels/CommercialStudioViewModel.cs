@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using PromptFlowStudio.Services.AI;
 using PromptFlowStudio.Services.Commercial;
 using PromptFlowStudio.Services.Render;
 
@@ -6,21 +8,24 @@ namespace PromptFlowStudio.ViewModels;
 
 /// <summary>
 /// [PromptFlowStudio] 커머셜 브랜드 스튜디오 뷰모델 — 브랜드 킷 + 포맷 프리셋 → 커머셜 프롬프트 합성 · 렌더 큐 전송.
-
 ///   ▸ 포맷 변경 시 길이(6/15/30초)·기본 화면비가 프리셋으로 동기화 — 화면비는 이후 수동 토글 가능.
-
+///   ▸ 🧠 플루토 학습 메모리(선택 주입) — 👍 레시피 앵커 부착 · 👎 회피 네거티브 병합. 브랜드명/제품 룩과 충돌하는 학습 네거티브는 제외(브랜드 앵커 우선).
+///   ▸ 합성 후 입력이 바뀌었으면 전송 시 자동 재합성 — 낡은 프롬프트가 큐에 들어가지 않음.
 /// </summary>
 public sealed class CommercialStudioViewModel
 {
     private readonly CommercialBrandService _brand;
     private readonly IRenderQueueService _queue;
+    private readonly PlutoVideoLearningMemoryService? _memory;
     private CommercialAdFormat _format = CommercialAdFormat.Feed15s;
     private Guid _exportedJobId;
+    private string? _packageFingerprint;
 
-    public CommercialStudioViewModel(CommercialBrandService brand, IRenderQueueService queue)
+    public CommercialStudioViewModel(CommercialBrandService brand, IRenderQueueService queue, PlutoVideoLearningMemoryService? memory = null)
     {
         _brand = brand ?? throw new ArgumentNullException(nameof(brand));
         _queue = queue ?? throw new ArgumentNullException(nameof(queue));
+        _memory = memory;
     }
 
     public event Action? Changed;
@@ -35,6 +40,10 @@ public sealed class CommercialStudioViewModel
     public string ProductConcept { get; set; } = "";
     public string CtaText { get; set; } = "지금 구매하기";
     public string AspectRatio { get; set; } = CommercialBrandService.DefaultAspectFor(CommercialAdFormat.Feed15s);
+    /// <summary>🔒 제품 컬러/소재 앵커(예: matte white ceramic) — 전 샷 고정.</summary>
+    public string ProductColorMaterial { get; set; } = "";
+    /// <summary>🔒 조명 톤 앵커(예: soft warm daylight) — 전 샷 고정.</summary>
+    public string LightingTone { get; set; } = "";
 
     public CommercialAdFormat SelectedFormat
     {
@@ -54,6 +63,12 @@ public sealed class CommercialStudioViewModel
     public string? StatusMessage { get; private set; }
     /// <summary>직전 전송 성공 작업 — UI 토스트 · 렌더 큐 이동 안내.</summary>
     public Guid? LastExportedJobId => _exportedJobId == Guid.Empty ? null : _exportedJobId;
+    /// <summary>직전 합성에 적용된 🧠 플루토 가이던스(충돌 네거티브 제외 후).</summary>
+    public PlutoLearnedGuidance LastGuidance { get; private set; } = PlutoLearnedGuidance.Empty;
+    public bool PlutoConnected => _memory is not null;
+    public string PlutoBadge => _memory is null ? "🧠 Pluto 메모리 미연결" : PlutoStudioGuidance.BadgeText(LastGuidance);
+    /// <summary>합성 이후 입력이 바뀌어 다음 전송 시 재합성될 예정인지.</summary>
+    public bool IsPackageStale => LastPackage is not null && !string.Equals(_packageFingerprint, Fingerprint(), StringComparison.Ordinal);
 
     public void ToggleAspect()
     {
@@ -63,19 +78,32 @@ public sealed class CommercialStudioViewModel
 
     public CommercialPromptPackage GenerateAdPrompt()
     {
-        var kit = new BrandKitProfile(BrandName, LogoImagePath, SelectedPlacement, PrimaryColorHex, DisclaimerText);
+        var kit = new BrandKitProfile(BrandName, LogoImagePath, SelectedPlacement, PrimaryColorHex, DisclaimerText, ProductColorMaterial, LightingTone);
         var spec = CommercialBrandService.Preset(_format, AspectRatio, CtaText);
-        LastPackage = _brand.SynthesizeCommercialPrompt(ProductConcept, kit, spec, ProductImagePath);
-        StatusMessage = "커머셜 프롬프트 합성 완료 · " + LastPackage.Overlay.Resolution;
+        var pkg = _brand.SynthesizeCommercialPrompt(ProductConcept, kit, spec, ProductImagePath);
+
+        var guidance = PlutoStudioGuidance.Resolve(_memory, GuidanceKey());
+        guidance = PlutoStudioGuidance.WithoutConflicts(guidance, ProtectedTerms());
+        if (!guidance.IsEmpty)
+        {
+            var prompt = PlutoStudioGuidance.ApplyAnchors(pkg.Prompt, guidance);
+            pkg.Job.Prompt = prompt;
+            pkg.Job.Metadata = PlutoStudioGuidance.WithGuidanceMeta(pkg.Job.Metadata, guidance);
+            pkg = pkg with { Prompt = prompt };
+        }
+        LastGuidance = guidance;
+        LastPackage = pkg;
+        _packageFingerprint = Fingerprint();
+        StatusMessage = "커머셜 프롬프트 합성 완료 · " + pkg.Overlay.Resolution + (guidance.LearnedCount > 0 ? " · " + PromptPreflightDirector.LearnedLabel(guidance.LearnedCount) : "");
         Raise();
-        return LastPackage;
+        return pkg;
     }
 
-    /// <summary>합성 결과를 렌더 큐에 Queued 로 적재 — 미합성 시 먼저 합성. 적재 성공 여부 반환.</summary>
+    /// <summary>합성 결과를 렌더 큐에 Queued 로 적재 — 미합성 · 기전송 · 입력 변경 시 먼저 (재)합성. 적재 성공 여부 반환.</summary>
     public bool ExportToRenderQueue()
     {
-        // 이미 전송한 작업이면 새 JobId 로 재합성 — 큐의 중복 차단에 걸리지 않게
-        var pkg = LastPackage is null || LastPackage.Job.JobId == _exportedJobId ? GenerateAdPrompt() : LastPackage;
+        // 이미 전송한 작업이면 새 JobId 로 재합성 — 큐의 중복 차단에 걸리지 않게. 합성 후 입력이 바뀌었으면 낡은 프롬프트 대신 재합성.
+        var pkg = LastPackage is null || LastPackage.Job.JobId == _exportedJobId || IsPackageStale ? GenerateAdPrompt() : LastPackage;
         var added = _queue.Enqueue(new[] { pkg.Job });
         if (added > 0)
         {
@@ -89,6 +117,25 @@ public sealed class CommercialStudioViewModel
         Raise();
         return added > 0;
     }
+
+    /// <summary>로고 제거 — 지정 경로(또는 전체)가 현재 브랜드 킷 로고면 비움. 반환 = 비웠는지.</summary>
+    public bool ClearLogo(string? path = null)
+    {
+        if (string.IsNullOrEmpty(LogoImagePath)) return false;
+        if (path is not null && !string.Equals(LogoImagePath, path, StringComparison.OrdinalIgnoreCase)) return false;
+        LogoImagePath = "";
+        Raise();
+        return true;
+    }
+
+    /// <summary>🧠 가이던스 조회 키 — 브랜드 · 제품 컨셉 · 룩 · 조명(커머셜 스팟 문맥).</summary>
+    public string GuidanceKey() =>
+        "commercial product spot " + (BrandName ?? "").Trim() + " " + (ProductConcept ?? "").Trim() + " " + (ProductColorMaterial ?? "").Trim() + " " + (LightingTone ?? "").Trim();
+
+    private List<string?> ProtectedTerms() => new(4) { BrandName, ProductConcept, ProductColorMaterial, LightingTone };
+
+    private string Fingerprint() => string.Join("\u001f", BrandName, LogoImagePath, ProductImagePath, PrimaryColorHex, SelectedPlacement.ToString(),
+        DisclaimerText, ProductConcept, CtaText, AspectRatio, _format.ToString(), ProductColorMaterial, LightingTone);
 
     private void Raise()
     {

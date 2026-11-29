@@ -49,6 +49,9 @@
             <label class="cb-opt">필수 표기사항(유료광고/심의필)</label>
             <input class="cb-in" @bind="Vm.DisclaimerText" />
             <input class="cb-in" @bind="Vm.CtaText" placeholder="CTA (예: 지금 구매하기)" />
+            <label class="cb-opt">🔒 아이덴티티 앵커(전 샷 고정)</label>
+            <input class="cb-in" @bind="Vm.ProductColorMaterial" placeholder="제품 컬러/소재 (예: matte white ceramic)" />
+            <input class="cb-in" @bind="Vm.LightingTone" placeholder="조명 톤 (예: soft warm daylight)" />
         </section>
 
         <section class="cb-card">
@@ -77,6 +80,9 @@
             <button class="cb-btn ghost" @onclick="GenerateAd">커머셜 프롬프트 합성</button>
             <button class="cb-btn" @onclick="ExportAd">🎬 커머셜 렌더 전송</button>
             <span class="cb-note">전송 @(Vm.DispatchedCount)건@(Vm.StatusMessage is null ? "" : " · " + Vm.StatusMessage)</span>
+            <span class="cb-state @(Vm.LastGuidance.LearnedCount > 0 ? "ok" : null) ck-badge" title="합성 시 🧠 학습 레시피 앵커 부착 · 회피 네거티브 병합(브랜드/제품 룩과 충돌하는 회피 용어는 제외)">@(Vm.PlutoBadge)</span>
+            @if (Vm.IsPackageStale) { <span class="cb-note warn">✏️ 입력이 바뀌었습니다 — 전송 시 자동 재합성</span> }
+            @if (_vmError is not null) { <span class="cb-note warn">@_vmError</span> }
             <span class="cb-note">📦 제품 I2V 참조: @(string.IsNullOrWhiteSpace(Vm.ProductImagePath) ? "없음(아래 제품 사진 업로드 시 자동 연결)" : System.IO.Path.GetFileName(Vm.ProductImagePath))</span>
             @if (_exportToast is not null)
             {
@@ -97,7 +103,7 @@
                 <InputFile class="cb-file" OnChange="OnLogoPicked" accept="image/png,image/webp,image/jpeg" disabled="@_running" />
                 <span>🏷️ 브랜드 로고 @(_logoPath is null ? "(선택 · 투명 PNG 권장)" : "· " + System.IO.Path.GetFileName(_logoPath))</span>
             </label>
-            @if (_logoPath is not null) { <button class="cb-link" @onclick="() => _logoPath = null">로고 제거</button> }
+            @if (_logoPath is not null) { <button class="cb-link" @onclick="RemoveLogo">로고 제거</button> }
             <label class="cb-drop">
                 <InputFile class="cb-file" OnChange="OnScenesPicked" accept="video/mp4,video/quicktime,video/webm" multiple disabled="@_running" />
                 <span>🎞️ 테마 장면 영상 추가(MP4 · 최대 12개)</span>
@@ -300,6 +306,9 @@
     .ck-fmt { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 9px 11px; border-radius: 10px; border: 1px solid var(--line); background: var(--card-2); color: var(--text-primary); cursor: pointer; text-align: left; }
     .ck-fmt small { color: var(--text-muted); font-size: 11px; }
     .ck-fmt.on { border-color: #ff4f8b; box-shadow: 0 0 0 1px #ff4f8b inset; }
+    .ck-badge { align-self: flex-start; font-weight: 700; }
+    .cb-card > .cb-btn { flex: 0 0 auto; }   /* 열 방향 카드에서 flex:1 버튼이 세로로 늘어나 빈 공간을 만드는 문제 차단 */
+    .ck-grid { align-items: start; }
     @@media (max-width: 1100px) { .ck-grid { grid-template-columns: 1fr; } }
     @@media (max-width: 720px) { .cb-row { flex-wrap: wrap; } }
 </style>
@@ -352,21 +361,34 @@
 
     private void SelectFormat(CommercialAdFormat f) => Vm.SelectedFormat = f;
 
+    private string? _vmError;   // 합성/전송 실패는 버튼 바로 아래에 표시(기존엔 ③ 카드 토스트로 가서 보이지 않았음)
+
     private void GenerateAd()
     {
+        _vmError = null;
         try { Vm.GenerateAdPrompt(); }
-        catch (Exception ex) { _toast = "커머셜 프롬프트 합성 실패: " + ex.Message; Program.Log("CommercialStudio.Generate", ex); }
+        catch (Exception ex) { _vmError = "⚠ 커머셜 프롬프트 합성 실패: " + ex.Message; Program.Log("CommercialStudio.Generate", ex); }
     }
 
     private void ExportAd()
     {
         _exportToast = null;
+        _vmError = null;
         try
         {
             if (string.IsNullOrWhiteSpace(Vm.ProductImagePath) && _productPath is not null) Vm.ProductImagePath = _productPath;
             if (Vm.ExportToRenderQueue()) _exportToast = "✅ " + Vm.StatusMessage;
+            else _vmError = "⚠ " + Vm.StatusMessage;
         }
-        catch (Exception ex) { _toast = "렌더 큐 전송 실패: " + ex.Message; Program.Log("CommercialStudio.Export", ex); }
+        catch (Exception ex) { _vmError = "⚠ 렌더 큐 전송 실패: " + ex.Message; Program.Log("CommercialStudio.Export", ex); }
+    }
+
+    // 로고 제거는 브랜드 킷(렌더 작업 번인 대상)에서도 해제 — 기존엔 화면에서만 사라지고 커머셜 작업에 계속 번인됐음.
+    private void RemoveLogo()
+    {
+        var removed = _logoPath;
+        _logoPath = null;
+        if (removed is not null) Vm.ClearLogo(removed);
     }
 
     protected override void OnInitialized()
@@ -509,7 +531,12 @@
     private async Task OnLogoPicked(InputFileChangeEventArgs e)
     {
         var p = await SaveUploadAsync(e.File, "logo", 8L * 1024 * 1024, ".png");
-        if (p is not null) { _logoPath = p; if (string.IsNullOrWhiteSpace(Vm.LogoImagePath)) Vm.LogoImagePath = p; }
+        if (p is not null)
+        {
+            // 브랜드 킷 로고가 비었거나 직전 업로드 로고였으면 새 로고로 교체(기존엔 첫 로고가 영구 고정돼 교체 업로드가 무시됐음)
+            if (string.IsNullOrWhiteSpace(Vm.LogoImagePath) || string.Equals(Vm.LogoImagePath, _logoPath, StringComparison.OrdinalIgnoreCase)) Vm.LogoImagePath = p;
+            _logoPath = p;
+        }
     }
 
     private async Task OnScenesPicked(InputFileChangeEventArgs e)
