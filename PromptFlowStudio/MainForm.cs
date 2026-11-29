@@ -910,6 +910,7 @@ public sealed class MainForm : Form
         services.AddSingleton<PromptFlowStudio.Services.AI.Wan.WanBackendFactory>();
         services.AddSingleton<PromptFlowStudio.Services.Flow.FlowExecutionPipeline>();                // v5.5 DAG 노드 실행기(프롬프트→모션→Wan→프리뷰 팩토리 + 기본 그래프 · WanRenderClient 직결)
         services.AddSingleton<PromptFlowStudio.Services.Ui.GalleryAutoSaveService>();                 // v5.6 플로우 생성 자산 → Project.Gallery + 미디어 폴더 자동 등록
+        services.AddSingleton(sp => new PromptFlowStudio.Services.Ui.LoginBackgroundService(sp.GetRequiredService<ILocalMediaService>()));   // 🎬 PLUTO CORE 로그인 배경 영상(검증 · 관리 사본 · 기본 배경 폴백)
         // ── v5.8.2: AI 15초 컷다운 — ffmpeg Process 실행(#if WINDOWS) 의존이라 데스크톱 전용(모바일 미등록).
         services.AddSingleton<PromptFlowStudio.Services.Wan.AiShortsCutdownEngine>();
         services.AddSingleton<MultiPlatformSafeZoneService>();  // 멀티 플랫폼 세이프존(숏츠/릴스/틱톡 UI 가림 회피 자막·뱃지 Y 보정)

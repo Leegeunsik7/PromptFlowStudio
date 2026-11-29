@@ -77,16 +77,11 @@ public static class MultiCutContinuity
     public static string Apply(string? prompt, MultiCutAnchor anchor, int cutIndex, PlutoLearnedGuidance? guidance = null)
     {
         var p = (prompt ?? "").Trim().TrimEnd(',', ' ');
-        if (guidance is { } g)
+        if (guidance is { PromptAnchors.Count: > 0 } g)
         {
-            var n = 0;
-            for (var i = 0; i < g.PromptAnchors.Count && n < MaxLearnedAnchors; i++)
-            {
-                var a = g.PromptAnchors[i];
-                if (string.IsNullOrWhiteSpace(a)) continue;
-                n++;
-                p = AppendOnce(p, a.Trim(), null);
-            }
+            // 👍/👎 학습 앵커 우선 → 범용 seed 앵커 보충(PlutoStudioGuidance 와 동일 규칙) — seed 가 상한을 선점해 학습 레시피가 잘리던 문제 방지.
+            var picked = PlutoStudioGuidance.PickAnchors(g, MaxLearnedAnchors);
+            for (var i = 0; i < picked.Count; i++) p = AppendOnce(p, picked[i], null);
         }
         if (cutIndex <= 1) return p;
         if (anchor.Wardrobe is { } w && !ContainsIc(anchor.Subject, w)) p = AppendOnce(p, w, WardrobePrefix);

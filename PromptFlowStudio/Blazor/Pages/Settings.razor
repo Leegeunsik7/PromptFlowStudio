@@ -9,6 +9,9 @@
 @inject PromptFlowStudio.Services.Platform.IClipboardService Clipboard
 @inject PromptFlowStudio.Services.Pluto.IPlutoYouTubeApiSyncService YouTubeApi
 @inject PromptFlowStudio.Services.Pluto.IPlutoAutonomousActivityFeedService ActivityFeed
+@inject PromptFlowStudio.Services.Ui.LoginBackgroundService LoginBg
+@inject PromptFlowStudio.Services.Media.ILocalMediaService LocalMedia
+@inject PromptFlowStudio.Services.Platform.IFilePickerService FilePicker
 @using PromptFlowStudio.Services.Pluto
 @using System.Globalization
 @implements IDisposable
@@ -57,6 +60,7 @@ else
         <button class="st-tab @(_tab == Tab.License ? "on" : null)" @onclick="() => _tab = Tab.License">🪪 라이선스 관리</button>
         <button class="st-tab @(_tab == Tab.Deploy ? "on" : null)" @onclick="() => _tab = Tab.Deploy">🚀 보안·배포</button>
         <button class="st-tab @(_tab == Tab.Admins ? "on" : null)" @onclick="() => _tab = Tab.Admins">🛡️ 관리자 명부</button>
+        <button class="st-tab @(_tab == Tab.LoginBg ? "on" : null)" data-settings-tab="loginbg" @onclick="OpenLoginBgTab">🎞️ 로그인 배경</button>
     </nav>
 
     @if (!Session.IsAdmin)
@@ -270,10 +274,91 @@ else
     {
         <AdminRosterPanel />
     }
+    else if (_tab == Tab.LoginBg)
+    {
+        @* 🎬 PLUTO CORE 로그인 배경 — 렌더 MP4(15초 앰비언트 우선) 선택 → 16:9 무음 루프 미리보기 → 원클릭 저장 · 기본 배경 복원. *@
+        <section class="lb" data-login-bg-panel="1">
+            <div class="lb-head">
+                <div>
+                    <div class="lb-title">🎬 PLUTO CORE 로그인 배경 영상</div>
+                    <div class="lb-cur" data-login-bg-current="@(_lbCurrent.IsCustom ? "custom" : "default")">
+                        현재: @(_lbCurrent.IsCustom ? "🎞️ " + System.IO.Path.GetFileName(LoginBg.SourcePath ?? _lbCurrent.ConfiguredPath ?? "") : "🌌 기본 배경(OLED Neon Flow · 다크 네이비)")
+                    </div>
+                    @if (_lbCurrent.WarningKorean is { Length: > 0 } lw) { <div class="lb-warn" role="alert" data-login-bg-warning="1">⚠ @(lw)</div> }
+                </div>
+                <div class="lb-actions">
+                    <button class="dh-btn" disabled="@_lbBusy" @onclick="PickLoginBgFile">📂 MP4 찾기…</button>
+                    <button class="dh-btn" disabled="@_lbBusy" @onclick="RefreshLoginBgCandidatesAsync">🔄 목록 새로고침</button>
+                </div>
+            </div>
+            <div class="lb-body">
+                <div class="lb-preview">
+                    @if (_lbPreviewUrl is { Length: > 0 } pu)
+                    {
+                        <video @key="pu" src="@pu" autoplay loop muted playsinline preload="metadata" disablepictureinpicture></video>
+                    }
+                    else
+                    {
+                        <div class="lb-ph">영상을 선택하면 여기에서 무음 루프로 미리 봅니다</div>
+                    }
+                </div>
+                <div class="lb-side">
+                    <div class="lb-sel">@(string.IsNullOrEmpty(_lbSelected) ? "선택된 영상 없음" : System.IO.Path.GetFileName(_lbSelected))</div>
+                    @if (_lbValidation is { } lv)
+                    {
+                        <div class="lb-val @(lv.Ok ? "ok" : "bad")" data-login-bg-valid="@(lv.Ok ? "1" : "0")">@(lv.MessageKorean)</div>
+                    }
+                    @if (_lbOutsideRoot) { <div class="lb-note">📦 미디어 폴더 밖 파일 — 저장 시 앱 미디어 폴더로 복사되어 재생됩니다(미리보기가 안 보일 수 있음).</div> }
+                    <div class="lb-btns">
+                        <button class="dh-btn lb-save" data-login-bg-save="1" disabled="@(_lbBusy || _lbValidation is not { Ok: true })" @onclick="SaveLoginBgAsync">@(_lbBusy ? "⏳ 저장 중…" : "💾 로그인 배경으로 저장")</button>
+                        <button class="dh-btn lb-reset" data-login-bg-reset="1" disabled="@(_lbBusy || !_lbCurrent.IsCustom && _lbCurrent.ConfiguredPath is null)" @onclick="ResetLoginBgAsync">↩️ 기본 배경으로 복원</button>
+                    </div>
+                    @if (_lbToast is { Length: > 0 } lt) { <div class="lb-toast" role="status" data-login-bg-toast="1">@(lt)</div> }
+                </div>
+            </div>
+            <div class="lb-list" data-login-bg-candidates="@(_lbCandidates.Count.ToString(CultureInfo.InvariantCulture))">
+                @if (_lbLoading) { <div class="lb-ph">⏳ 미디어 폴더 스캔 중…</div> }
+                else if (_lbCandidates.Count == 0) { <div class="lb-ph">미디어 폴더에 렌더된 MP4 가 없습니다 — [📂 MP4 찾기…]로 직접 선택하세요.</div> }
+                @foreach (var c in _lbCandidates)
+                {
+                    var cRef = c;
+                    <button class="lb-item @(string.Equals(_lbSelected, c.FullPath, StringComparison.OrdinalIgnoreCase) ? "on" : null)" title="@(c.FullPath)" @onclick="() => SelectLoginBg(cRef.FullPath)">
+                        @if (c.IsAmbient15s) { <span class="lb-badge">15s 앰비언트</span> }
+                        <span class="lb-name">@(c.FileName)</span>
+                        <span class="lb-meta">@(PromptFlowStudio.Services.Ui.LoginBackgroundService.FormatSize(c.SizeBytes)) · @(c.ModifiedUtc.ToLocalTime().ToString("MM-dd HH:mm", CultureInfo.InvariantCulture))</span>
+                    </button>
+                }
+            </div>
+        </section>
+    }
 </div>
 }
 
 <style>
+    /* ── 🎬 로그인 배경 카드(컴팩트) ── */
+    .lb{margin-top:12px;padding:12px 14px;border-radius:14px;background:var(--card,#111a2e);border:1px solid var(--line,rgba(148,163,184,.18))}
+    .lb-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;margin-bottom:8px}
+    .lb-title{font-size:14.5px;font-weight:800;color:var(--ink,#f1f6ff)}
+    .lb-cur{font-size:12.5px;margin-top:2px;color:var(--sub,#93a3b8)}
+    .lb-warn{margin-top:4px;font-size:12px;color:#fbbf24}
+    .lb-actions,.lb-btns{display:flex;flex-wrap:wrap;gap:6px}
+    .lb-body{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);gap:12px;align-items:start}
+    .lb-preview{position:relative;aspect-ratio:16/9;border-radius:10px;overflow:hidden;background:#0b1020;border:1px solid var(--line,rgba(148,163,184,.18))}
+    .lb-preview video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+    .lb-side{display:flex;flex-direction:column;gap:6px;min-width:0}
+    .lb-sel{font:12.5px/1.4 Consolas,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .lb-val{font-size:12px}.lb-val.ok{color:#34d399}.lb-val.bad{color:#f87171}
+    .lb-note{font-size:11.5px;color:var(--sub,#93a3b8)}
+    .lb-reset{background:linear-gradient(135deg,#475569,#334155)}
+    .lb-toast{font-size:12px;color:var(--ink,#e6eefc)}
+    .lb-ph{display:grid;place-items:center;height:100%;padding:10px;font-size:12px;color:var(--sub,#93a3b8);text-align:center}
+    .lb-list{margin-top:10px;display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:6px;max-height:240px;overflow:auto}
+    .lb-item{display:flex;flex-direction:column;align-items:flex-start;gap:2px;padding:7px 9px;border-radius:9px;cursor:pointer;text-align:left;font-family:inherit;color:inherit;background:rgba(8,13,24,.35);border:1px solid transparent}
+    .lb-item.on{border-color:#3b82f6;background:rgba(59,130,246,.12)}
+    .lb-badge{font-size:10.5px;font-weight:700;color:#67e8f9}
+    .lb-name{font:12px/1.3 Consolas,monospace;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .lb-meta{font-size:11px;color:var(--sub,#93a3b8)}
+    @@media(max-width:820px){.lb-body{grid-template-columns:1fr}}
     .dh-ytapi{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px;margin-top:10px}
     .dh-ytapi input,.dh-ytapi textarea{font:12px/1.4 var(--mono,monospace);padding:7px 9px;border-radius:8px;border:1px solid var(--line,rgba(148,163,184,.25));background:transparent;color:inherit;min-width:0}
     .dh-ytapi textarea{grid-column:1/-1;resize:vertical}
@@ -326,13 +411,124 @@ else
 </style>
 
 @code {
-    private enum Tab { Members, Mail, Video, Engines, Gemini, KeyVault, InstallPc, License, Deploy, Admins }
+    private enum Tab { Members, Mail, Video, Engines, Gemini, KeyVault, InstallPc, License, Deploy, Admins, LoginBg }
+
+    // ── 🎬 PLUTO CORE 로그인 배경 ──
+    private PromptFlowStudio.Services.Ui.LoginBackgroundResolution _lbCurrent = new(PromptFlowStudio.Services.Ui.LoginBackgroundService.DefaultUrl, false, null, null);
+    private List<PromptFlowStudio.Services.Ui.LoginBackgroundCandidate> _lbCandidates = new();
+    private string? _lbSelected;
+    private string? _lbPreviewUrl;
+    private PromptFlowStudio.Services.Ui.LoginBackgroundValidation? _lbValidation;
+    private bool _lbOutsideRoot;
+    private bool _lbBusy;
+    private bool _lbLoading;
+    private bool _lbLoaded;
+    private string? _lbToast;
+
+    private Task OpenLoginBgTab()
+    {
+        _tab = Tab.LoginBg;
+        return _lbLoaded ? Task.CompletedTask : RefreshLoginBgCandidatesAsync();
+    }
+
+    /// <summary>현재 설정 재해석 + 미디어 폴더 스캔(백그라운드 · 대형 폴더에서도 UI 무정지).</summary>
+    private async Task RefreshLoginBgCandidatesAsync()
+    {
+        if (_lbLoading) return;
+        _lbLoading = true;
+        _lbLoaded = true;
+        try
+        {
+            _lbCurrent = LoginBg.Resolve();
+            _lbCandidates = await Task.Run(() => LoginBg.ListCandidates());
+            if (_disposed) return;
+            if (_lbSelected is null)
+            {
+                // 기본 선택: 현재 지정 영상(존재 시) → 최신 15초 앰비언트 추천
+                if (_lbCurrent.IsCustom && _lbCurrent.ConfiguredPath is { } cp) SelectLoginBg(cp);
+                else if (_lbCandidates.Count > 0) SelectLoginBg(_lbCandidates[0].FullPath);
+            }
+        }
+        catch (Exception ex) { Program.Log("Settings.LoginBgList", ex); _lbToast = "⚠ 영상 목록을 불러오지 못했습니다."; }
+        finally { _lbLoading = false; }
+    }
+
+    private void SelectLoginBg(string? path)
+    {
+        _lbSelected = string.IsNullOrWhiteSpace(path) ? null : path.Trim().Trim('"');
+        _lbToast = null;
+        if (_lbSelected is null) { _lbValidation = null; _lbPreviewUrl = null; _lbOutsideRoot = false; return; }
+        _lbValidation = PromptFlowStudio.Services.Ui.LoginBackgroundService.Validate(_lbSelected);
+        try
+        {
+            var full = System.IO.Path.GetFullPath(_lbSelected);
+            _lbOutsideRoot = !LoginBg.IsUnderMediaRoot(full);
+            _lbPreviewUrl = _lbValidation is { Ok: true } ? LocalMedia.ToPlaybackUrl(full) : null;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or System.IO.IOException) { _lbOutsideRoot = false; _lbPreviewUrl = null; }
+    }
+
+    private void PickLoginBgFile()
+    {
+        if (_lbBusy) return;
+        var picked = FilePicker.PickFile("PLUTO CORE 로그인 배경 영상 선택", "MP4 영상 (*.mp4)|*.mp4", LoginBg.MediaRoot);
+        if (picked is not null) SelectLoginBg(picked);
+    }
+
+    /// <summary>🔓 미리보기 &lt;video&gt; 언마운트 후 다음 프레임까지 대기 — WebView2 재생 핸들이 관리 사본 삭제를 막지 않게.</summary>
+    private async Task ReleasePreviewAsync()
+    {
+        if (_lbPreviewUrl is null) return;
+        _lbPreviewUrl = null;
+        StateHasChanged();
+        await Task.Delay(60);
+    }
+
+    private async Task SaveLoginBgAsync()
+    {
+        if (_lbBusy || _lbSelected is null) return;   // 중복 클릭 차단(서비스도 Interlocked 로 이중 차단)
+        _lbBusy = true;
+        var sel = _lbSelected;
+        try
+        {
+            var r = await LoginBg.SetAsync(sel);
+            _lbCurrent = LoginBg.Resolve();
+            if (r.Ok && r.StoredPath is { } sp && !string.Equals(sp, sel, StringComparison.OrdinalIgnoreCase)) SelectLoginBg(sp);   // 관리 사본으로 미리보기 전환(재생 가능 URL)
+            _lbToast = (r.Ok ? "" : "⚠ ") + r.MessageKorean;
+        }
+        catch (Exception ex) { Program.Log("Settings.LoginBgSave", ex); _lbToast = "⚠ 저장 실패: " + ex.GetType().Name; }
+        finally { _lbBusy = false; }
+    }
+
+    private async Task ResetLoginBgAsync()
+    {
+        if (_lbBusy) return;
+        _lbBusy = true;
+        try
+        {
+            var source = LoginBg.SourcePath;   // 복원 전 원본(관리 사본 삭제 후 미리보기 재선택용)
+            var sel = _lbSelected;
+            await ReleasePreviewAsync();
+            var r = LoginBg.Reset();
+            _lbCurrent = LoginBg.Resolve();
+            SelectLoginBg(sel is not null && System.IO.File.Exists(sel) ? sel
+                        : source is not null && System.IO.File.Exists(source) ? source
+                        : _lbCandidates.Count > 0 ? _lbCandidates[0].FullPath : null);
+            _lbToast = (r.Ok ? "" : "⚠ ") + r.MessageKorean;
+        }
+        catch (Exception ex) { Program.Log("Settings.LoginBgReset", ex); _lbToast = "⚠ 복원 실패: " + ex.GetType().Name; }
+        finally { _lbBusy = false; }
+    }
     private Tab _tab = Tab.Members;
 
     /// <summary>v5.3.2: 원클릭 앱 제작 직결 — <c>/settings?tab=deploy</c> 진입 시 보안·배포 탭 자동 활성.
     ///   ⚠ 프로퍼티명은 enum <c>Tab</c> 과의 충돌을 피해 <c>TabParam</c> 로 두고 쿼리키는 <c>tab</c> 으로 매핑.</summary>
     [Parameter, SupplyParameterFromQuery(Name = "tab")] public string? TabParam { get; set; }
     private string? _appliedTabParam;
+
+    /// <summary>🎬 <c>/settings?tab=loginbg&amp;bg=경로</c> — 갤러리 15초 클립 퀵 액션의 미리 선택 경로.</summary>
+    [Parameter, SupplyParameterFromQuery(Name = "bg")] public string? BgParam { get; set; }
+    private string? _appliedBgParam;
 
     // ── 관리자 설정 진입 게이트(관리자 비밀번호) ──
     private bool _unlocked;
@@ -584,9 +780,17 @@ else
     //   같은 /settings 에서 [원클릭 앱 제작](?tab=deploy) 재진입 시에도 OnParametersSet 이 잡아 Deploy 탭으로 전환.
     protected override void OnParametersSet()
     {
-        if (string.Equals(_appliedTabParam, TabParam, StringComparison.Ordinal)) return;
-        _appliedTabParam = TabParam;
-        if (ParseTab(TabParam) is { } t) _tab = t;
+        if (!string.Equals(_appliedBgParam, BgParam, StringComparison.Ordinal))
+        {
+            _appliedBgParam = BgParam;
+            if (!string.IsNullOrWhiteSpace(BgParam)) { _tab = Tab.LoginBg; SelectLoginBg(BgParam); }   // 갤러리 퀵 액션이 넘긴 클립 미리 선택(저장은 관리자 게이트 통과 후 명시 클릭)
+        }
+        if (!string.Equals(_appliedTabParam, TabParam, StringComparison.Ordinal))
+        {
+            _appliedTabParam = TabParam;
+            if (ParseTab(TabParam) is { } t) _tab = t;
+        }
+        if (_tab == Tab.LoginBg && !_lbLoaded) _ = InvokeAsync(async () => { await RefreshLoginBgCandidatesAsync(); if (!_disposed) StateHasChanged(); });   // ?tab=loginbg 직결(갤러리 퀵 액션)
     }
 
     /// <summary>쿼리 tab 값 → 탭(모르는 값은 null). deploy=보안·배포(원클릭 APK/iOS 제작).</summary>
@@ -602,6 +806,7 @@ else
         "installpc" => Tab.InstallPc,
         "license" => Tab.License,
         "admins" => Tab.Admins,
+        "loginbg" => Tab.LoginBg,
         _ => null,
     };
 }

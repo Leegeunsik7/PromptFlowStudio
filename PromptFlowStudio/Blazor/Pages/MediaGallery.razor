@@ -170,6 +170,11 @@
                                 {
                                     <button class="ga-hover" @onclick="() => ExportStock(g)" @onclick:stopPropagation="true" disabled="@_stockBusy"
                                             title="@("StockSuite 에셋 폴더에 " + PromptFlowStudio.Services.Export.StockSuiteExporter.FormatLabel(StockSuite.DefaultFormat) + " 로 즉시 덮어쓰기")">💼 StockSuite로 즉시 내보내기</button>
+                                    @if (!g.IsSample && PromptFlowStudio.Services.Ui.LoginBackgroundService.IsAmbient15s(g.FilePath))
+                                    {
+                                        <button class="ga-hover ga-loginbg" data-gallery-login-bg="1" @onclick="() => OpenLoginBgSetting(g)" @onclick:stopPropagation="true"
+                                                title="관리자 설정 › 로그인 배경에서 미리 보고 PLUTO CORE 로그인 배경으로 저장">🎬 로그인 배경으로</button>
+                                    }
                                 }
                                 else if (g.IsStill)
                                 {
@@ -628,6 +633,7 @@
     .ga-ss { position: absolute; bottom: 6px; right: 6px; font: 800 9.5px var(--mono); color: #fff; background: rgba(0,0,0,.7); border: 1px solid #22c55e; border-radius: 6px; padding: 2px 6px; }
     .ga-hover { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); opacity: 0; transition: opacity .14s; border: 1px solid var(--accent); background: rgba(0,0,0,.75); color: #fff; border-radius: 8px; padding: 5px 8px; font-weight: 700; font-size: 10.5px; font-family: inherit; cursor: pointer; white-space: nowrap; }
     .ga-card:hover .ga-hover { opacity: 1; }
+    .ga-hover.ga-loginbg { top: calc(50% + 26px); }
     .ga-hover:disabled { cursor: wait; }
     .ga-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 0 0 10px; }
     .ga-chip-cap { font-size: 11px; font-weight: 800; color: var(--text-muted); margin-left: 6px; }
@@ -1002,6 +1008,14 @@
     private Guid? _hoverId;
     private void HoverOn(GalleryItem g) { if (g.IsVideo && !g.IsSample) { _hoverId = g.ItemId; Vm.BeginHoverPreview(g.ItemId); } }
     private void HoverOff(GalleryItem g) { Vm.EndHoverPreview(g.ItemId); if (_hoverId == g.ItemId) _hoverId = null; }
+
+    /// <summary>🎬 15초 앰비언트 → 관리자 설정 로그인 배경 탭(클립 미리 선택 · 저장은 관리자 게이트 후 명시 클릭). 호버 &lt;video&gt; 먼저 언마운트.</summary>
+    private void OpenLoginBgSetting(GalleryItem g)
+    {
+        if (string.IsNullOrWhiteSpace(g.FilePath)) return;
+        HoverOff(g);
+        Nav.NavigateTo("settings?tab=loginbg&bg=" + Uri.EscapeDataString(g.FilePath));
+    }
 
     /// <summary>정적 스틸 — 사이드카 썸네일 → <c>.poster.jpg</c> 순.</summary>
     private string? StillOf(GalleryItem g)

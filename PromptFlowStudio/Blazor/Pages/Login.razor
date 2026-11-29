@@ -4,6 +4,7 @@
 @inject MemberRegistryService Members
 @inject SessionState Session
 @inject NavigationManager Nav
+@inject PromptFlowStudio.Services.Ui.LoginBackgroundService LoginBg
 
 @* [PromptFlow Studio] 생성 스튜디오 로그인 — 프롬프트→영상 워크플로우 테마.
    좌: 브랜딩 + 생성 파이프라인(프롬프트→스토리보드→모션→렌더→영상) 플로우 + 실시간 지표 HUD /
@@ -11,7 +12,12 @@
 
 <div class="lg-wrap">
     @* v15.7.0 OLED Neon Flow 배경 영상 — 파일 미동봉 시 기존 그라디언트 배경이 그대로 노출(Graceful). *@
-    <video class="lg-bgv" src="media/oled_flow_bg.mp4" autoplay loop muted playsinline preload="auto" disablepictureinpicture aria-hidden="true"></video>
+    @* 🎬 PLUTO CORE 로그인 배경 — 관리자 설정 지정 영상 우선 · 파일 소실/재생 오류 시 기본 영상 → 그라디언트(다크 네이비) 순 폴백.
+         로그인 직후 <video> 를 먼저 언마운트해 WebView2 재생 핸들을 즉시 해제(관리 사본 교체/삭제 잠금 방지). *@
+    @if (!_bgReleased)
+    {
+        <video @key="_bgUrl" class="lg-bgv" src="@_bgUrl" data-login-bg="@(_bgCustom ? "custom" : "default")" autoplay loop muted playsinline preload="auto" disablepictureinpicture aria-hidden="true" @onerror="OnBgError"></video>
+    }
     <div class="lg-bgv-veil" aria-hidden="true"></div>
     <div class="lg-scanlines" aria-hidden="true"></div>
 
@@ -236,10 +242,22 @@
     private readonly Random _rng = new();
     private System.Threading.Timer? _hudTimer;
     private volatile bool _disposed;
+    private string _bgUrl = PromptFlowStudio.Services.Ui.LoginBackgroundService.DefaultUrl;
+    private bool _bgCustom;
+    private bool _bgReleased;
+
+    /// <summary>지정 배경 재생 실패(코덱 · 이동 · 잠김) → 기본 배경 1회 폴백. 기본 영상도 실패하면 언마운트(그라디언트 노출).</summary>
+    private void OnBgError()
+    {
+        if (_bgCustom) { _bgCustom = false; _bgUrl = PromptFlowStudio.Services.Ui.LoginBackgroundService.DefaultUrl; }
+        else _bgReleased = true;
+    }
 
     protected override void OnInitialized()
     {
         if (Session.IsAuthenticated) { Nav.NavigateTo("", forceLoad: false); return; }
+        try { var bg = LoginBg.Resolve(); _bgUrl = bg.Url; _bgCustom = bg.IsCustom; }
+        catch (Exception ex) { Program.Log("Login.Background", ex); _bgUrl = PromptFlowStudio.Services.Ui.LoginBackgroundService.DefaultUrl; _bgCustom = false; }
         _hudTimer = new System.Threading.Timer(_ => HudTick(), null, 1400, 1400);
     }
 
@@ -268,6 +286,7 @@
         if (!m.Ok) { _error = m.Message; _pw = ""; return; }
         Session.SignIn(id, m.Role, m.Message);
         _error = "";
+        _bgReleased = true;   // 🔓 배경 영상 핸들 해제(언마운트) 후 이동
         Nav.NavigateTo("/workspace", forceLoad: false);   // BlazorWebView 단일 컨텍스트 — SPA 네비게이션(게이트가 싱글턴 세션 판독)
     }
 
@@ -290,5 +309,5 @@
 
     private void OnKey(KeyboardEventArgs e) { if (e.Key == "Enter") DoLogin(); }
 
-    public void Dispose() { _disposed = true; _hudTimer?.Dispose(); _hudTimer = null; }
+    public void Dispose() { _disposed = true; _bgReleased = true; _hudTimer?.Dispose(); _hudTimer = null; }
 }

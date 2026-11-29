@@ -165,6 +165,7 @@ public static class MauiProgram
         builder.Services.AddSingleton<PromptFlowStudio.Services.Flow.FlowExecutionPipeline>();   // v5.5 DAG 노드 실행기
 
         builder.Services.AddSingleton<PromptFlowStudio.Services.Ui.GalleryAutoSaveService>();   // v5.6 갤러리 자동 자산화
+        builder.Services.AddSingleton(sp => new PromptFlowStudio.Services.Ui.LoginBackgroundService(sp.GetRequiredService<PromptFlowStudio.Services.Media.ILocalMediaService>()));   // 🎬 PLUTO CORE 로그인 배경 영상(DI 패리티)
 
         builder.Services.AddSingleton<TelemetryPipelineWiring>();      // 비전 이상 → 오프라인 큐 적재 + 백엔드 바인딩
 
