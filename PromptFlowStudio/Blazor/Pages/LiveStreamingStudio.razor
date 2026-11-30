@@ -79,6 +79,10 @@
                 <button class="ls-btn @(Vm.IsLiveStreaming ? "stop" : "go")" @onclick="ToggleLive">@(Vm.IsLiveStreaming ? "■ 송출 중단" : "▶ 가상 송출 시작")</button>
                 <span class="ls-note">틱 @(Vm.TickCount) · 렌더 디스패치 @(Vm.DispatchedCount)@(Vm.RecoveredErrorCount > 0 ? " · 복구 " + Vm.RecoveredErrorCount.ToString(CultureInfo.InvariantCulture) + "회" : "")</span>
             </div>
+            <label class="ls-opt" data-live-stop-on-leave="@(Vm.StopOnLeave ? "1" : "0")" title="ON: 다른 화면으로 이동하면 가상 송출 타이머를 정리하고 중지합니다(자원 절약). OFF: 화면을 떠나도 백그라운드에서 계속 송출합니다.">
+                <input type="checkbox" @bind="Vm.StopOnLeave" /> ⏹️ 페이지 이탈 시 가상 송출 자동 중지
+            </label>
+            @if (!Vm.StopOnLeave && Vm.IsLiveStreaming) { <span class="ls-note">🔁 이 화면을 떠나도 가상 송출이 백그라운드에서 계속됩니다.</span> }
             <div class="ls-row"><span class="ls-pill @(Vm.LearnedGuidance.LearnedCount > 0 ? "ok" : null)" title="렌더 큐 디스패치 시 🧠 학습 레시피 앵커 · 회피 네거티브 자동 적용">@(Vm.PlutoBadge)</span></div>
             @if (Vm.LastError is { } vmErr) { <span class="ls-msg warn">⚠️ @(vmErr)</span> }
             @{ var aired = Vm.RecentOnAir(6); }
@@ -374,6 +378,7 @@
         Chat.OnChange += OnLiveChanged;
         Avatar.OnChange += OnAvatarChanged;
         Vm.Changed += OnLiveChanged;
+        Vm.OnPageEnter();
         Avatar.Arm();   // 미리보기 립싱크(송출 전에도)
     }
 
@@ -539,6 +544,8 @@
         Chat.OnChange -= OnLiveChanged;
         Avatar.OnChange -= OnAvatarChanged;
         Vm.Changed -= OnLiveChanged;
+        try { Vm.OnPageLeave(); }   // ⏹️ 자동 중지 ON → 가상 송출 타이머 정리(OFF 면 백그라운드 유지)
+        catch (Exception ex) { Program.Log("LiveStudio.Leave", ex); }
         var cts = Interlocked.Exchange(ref _previewCts, null);
         if (cts is not null) { try { cts.Cancel(); cts.Dispose(); } catch { } }
         if (!Streamer.IsLive) Avatar.Disarm();   // 송출 중이면 펌프 유지

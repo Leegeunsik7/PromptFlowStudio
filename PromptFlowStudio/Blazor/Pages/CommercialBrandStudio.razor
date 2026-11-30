@@ -52,6 +52,27 @@
             <label class="cb-opt">🔒 아이덴티티 앵커(전 샷 고정)</label>
             <input class="cb-in" @bind="Vm.ProductColorMaterial" placeholder="제품 컬러/소재 (예: matte white ceramic)" />
             <input class="cb-in" @bind="Vm.LightingTone" placeholder="조명 톤 (예: soft warm daylight)" />
+            @* 💾 브랜드 아이덴티티 프리셋 — 반복 캠페인 1클릭 복원(로고/제품 사진/표기사항은 캠페인별이라 제외) *@
+            <label class="cb-opt">💾 브랜드 프리셋</label>
+            <div class="cb-row" data-brand-preset-save="1">
+                <input class="cb-in" @bind="Vm.PresetNameInput" maxlength="@(CommercialBrandService.MaxPresetNameLength)" placeholder="프리셋 이름 (비우면 브랜드명)" />
+                <button class="cb-btn ghost" @onclick="SavePreset">저장</button>
+            </div>
+            @{ var presets = Vm.Presets; }
+            @if (presets.Count == 0) { <span class="cb-note">저장된 프리셋이 없습니다.</span> }
+            else
+            {
+                <div class="ck-presets" data-brand-presets="@(presets.Count.ToString(CultureInfo.InvariantCulture))">
+                    @foreach (var bp in presets)
+                    {
+                        var bpName = bp.Name;
+                        <span class="ck-preset @(string.Equals(Vm.ActivePresetName, bpName, StringComparison.OrdinalIgnoreCase) ? "on" : null)" title="@(bp.BrandName) · @(bp.ProductConcept)">
+                            <button class="ck-preset-load" @onclick="() => LoadPreset(bpName)">📂 @(bpName)</button>
+                            <button class="ck-preset-del" title="삭제" @onclick="() => DeletePreset(bpName)">✕</button>
+                        </span>
+                    }
+                </div>
+            }
         </section>
 
         <section class="cb-card">
@@ -273,6 +294,11 @@
     .cb-slider b { color: var(--text-primary); }
     .cb-slider input { width: 100%; accent-color: #ff4f8b; }
     .cb-btn { flex: 1; background: linear-gradient(135deg, #ff4f8b, var(--flow-violet)); color: #fff; border: none; border-radius: 10px; padding: 9px 12px; font-weight: 800; font-size: 12.5px; cursor: pointer; }
+    .ck-presets { display: flex; flex-wrap: wrap; gap: 5px; }
+    .ck-preset { display: inline-flex; align-items: center; border: 1px solid var(--line); border-radius: 999px; overflow: hidden; }
+    .ck-preset.on { border-color: #7c6cff; background: rgba(124,108,255,.14); }
+    .ck-preset button { background: none; border: 0; color: var(--text-primary); font: inherit; font-size: 12px; padding: 4px 8px; cursor: pointer; }
+    .ck-preset .ck-preset-del { color: var(--text-secondary, #94a3b8); padding: 4px 7px 4px 2px; }
     .cb-btn.ghost { background: var(--card-2); color: var(--text-primary); border: 1px solid var(--line); }
     .cb-btn:disabled { opacity: .5; cursor: not-allowed; }
     .cb-link { background: none; border: none; color: var(--accent); font-size: 11.5px; font-weight: 700; cursor: pointer; padding: 0 4px; }
@@ -362,6 +388,27 @@
     private void SelectFormat(CommercialAdFormat f) => Vm.SelectedFormat = f;
 
     private string? _vmError;   // 합성/전송 실패는 버튼 바로 아래에 표시(기존엔 ③ 카드 토스트로 가서 보이지 않았음)
+
+    private void SavePreset()
+    {
+        _vmError = null;
+        try { if (!Vm.SaveCurrentAsPreset()) _vmError = "⚠ " + Vm.StatusMessage; }
+        catch (Exception ex) { _vmError = "⚠ 프리셋 저장 실패: " + ex.Message; Program.Log("CommercialStudio.PresetSave", ex); }
+    }
+
+    private void LoadPreset(string name)
+    {
+        _vmError = null;
+        try { if (!Vm.LoadPreset(name)) _vmError = "⚠ " + Vm.StatusMessage; }
+        catch (Exception ex) { _vmError = "⚠ 프리셋 불러오기 실패: " + ex.Message; Program.Log("CommercialStudio.PresetLoad", ex); }
+    }
+
+    private void DeletePreset(string name)
+    {
+        _vmError = null;
+        try { if (!Vm.DeletePreset(name)) _vmError = "⚠ " + Vm.StatusMessage; }
+        catch (Exception ex) { _vmError = "⚠ 프리셋 삭제 실패: " + ex.Message; Program.Log("CommercialStudio.PresetDelete", ex); }
+    }
 
     private void GenerateAd()
     {

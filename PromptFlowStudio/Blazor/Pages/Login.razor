@@ -18,7 +18,8 @@
     {
         <video @key="_bgUrl" class="lg-bgv" src="@_bgUrl" data-login-bg="@(_bgCustom ? "custom" : "default")" autoplay loop muted playsinline preload="auto" disablepictureinpicture aria-hidden="true" @onerror="OnBgError"></video>
     }
-    <div class="lg-bgv-veil" aria-hidden="true"></div>
+    @* 🌗 배경 어두움 오버레이 — 설정(/settings?tab=loginbg) 값 그대로(20~85%) 적용해 밝은/어두운 커스텀 영상에서도 폼 가독성 유지. *@
+    <div class="lg-bgv-veil" aria-hidden="true" data-login-bg-overlay="@(_bgOverlayCss)" style="opacity:@(_bgOverlayCss)"></div>
     <div class="lg-scanlines" aria-hidden="true"></div>
 
     <div class="lg-brand">
@@ -119,7 +120,7 @@
         width:100vw;height:100dvh;overflow-x:hidden;overflow-y:auto;
         background:radial-gradient(1200px 800px at 18% 16%,#1c1740 0%,#120e2a 46%,#08060f 100%),linear-gradient(135deg,#08060f,#140f2c)}
     .lg-bgv{position:fixed;inset:0;width:100vw;height:100dvh;object-fit:cover;z-index:0;pointer-events:none;transform:translateZ(0);will-change:transform;backface-visibility:hidden}
-    .lg-bgv-veil{position:fixed;inset:0;z-index:0;pointer-events:none;background:radial-gradient(120% 90% at 70% 50%,rgba(8,6,15,.18),rgba(8,6,15,.66))}
+    .lg-bgv-veil{position:fixed;inset:0;z-index:0;pointer-events:none;background:#08060f;opacity:.55}
     .lg-scanlines{position:fixed;inset:0;z-index:4;pointer-events:none;opacity:.22;
         background:repeating-linear-gradient(0deg,rgba(124,108,255,.05) 0,rgba(124,108,255,.05) 1px,transparent 2px,transparent 4px)}
     .lg-scanlines::after{content:'';position:absolute;left:0;right:0;height:150px;
@@ -245,6 +246,7 @@
     private string _bgUrl = PromptFlowStudio.Services.Ui.LoginBackgroundService.DefaultUrl;
     private bool _bgCustom;
     private bool _bgReleased;
+    private string _bgOverlayCss = PromptFlowStudio.Services.Ui.LoginBackgroundService.OpacityCss(PromptFlowStudio.Services.Ui.LoginBackgroundService.DefaultOverlayPercent);
 
     /// <summary>지정 배경 재생 실패(코덱 · 이동 · 잠김) → 기본 배경 1회 폴백. 기본 영상도 실패하면 언마운트(그라디언트 노출).</summary>
     private void OnBgError()
@@ -256,7 +258,7 @@
     protected override void OnInitialized()
     {
         if (Session.IsAuthenticated) { Nav.NavigateTo("", forceLoad: false); return; }
-        try { var bg = LoginBg.Resolve(); _bgUrl = bg.Url; _bgCustom = bg.IsCustom; }
+        try { var bg = LoginBg.Resolve(); _bgUrl = bg.Url; _bgCustom = bg.IsCustom; _bgOverlayCss = LoginBg.OverlayOpacityCss; }
         catch (Exception ex) { Program.Log("Login.Background", ex); _bgUrl = PromptFlowStudio.Services.Ui.LoginBackgroundService.DefaultUrl; _bgCustom = false; }
         _hudTimer = new System.Threading.Timer(_ => HudTick(), null, 1400, 1400);
     }

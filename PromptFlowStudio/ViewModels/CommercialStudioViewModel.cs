@@ -67,6 +67,13 @@ public sealed class CommercialStudioViewModel
     public PlutoLearnedGuidance LastGuidance { get; private set; } = PlutoLearnedGuidance.Empty;
     public bool PlutoConnected => _memory is not null;
     public string PlutoBadge => _memory is null ? "🧠 Pluto 메모리 미연결" : PlutoStudioGuidance.BadgeText(LastGuidance);
+    /// <summary>💾 프리셋 이름 입력란.</summary>
+    public string PresetNameInput { get; set; } = "";
+    /// <summary>직전 저장/불러온 프리셋 이름(UI 강조용).</summary>
+    public string? ActivePresetName { get; private set; }
+    /// <summary>저장된 브랜드 아이덴티티 프리셋(최신순).</summary>
+    public IReadOnlyList<CommercialBrandPreset> Presets => _brand.ListPresets();
+
     /// <summary>합성 이후 입력이 바뀌어 다음 전송 시 재합성될 예정인지.</summary>
     public bool IsPackageStale => LastPackage is not null && !string.Equals(_packageFingerprint, Fingerprint(), StringComparison.Ordinal);
 
@@ -116,6 +123,55 @@ public sealed class CommercialStudioViewModel
             : "렌더 큐 적재 실패(중복 작업)";
         Raise();
         return added > 0;
+    }
+
+    /// <summary>💾 현재 브랜드 프로필(브랜드명 · 제품 컨셉 · 컬러/소재 · 조명 톤 · CTA · 컬러)을 프리셋으로 저장 — 이름 미지정 시 입력란 → 브랜드명 순.</summary>
+    public bool SaveCurrentAsPreset(string? name = null)
+    {
+        var n = !string.IsNullOrWhiteSpace(name) ? name : !string.IsNullOrWhiteSpace(PresetNameInput) ? PresetNameInput : BrandName;
+        if (string.IsNullOrWhiteSpace(BrandName) && string.IsNullOrWhiteSpace(ProductConcept) && string.IsNullOrWhiteSpace(ProductColorMaterial) && string.IsNullOrWhiteSpace(LightingTone))
+        {
+            StatusMessage = "저장할 브랜드 정보가 없습니다 — 브랜드명/제품 컨셉/앵커를 먼저 입력하세요.";
+            Raise();
+            return false;
+        }
+        var r = _brand.SavePreset(new CommercialBrandPreset(n ?? "", BrandName, ProductConcept, ProductColorMaterial, LightingTone, CtaText, PrimaryColorHex, DateTime.UtcNow));
+        if (r.Ok) { ActivePresetName = r.Name; PresetNameInput = ""; }
+        StatusMessage = r.MessageKorean;
+        Raise();
+        return r.Ok;
+    }
+
+    /// <summary>💾 프리셋 1클릭 불러오기 — 브랜드 아이덴티티 필드 일괄 복원(합성본은 입력 변경 감지로 전송 시 자동 재합성).</summary>
+    public bool LoadPreset(string? name)
+    {
+        var p = _brand.FindPreset(name);
+        if (p is null)
+        {
+            StatusMessage = "프리셋을 찾을 수 없습니다.";
+            Raise();
+            return false;
+        }
+        BrandName = p.BrandName;
+        ProductConcept = p.ProductConcept;
+        ProductColorMaterial = p.ProductColorMaterial;
+        LightingTone = p.LightingTone;
+        CtaText = string.IsNullOrWhiteSpace(p.CtaText) ? CtaText : p.CtaText;
+        PrimaryColorHex = CommercialBrandService.NormalizeHex(p.PrimaryColorHex);
+        ActivePresetName = p.Name;
+        StatusMessage = "📂 프리셋 불러오기: " + p.Name;
+        Raise();
+        return true;
+    }
+
+    /// <summary>💾 프리셋 삭제.</summary>
+    public bool DeletePreset(string? name)
+    {
+        var r = _brand.DeletePreset(name);
+        if (r.Ok && string.Equals(ActivePresetName, r.Name, StringComparison.OrdinalIgnoreCase)) ActivePresetName = null;
+        StatusMessage = r.MessageKorean;
+        Raise();
+        return r.Ok;
     }
 
     /// <summary>로고 제거 — 지정 경로(또는 전체)가 현재 브랜드 킷 로고면 비움. 반환 = 비웠는지.</summary>

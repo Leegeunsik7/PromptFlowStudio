@@ -32,6 +32,7 @@ public sealed class LiveStudioViewModel : IDisposable
     private readonly IRenderQueueService _queue;
     private readonly PlutoVideoLearningMemoryService? _memory;
     private readonly object _historyGate = new();
+    private readonly object _lifeGate = new();   // 시작/중단/이탈 정리 직렬화 — 페이지 Dispose 와 토글이 겹쳐도 타이머 이중 생성/누수 없음
     private readonly LiveOnAirEntry[] _history = new LiveOnAirEntry[MaxOnAirHistory];
     private int _historyHead;   // 다음 기록 위치
     private int _historyCount;
@@ -61,6 +62,15 @@ public sealed class LiveStudioViewModel : IDisposable
 
     public decimal SalePrice => LiveStudioHostService.SalePrice(Price, DiscountRate);
     public bool IsLiveStreaming => _isLive;
+
+    /// <summary>
+    /// ⏹️ 페이지 이탈 시 가상 송출 자동 중지(기본 ON — 자원 안전). OFF 면 화면을 떠나도 1초 틱 루프가 백그라운드에서 계속 송출.
+    ///   싱글턴 VM 이라 앱 실행 중에는 페이지를 오가도 선택이 유지됨.
+    /// </summary>
+    public bool StopOnLeave { get; set; } = true;
+
+    /// <summary>페이지 이탈 후에도 송출이 계속 중인지(자동 중지 OFF 로 떠난 경우) — 복귀 시 안내 배지.</summary>
+    public bool IsRunningInBackground { get; private set; }
     public LivePitchPhase? CurrentPhase { get; private set; }
     public LivePitchSegment? ActiveSegment { get; private set; }
     public long TickCount { get; private set; }
@@ -131,29 +141,61 @@ public sealed class LiveStudioViewModel : IDisposable
     /// <summary>가상 송출 시작(멱등 — 이미 송출 중/해제됨이면 false).</summary>
     public bool StartLiveStream()
     {
-        if (_disposed || _isLive) return false;
-        if (Segments.Count == 0) BuildPitchSequence();
-        var session = new object();
-        Volatile.Write(ref _session, session);
-        Interlocked.Exchange(ref _consecutiveTickErrors, 0);
-        _isLive = true;
-        StatusMessage = "24/7 송출 중";
-        SafeAdvance(session);
-        var t = new Timer(OnTick, session, TickInterval, TickInterval);
-        Interlocked.Exchange(ref _timer, t)?.Dispose();
+        object session;
+        lock (_lifeGate)
+        {
+            if (_disposed || _isLive) return false;
+            if (Segments.Count == 0) BuildPitchSequence();
+            session = new object();
+            Volatile.Write(ref _session, session);
+            Interlocked.Exchange(ref _consecutiveTickErrors, 0);
+            _isLive = true;
+            IsRunningInBackground = false;
+            StatusMessage = "24/7 송출 중";
+            var t = new Timer(OnTick, session, TickInterval, TickInterval);
+            Interlocked.Exchange(ref _timer, t)?.Dispose();
+        }
+        SafeAdvance(session);   // 첫 스텝은 잠금 밖(구독자 Raise 가 재진입해도 교착 없음)
         return true;
     }
 
     /// <summary>가상 송출 중단(멱등) — 타이머 해제 · 세션 무효화로 진행 중이던 틱도 반영되지 않음.</summary>
-    public bool StopLiveStream()
+    public bool StopLiveStream() => StopCore("송출 중단");
+
+    private bool StopCore(string status)
     {
-        if (!_isLive) return false;
-        _isLive = false;
-        Volatile.Write(ref _session, null);
-        Interlocked.Exchange(ref _timer, null)?.Dispose();
-        StatusMessage = "송출 중단";
+        lock (_lifeGate)
+        {
+            if (!_isLive) return false;
+            _isLive = false;
+            Volatile.Write(ref _session, null);
+            Interlocked.Exchange(ref _timer, null)?.Dispose();
+            IsRunningInBackground = false;
+            StatusMessage = status;
+        }
         Raise();
         return true;
+    }
+
+    /// <summary>
+    /// 페이지 이탈 훅(컴포넌트 Dispose) — <see cref="StopOnLeave"/> ON 이면 타이머까지 정리해 송출 중지, OFF 면 백그라운드 유지 표시.
+    ///   반환 = 이번 호출로 송출을 중지했는지. 미송출/해제 상태면 아무것도 하지 않음(멱등).
+    /// </summary>
+    public bool OnPageLeave()
+    {
+        if (_disposed || !_isLive) return false;
+        if (StopOnLeave) return StopCore("⏹️ 페이지 이탈 — 가상 송출 자동 중지");
+        IsRunningInBackground = true;
+        StatusMessage = "🔁 백그라운드 송출 유지 중(페이지 이탈 자동 중지 OFF)";
+        return false;
+    }
+
+    /// <summary>페이지 복귀 — 백그라운드 송출 표시 해제(송출은 그대로).</summary>
+    public void OnPageEnter()
+    {
+        if (!IsRunningInBackground) return;
+        IsRunningInBackground = false;
+        if (_isLive) StatusMessage = "24/7 송출 중(백그라운드에서 계속됨)";
     }
 
     /// <summary>릴레이 1스텝 진행 — 타이머 틱 또는 테스트에서 직접 호출.</summary>
@@ -270,10 +312,13 @@ public sealed class LiveStudioViewModel : IDisposable
 
     public void Dispose()
     {
-        _disposed = true;
-        _isLive = false;
-        Volatile.Write(ref _session, null);
-        Interlocked.Exchange(ref _timer, null)?.Dispose();
+        lock (_lifeGate)
+        {
+            _disposed = true;
+            _isLive = false;
+            Volatile.Write(ref _session, null);
+            Interlocked.Exchange(ref _timer, null)?.Dispose();
+        }
         Changed = null;
     }
 
@@ -282,7 +327,11 @@ public sealed class LiveStudioViewModel : IDisposable
     {
         if (!_isLive || !ReferenceEquals(state, Volatile.Read(ref _session))) return;   // 중단/재시작 후 낡은 틱
         if (Interlocked.Exchange(ref _tickBusy, 1) == 1) return;                         // 이전 틱 진행 중 — 겹침 방지
-        try { SafeAdvance(state); }
+        try
+        {
+            if (!ReferenceEquals(state, Volatile.Read(ref _session))) return;            // 재진입 대기 중 중단(이탈 자동 중지) — 중지 후 이력 기록 금지
+            SafeAdvance(state);
+        }
         finally { Volatile.Write(ref _tickBusy, 0); }
     }
 

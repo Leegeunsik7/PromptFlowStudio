@@ -43,13 +43,19 @@ public sealed class LoginBackgroundService
 
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
 
-    private sealed class Dto { public string? Path { get; set; } public string? SourcePath { get; set; } public string? SavedUtc { get; set; } }
+    /// <summary>로그인 폼 가독성 오버레이(배경 어두움) 범위 · 기본값(%).</summary>
+    public const int MinOverlayPercent = 20;
+    public const int MaxOverlayPercent = 85;
+    public const int DefaultOverlayPercent = 55;
+
+    private sealed class Dto { public string? Path { get; set; } public string? SourcePath { get; set; } public int? OverlayPercent { get; set; } public string? SavedUtc { get; set; } }
 
     private readonly object _gate = new();
     private readonly Func<string, string> _toUrl;
     private string? _path;
     private string? _sourcePath;
     private int _saving;
+    private int _overlay = DefaultOverlayPercent;
 
     public string StorePath { get; }
     public string MediaRoot { get; }
@@ -77,6 +83,34 @@ public sealed class LoginBackgroundService
 
     /// <summary>원본 선택 경로(관리 사본으로 복사된 경우 원래 파일 · 표시용).</summary>
     public string? SourcePath { get { lock (_gate) return _sourcePath; } }
+
+    /// <summary>배경 어두움 오버레이(%) — 항상 [<see cref="MinOverlayPercent"/>, <see cref="MaxOverlayPercent"/>].</summary>
+    public int OverlayOpacityPercent { get { lock (_gate) return _overlay; } }
+
+    /// <summary>CSS <c>opacity</c> 값(InvariantCulture · 예: "0.55").</summary>
+    public string OverlayOpacityCss => OpacityCss(OverlayOpacityPercent);
+
+    /// <summary>오버레이 % → CSS opacity 문자열(범위 클램프 포함).</summary>
+    public static string OpacityCss(int percent) => (ClampOverlay(percent) / 100.0).ToString("0.00", CultureInfo.InvariantCulture);
+
+    /// <summary>오버레이 % 클램프 — 너무 밝으면 폼 가독성 상실, 너무 어두우면 배경 영상 무의미.</summary>
+    public static int ClampOverlay(int percent) => Math.Clamp(percent, MinOverlayPercent, MaxOverlayPercent);
+
+    /// <summary>오버레이 % 저장(클램프 · 원자 저장 · 동일 값이면 쓰기 생략). 반환 = 저장(또는 변경 없음) 성공.</summary>
+    public bool SetOverlayOpacity(int percent)
+    {
+        var v = ClampOverlay(percent);
+        string? path, source;
+        lock (_gate)
+        {
+            if (_overlay == v) return true;
+            path = _path;
+            source = _sourcePath;
+        }
+        if (!Persist(path, source, v)) return false;
+        Raise();
+        return true;
+    }
 
     /// <summary>저장 진행 중(중복 클릭 차단 표시용).</summary>
     public bool IsSaving => Volatile.Read(ref _saving) != 0;
@@ -134,23 +168,31 @@ public sealed class LoginBackgroundService
     public async Task<LoginBackgroundSaveResult> SetAsync(string? sourcePath, CancellationToken ct = default)
     {
         if (Interlocked.CompareExchange(ref _saving, 1, 0) != 0) return new(false, "이미 저장 중입니다 — 잠시만 기다려 주세요.", null);
+        string? tmp = null;   // 복사 중 실패/취소 시 남는 .part 조각 — finally 에서 정리(디스크 누수 방지)
         try
         {
             var v = Validate(sourcePath);
             if (!v.Ok) return new(false, v.MessageKorean, null);
             var full = System.IO.Path.GetFullPath(sourcePath!.Trim().Trim('"'));
             var stored = full;
+            var copied = false;
             if (!IsUnderMediaRoot(full))
             {
                 Directory.CreateDirectory(BrandingDir);
                 stored = System.IO.Path.Combine(BrandingDir, ManagedPrefix + DateTime.UtcNow.ToString("yyyyMMdd_HHmmss_fff", CultureInfo.InvariantCulture) + ".mp4");
-                var tmp = stored + ".part";
+                tmp = stored + ".part";
                 await using (var src = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 81920, useAsync: true))
                 await using (var dst = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, useAsync: true))
                     await src.CopyToAsync(dst, 81920, ct).ConfigureAwait(false);
                 File.Move(tmp, stored);
+                tmp = null;
+                copied = true;
             }
-            if (!Persist(stored, full)) return new(false, "설정을 저장하지 못했습니다(디스크 권한 확인).", null);
+            if (!Persist(stored, full, OverlayOpacityPercent))
+            {
+                if (copied) TryDelete(stored);   // 설정 미반영 관리 사본은 고아 — 즉시 정리
+                return new(false, "설정을 저장하지 못했습니다(디스크 권한 확인).", null);
+            }
             CleanupManaged(stored);
             Raise();
             return new(true, "🎬 PLUTO CORE 로그인 배경으로 저장했습니다 · " + System.IO.Path.GetFileName(full), stored);
@@ -161,7 +203,11 @@ public sealed class LoginBackgroundService
             Program.Log("LoginBackground.Set", ex);
             return new(false, "영상 복사/저장에 실패했습니다: " + ex.GetType().Name, null);
         }
-        finally { Volatile.Write(ref _saving, 0); }
+        finally
+        {
+            if (tmp is not null) TryDelete(tmp);
+            Volatile.Write(ref _saving, 0);
+        }
     }
 
     /// <summary>기본 배경으로 복원 — 설정 해제 + 관리 사본 정리(재생 중 잠금은 다음 저장 때 재시도).</summary>
@@ -169,7 +215,7 @@ public sealed class LoginBackgroundService
     {
         if (Volatile.Read(ref _saving) != 0) return new(false, "저장 중에는 복원할 수 없습니다.", null);
         if (ConfiguredPath is null) return new(true, "이미 기본 배경을 사용 중입니다.", null);
-        if (!Persist(null, null)) return new(false, "설정을 저장하지 못했습니다(디스크 권한 확인).", null);
+        if (!Persist(null, null, OverlayOpacityPercent)) return new(false, "설정을 저장하지 못했습니다(디스크 권한 확인).", null);
         CleanupManaged(null);
         Raise();
         return new(true, "↩️ 기본 배경으로 복원했습니다.", null);
@@ -241,6 +287,7 @@ public sealed class LoginBackgroundService
             {
                 _path = string.IsNullOrWhiteSpace(d?.Path) ? null : d!.Path;
                 _sourcePath = string.IsNullOrWhiteSpace(d?.SourcePath) ? _path : d!.SourcePath;
+                _overlay = d?.OverlayPercent is int op ? ClampOverlay(op) : DefaultOverlayPercent;   // 수기 편집 · 구버전 파일 → 클램프/기본값
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or NotSupportedException)
@@ -249,27 +296,35 @@ public sealed class LoginBackgroundService
         }
     }
 
-    private bool Persist(string? path, string? source)
+    private bool Persist(string? path, string? source, int overlay)
     {
         lock (_gate)
         {
+            var tmp = StorePath + ".tmp";
             try
             {
                 var dir = System.IO.Path.GetDirectoryName(StorePath);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                var tmp = StorePath + ".tmp";
-                File.WriteAllText(tmp, JsonSerializer.Serialize(new Dto { Path = path, SourcePath = source, SavedUtc = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture) }, JsonOpts));
+                File.WriteAllText(tmp, JsonSerializer.Serialize(new Dto { Path = path, SourcePath = source, OverlayPercent = overlay, SavedUtc = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture) }, JsonOpts));
                 File.Move(tmp, StorePath, overwrite: true);
                 _path = path;
                 _sourcePath = source;
+                _overlay = overlay;
                 return true;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
             {
+                TryDelete(tmp);
                 Program.Log("LoginBackground.Persist", ex);
                 return false;
             }
         }
+    }
+
+    private static void TryDelete(string path)
+    {
+        try { if (File.Exists(path)) File.Delete(path); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 
     /// <summary>현재 사본 외 관리 사본 삭제(잠김 · 권한 오류 무시 — 다음 저장 때 재시도).</summary>

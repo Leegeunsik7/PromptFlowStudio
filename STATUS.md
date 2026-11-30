@@ -1,14 +1,15 @@
 # STATUS (2026-11-30)
 
-## 최근 작업 — Phase 2 · Step 2.4: 🖼️ 앨범 원본/보정 비교 · 👍 학습됨 필터 · 🎞️ 큐 경과/ETA · 재시도 배지
-- 앨범: `GalleryFilter.Learned` 칩(개수 `LearnedCount`, 필터 재적용마다 갱신) · 인스펙터 원본 vs 플루토 보정 나란히 비교(`BuildPromptComparison`) + 각각 📋 복사 · 적용 규칙 수(`metadata["pluto.learnedRules"]` → `GalleryItem.AppliedRuleCount`) · QC 상태
-- 큐: `BatchRenderJob.StartedAtUtc`(Processing 전이 시 `EtaClock` 기준 기록 · 재적재 초기화) · `UserRetryCount`(↺/🎲/재생성 누적) · `경과 m:ss · 남은 시간 약 N초`(진행률 ≥5% 외삽, 미만은 롤링 평균 폴백) · `재시도 N회` 배지
-- 감사 수정: 클립보드 복사 결과 무시/예외 → `CopyPromptText` 격리+상태 안내 · 학습 등록 후 필터 미재적용 → 즉시 동기화 · 딥링크 `FocusByPath` 가 칩 필터 미해제로 선택 유실 → 칩 초기화 · 큐 1초 라이브 틱은 진행 중일 때만 렌더 + Dispose 후 콜백 차단 · VM 렌더 서명에 재시도 수 포함
+## 최근 작업 — Phase 2 · Step 2.5(최종): ⏹️ 라이브 이탈 자동 중지 · 💾 브랜드 프리셋 · 🌗 로그인 오버레이
+- 라이브: `LiveStudioViewModel.StopOnLeave`(기본 ON) 토글 · `OnPageLeave`/`OnPageEnter` — ON 이면 페이지 Dispose 시 타이머 정리 후 중지, OFF 면 백그라운드 송출 유지 배지
+- 커머셜: `CommercialBrandService` 프리셋 저장/불러오기/삭제(`%LocalAppData%\PromptFlowStudio\commercial_brand_presets.json`, 경로 주입 가능) · VM `SaveCurrentAsPreset`/`LoadPreset`/`DeletePreset` · 스튜디오 칩 UI
+- 로그인: `LoginBackgroundService.OverlayOpacityPercent`(20~85 · 기본 55 · 원자 저장) · 설정 슬라이더 실시간 미리보기(+샘플 폼) · `Login.razor` 베일에 동일 opacity 적용
+- 감사 수정: 라이브 시작/중지/이탈 `_lifeGate` 직렬화 + 대기 틱 세션 재확인 · 로그인 배경 복사 실패/취소 시 `.part` 잔존 → finally 정리, 설정 저장 실패 시 고아 관리 사본 삭제, Persist 실패 시 `.tmp` 정리 · 프리셋 이름 정규화/필드 상한/50개 상한 · 손상 JSON `.corrupt` 보존(덮어쓰기 방지) · 고유 임시파일 원자 교체 + 실패 시 메모리 롤백 · `?tab=loginbg` 직결 진입 시 슬라이더 동기화
 
 ## 검증
 - Desktop/Tests Release `-m:2 -warnaserror` 0W/0E
-- 대상 xUnit(GalleryQueueRefinement·PlutoVideoLearningMemory·MultiCutTransitionMode·TitanRelease) 160/160 · 인접(RenderQueueThrottle·GalleryMedia·GovernanceKrxGallerySnapshot·DomainIsolation·BabyStudioNavMenu) 24/24
-- Pluto 9/6/2 · DI 변경 없음 · 모바일 빌드 미실행(공유 변경은 BCL·인터페이스 기본 멤버만)
+- 전체 xUnit 1700/1700 (MaxCpuCount=2, 11m46s) · 신규 `FinalPolishLiveCommercialLoginTests` 포함
+- Pluto 9/6/2 불변 · DI 등록 변경 없음(DI 해석 테스트로 확인) · 모바일 빌드 미실행(공유 변경은 BCL 만)
 
 ## 다음
-- 실기: 실제 엔진 렌더 중 경과/남은 시간 표시 · WebView2 클립보드 복사 육안 확인
+- 실기: 슬라이더 드래그 시 미리보기 반응 · 라이브 화면 이탈/복귀 시 배지 육안 확인

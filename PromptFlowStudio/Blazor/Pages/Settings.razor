@@ -303,6 +303,9 @@ else
                     {
                         <div class="lb-ph">영상을 선택하면 여기에서 무음 루프로 미리 봅니다</div>
                     }
+                    @* 🌗 로그인 화면과 동일한 오버레이 + 샘플 폼 — 슬라이더 드래그 즉시 반영 *@
+                    <div class="lb-veil" aria-hidden="true" style="opacity:@(PromptFlowStudio.Services.Ui.LoginBackgroundService.OpacityCss(_lbOverlay))"></div>
+                    <div class="lb-formdemo" aria-hidden="true"><b>PLUTO CORE</b><span>아이디</span><span>비밀번호</span></div>
                 </div>
                 <div class="lb-side">
                     <div class="lb-sel">@(string.IsNullOrEmpty(_lbSelected) ? "선택된 영상 없음" : System.IO.Path.GetFileName(_lbSelected))</div>
@@ -315,6 +318,11 @@ else
                         <button class="dh-btn lb-save" data-login-bg-save="1" disabled="@(_lbBusy || _lbValidation is not { Ok: true })" @onclick="SaveLoginBgAsync">@(_lbBusy ? "⏳ 저장 중…" : "💾 로그인 배경으로 저장")</button>
                         <button class="dh-btn lb-reset" data-login-bg-reset="1" disabled="@(_lbBusy || !_lbCurrent.IsCustom && _lbCurrent.ConfiguredPath is null)" @onclick="ResetLoginBgAsync">↩️ 기본 배경으로 복원</button>
                     </div>
+                    <label class="lb-ovl" data-login-bg-overlay-slider="1">
+                        <span>🌗 배경 어두움 오버레이 @(PromptFlowStudio.Services.Ui.LoginBackgroundService.MinOverlayPercent)% ~ @(PromptFlowStudio.Services.Ui.LoginBackgroundService.MaxOverlayPercent)% · <b>@(_lbOverlay)%</b></span>
+                        <input type="range" min="@(PromptFlowStudio.Services.Ui.LoginBackgroundService.MinOverlayPercent)" max="@(PromptFlowStudio.Services.Ui.LoginBackgroundService.MaxOverlayPercent)" step="1"
+                               value="@(_lbOverlay)" @oninput="OnLoginBgOverlayInput" @onchange="CommitLoginBgOverlay" />
+                    </label>
                     @if (_lbToast is { Length: > 0 } lt) { <div class="lb-toast" role="status" data-login-bg-toast="1">@(lt)</div> }
                 </div>
             </div>
@@ -433,6 +441,11 @@ else
     .lb-body{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);gap:12px;align-items:start}
     .lb-preview{position:relative;aspect-ratio:16/9;border-radius:10px;overflow:hidden;background:#0b1020;border:1px solid var(--line,rgba(148,163,184,.18))}
     .lb-preview video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+    .lb-veil{position:absolute;inset:0;background:#08060f;pointer-events:none}
+    .lb-formdemo{position:absolute;right:8%;top:50%;transform:translateY(-50%);display:flex;flex-direction:column;gap:5px;width:34%;min-width:110px;padding:9px;border-radius:9px;background:rgba(17,14,34,.55);border:1px solid rgba(124,108,255,.35);font-size:10.5px;color:#e6e4ff;pointer-events:none}
+    .lb-formdemo span{padding:4px 6px;border-radius:5px;background:rgba(255,255,255,.08);color:#a9a7cf}
+    .lb-ovl{display:flex;flex-direction:column;gap:3px;font-size:12px;color:var(--sub,#93a3b8)}
+    .lb-ovl input{width:100%;accent-color:#7c6cff}
     .lb-side{display:flex;flex-direction:column;gap:6px;min-width:0}
     .lb-sel{font:12.5px/1.4 Consolas,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     .lb-val{font-size:12px}.lb-val.ok{color:#34d399}.lb-val.bad{color:#f87171}
@@ -599,10 +612,28 @@ else
     private bool _lbLoading;
     private bool _lbLoaded;
     private string? _lbToast;
+    private int _lbOverlay = PromptFlowStudio.Services.Ui.LoginBackgroundService.DefaultOverlayPercent;
+
+    /// <summary>슬라이더 드래그 중 — 미리보기만 즉시 갱신(디스크 쓰기 없음).</summary>
+    private void OnLoginBgOverlayInput(ChangeEventArgs e) => _lbOverlay = ParseOverlay(e.Value, _lbOverlay);
+
+    /// <summary>슬라이더 놓음 — 클램프 후 원자 저장(동일 값이면 쓰기 생략).</summary>
+    private void CommitLoginBgOverlay(ChangeEventArgs e)
+    {
+        _lbOverlay = ParseOverlay(e.Value, _lbOverlay);
+        var ok = LoginBg.SetOverlayOpacity(_lbOverlay);
+        _lbOverlay = LoginBg.OverlayOpacityPercent;
+        _lbToast = ok ? "🌗 배경 어두움 " + _lbOverlay.ToString(CultureInfo.InvariantCulture) + "% 저장 — 다음 로그인 화면에 적용됩니다." : "⚠ 오버레이 설정을 저장하지 못했습니다(디스크 권한 확인).";
+    }
+
+    private static int ParseOverlay(object? raw, int fallback)
+        => PromptFlowStudio.Services.Ui.LoginBackgroundService.ClampOverlay(
+            int.TryParse(Convert.ToString(raw, CultureInfo.InvariantCulture), NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) ? v : fallback);
 
     private Task OpenLoginBgTab()
     {
         _tab = Tab.LoginBg;
+        _lbOverlay = LoginBg.OverlayOpacityPercent;
         return _lbLoaded ? Task.CompletedTask : RefreshLoginBgCandidatesAsync();
     }
 
@@ -615,6 +646,7 @@ else
         try
         {
             _lbCurrent = LoginBg.Resolve();
+            _lbOverlay = LoginBg.OverlayOpacityPercent;   // ?tab=loginbg 직결 진입도 저장값으로 슬라이더 동기화
             _lbCandidates = await Task.Run(() => LoginBg.ListCandidates());
             if (_disposed) return;
             if (_lbSelected is null)

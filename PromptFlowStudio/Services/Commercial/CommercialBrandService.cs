@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Text.Json;
 using PromptFlowStudio.Services.Batch;
 
 namespace PromptFlowStudio.Services.Commercial;
@@ -26,6 +27,20 @@ public sealed record CommercialAdSpec(
     float TargetDurationSec,
     string AspectRatios,
     string CtaText);
+
+/// <summary>💾 브랜드 아이덴티티 프리셋 — 반복 캠페인에서 앵커 재입력 없이 1클릭 복원.</summary>
+public sealed record CommercialBrandPreset(
+    string Name,
+    string BrandName,
+    string ProductConcept,
+    string ProductColorMaterial,
+    string LightingTone,
+    string CtaText,
+    string PrimaryColorHex,
+    DateTime SavedUtc);
+
+/// <summary>프리셋 저장/삭제 결과(Ok=false 면 사유 한국어).</summary>
+public readonly record struct CommercialBrandPresetResult(bool Ok, string MessageKorean, string? Name);
 
 /// <summary>렌더 후 합성 단계에 넘길 로고·디스클레이머·CTA 오버레이 메타데이터.</summary>
 public sealed record CommercialOverlayMetadata(
@@ -77,6 +92,30 @@ public sealed class CommercialBrandService
     /// <summary>외부 연동 별칭 키(작업 지시서 규격) — 표준 키 부재 시 대체 조회.</summary>
     public const string MetaLogoPathAlias = "logoImagePath";
     public const string MetaDisclaimerAlias = "disclaimerText";
+
+    // ── 💾 브랜드 아이덴티티 프리셋 저장소 ──
+    public const string PresetFileName = "commercial_brand_presets.json";
+    public const int MaxPresets = 50;
+    public const int MaxPresetNameLength = 40;
+    /// <summary>프리셋 필드별 길이 상한 — 수기 편집/거대 붙여넣기로 JSON 이 비대해지지 않게.</summary>
+    public const int MaxPresetFieldLength = 400;
+
+    private static readonly JsonSerializerOptions PresetJsonOpts = new() { WriteIndented = true };
+    private readonly object _presetGate = new();
+    private List<CommercialBrandPreset>? _presets;   // 지연 로드(첫 조회 시 1회)
+
+    /// <summary>프리셋 JSON 경로 — 기본 <c>%LocalAppData%\PromptFlowStudio\commercial_brand_presets.json</c>.</summary>
+    public string PresetStorePath { get; }
+
+    public CommercialBrandService() : this(null) { }
+
+    /// <param name="presetStorePath">프리셋 JSON 경로(테스트 주입) — null/공백이면 기본 경로.</param>
+    public CommercialBrandService(string? presetStorePath)
+    {
+        PresetStorePath = string.IsNullOrWhiteSpace(presetStorePath)
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PromptFlowStudio", PresetFileName)
+            : presetStorePath;
+    }
 
     /// <summary>포맷 프리셋 — 6초 / 15초 / 30초.</summary>
     public static float DurationFor(CommercialAdFormat format) => format switch
@@ -291,6 +330,163 @@ public sealed class CommercialBrandService
         WatermarkPlacement.BottomRight => "bottom-right corner",
         _ => "center area",
     };
+
+    /// <summary>프리셋 이름 정리 — 제어문자 제거 · 연속 공백 1칸 · <see cref="MaxPresetNameLength"/>자 상한 · 빈 값 null.</summary>
+    public static string? NormalizePresetName(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var sb = new StringBuilder(Math.Min(raw.Length, MaxPresetNameLength));
+        var space = false;
+        foreach (var c in raw.Trim())
+        {
+            if (char.IsControl(c)) continue;
+            if (char.IsWhiteSpace(c)) { if (!space && sb.Length > 0) sb.Append(' '); space = true; continue; }
+            space = false;
+            sb.Append(c);
+            if (sb.Length >= MaxPresetNameLength) break;
+        }
+        var s = sb.ToString().Trim();
+        return s.Length == 0 ? null : s;
+    }
+
+    /// <summary>저장된 프리셋(최신 저장순) 복사본 — 파일 손상/부재 시 빈 목록(throw 없음).</summary>
+    public IReadOnlyList<CommercialBrandPreset> ListPresets()
+    {
+        lock (_presetGate)
+        {
+            var list = new List<CommercialBrandPreset>(EnsurePresetsLoaded());
+            list.Sort(static (a, b) => b.SavedUtc.CompareTo(a.SavedUtc));
+            return list;
+        }
+    }
+
+    /// <summary>이름으로 프리셋 조회(대소문자 무시 · 이름 정규화 후 비교).</summary>
+    public CommercialBrandPreset? FindPreset(string? name)
+    {
+        var n = NormalizePresetName(name);
+        if (n is null) return null;
+        lock (_presetGate)
+        {
+            var list = EnsurePresetsLoaded();
+            var i = IndexOfPreset(list, n);
+            return i < 0 ? null : list[i];
+        }
+    }
+
+    /// <summary>
+    /// 프리셋 저장(같은 이름은 덮어쓰기) — 이름 정규화 · 필드 정리 · 컬러 정규화 · 상한 <see cref="MaxPresets"/> · 원자 저장.
+    ///   디스크 쓰기 실패 시 메모리 목록도 이전 상태로 롤백.
+    /// </summary>
+    public CommercialBrandPresetResult SavePreset(CommercialBrandPreset preset)
+    {
+        ArgumentNullException.ThrowIfNull(preset);
+        var name = NormalizePresetName(preset.Name);
+        if (name is null) return new(false, "프리셋 이름을 입력하세요.", null);
+        var clean = new CommercialBrandPreset(name,
+            ClipField(preset.BrandName), ClipField(preset.ProductConcept), ClipField(preset.ProductColorMaterial),
+            ClipField(preset.LightingTone), ClipField(preset.CtaText), NormalizeHex(preset.PrimaryColorHex), DateTime.UtcNow);
+        lock (_presetGate)
+        {
+            var list = EnsurePresetsLoaded();
+            var next = new List<CommercialBrandPreset>(list);
+            var i = IndexOfPreset(next, name);
+            var overwrite = i >= 0;
+            if (overwrite) next[i] = clean;
+            else if (next.Count >= MaxPresets) return new(false, "프리셋은 최대 " + MaxPresets.ToString(CultureInfo.InvariantCulture) + "개까지 저장할 수 있습니다 — 사용하지 않는 프리셋을 삭제하세요.", null);
+            else next.Add(clean);
+            if (!PersistPresets(next)) return new(false, "프리셋을 저장하지 못했습니다(디스크 권한 확인).", null);
+            _presets = next;
+            return new(true, (overwrite ? "💾 프리셋 덮어쓰기: " : "💾 프리셋 저장: ") + name, name);
+        }
+    }
+
+    /// <summary>프리셋 삭제 — 없으면 Ok=false. 디스크 쓰기 실패 시 메모리 목록 유지.</summary>
+    public CommercialBrandPresetResult DeletePreset(string? name)
+    {
+        var n = NormalizePresetName(name);
+        if (n is null) return new(false, "삭제할 프리셋을 선택하세요.", null);
+        lock (_presetGate)
+        {
+            var list = EnsurePresetsLoaded();
+            var i = IndexOfPreset(list, n);
+            if (i < 0) return new(false, "프리셋을 찾을 수 없습니다: " + n, null);
+            var removed = list[i].Name;
+            var next = new List<CommercialBrandPreset>(list);
+            next.RemoveAt(i);
+            if (!PersistPresets(next)) return new(false, "프리셋을 삭제하지 못했습니다(디스크 권한 확인).", null);
+            _presets = next;
+            return new(true, "🗑️ 프리셋 삭제: " + removed, removed);
+        }
+    }
+
+    private static string ClipField(string? s)
+    {
+        if (string.IsNullOrWhiteSpace(s)) return "";
+        var t = s.Trim();
+        return t.Length > MaxPresetFieldLength ? t.Substring(0, MaxPresetFieldLength) : t;
+    }
+
+    private static int IndexOfPreset(List<CommercialBrandPreset> list, string normalizedName)
+    {
+        for (var i = 0; i < list.Count; i++)
+            if (string.Equals(list[i].Name, normalizedName, StringComparison.OrdinalIgnoreCase)) return i;
+        return -1;
+    }
+
+    /// <summary>_presetGate 보유 중 호출 — 손상 파일은 <c>.corrupt</c> 로 보존(다음 저장이 사용자 데이터를 덮어쓰지 않게) 후 빈 목록.</summary>
+    private List<CommercialBrandPreset> EnsurePresetsLoaded()
+    {
+        if (_presets is not null) return _presets;
+        var list = new List<CommercialBrandPreset>();
+        try
+        {
+            if (File.Exists(PresetStorePath))
+            {
+                var raw = JsonSerializer.Deserialize<List<CommercialBrandPreset?>>(File.ReadAllText(PresetStorePath), PresetJsonOpts);
+                if (raw is not null)
+                {
+                    foreach (var p in raw)
+                    {
+                        var n = NormalizePresetName(p?.Name);
+                        if (p is null || n is null || IndexOfPreset(list, n) >= 0 || list.Count >= MaxPresets) continue;   // 빈 이름 · 중복 · 상한 초과 항목 무시
+                        list.Add(new CommercialBrandPreset(n, ClipField(p.BrandName), ClipField(p.ProductConcept), ClipField(p.ProductColorMaterial),
+                            ClipField(p.LightingTone), ClipField(p.CtaText), NormalizeHex(p.PrimaryColorHex), p.SavedUtc));
+                    }
+                }
+            }
+        }
+        catch (JsonException ex)
+        {
+            Program.Log("CommercialBrand.PresetLoad", ex);
+            try { File.Copy(PresetStorePath, PresetStorePath + ".corrupt", overwrite: true); } catch (Exception cex) when (cex is IOException or UnauthorizedAccessException) { }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            Program.Log("CommercialBrand.PresetLoad", ex);
+        }
+        _presets = list;
+        return list;
+    }
+
+    /// <summary>고유 임시 파일에 쓰고 원자 교체 — 쓰기 중 크래시에도 기존 파일 보존 · 실패 시 임시 조각 정리.</summary>
+    private bool PersistPresets(List<CommercialBrandPreset> list)
+    {
+        var tmp = PresetStorePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            var dir = Path.GetDirectoryName(PresetStorePath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            File.WriteAllText(tmp, JsonSerializer.Serialize(list, PresetJsonOpts));
+            File.Move(tmp, PresetStorePath, overwrite: true);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch (Exception dex) when (dex is IOException or UnauthorizedAccessException) { }
+            Program.Log("CommercialBrand.PresetPersist", ex);
+            return false;
+        }
+    }
 
     /// <summary>프로세스 간 결정적 시드(FNV-1a) — string.GetHashCode 는 실행마다 달라짐.</summary>
     private static long StableSeed(string a, string b)
