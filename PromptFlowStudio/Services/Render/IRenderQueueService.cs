@@ -95,6 +95,15 @@ public interface IRenderQueueService : IDisposable
     void PauseQueue();
     void ResumeQueue();
 
+    /// <summary>♻️ 이전 세션 체크포인트에서 복원돼 사용자 결정(재개/정리)을 기다리는 작업 수. 미지원 큐는 0.</summary>
+    int RecoverableCount => 0;
+    /// <summary>그중 렌더 도중 비정상 종료로 중단된 작업 수.</summary>
+    int InterruptedCount => 0;
+    /// <summary>🔄 중단된 작업 재개 — 복원 대상을 Queued 로 재적재. 재개 건수.</summary>
+    int ResumeInterrupted() => 0;
+    /// <summary>🧹 중단 기록 정리 — 복원 대상을 큐 목록에서 제거(산출 미디어 보존). 제거 건수.</summary>
+    int DismissInterrupted() => 0;
+
     /// <summary>잠금 하 복사본 — 렌더 스레드에서 안전하게 열거.</summary>
     BatchRenderJob[] Snapshot();
 

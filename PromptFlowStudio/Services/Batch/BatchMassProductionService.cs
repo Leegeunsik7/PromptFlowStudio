@@ -41,6 +41,8 @@ public sealed class BatchRenderJob
     /// <summary>사용자 [취소] 요청 플래그(직렬화 제외) — 클라우드 저널을 UserCanceled 로 전환해 재시작 시 좀비 다운로드 차단.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public bool UserCancelRequested { get; set; }
+    /// <summary>♻️ 이전 세션 렌더 도중 앱이 종료되어 체크포인트 복원 시 Failed 로 격하된 작업 — 재적재 시 초기화.</summary>
+    public bool WasInterrupted { get; set; }
 
     // ── 시퀀스 메타(선택) — 스토리보드/숏폼 전송분만 기록, 단건 작업은 null ──
     /// <summary>시퀀스 내 컷 순서(1부터).</summary>

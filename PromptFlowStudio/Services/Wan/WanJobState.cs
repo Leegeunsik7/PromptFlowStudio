@@ -29,7 +29,7 @@ public sealed class WanJobState : IProgress<WanProgress>, IProgress<double>
         _wan = wan;
         _media = media;
         // 설정(API 키/BaseUrl) 변경을 UI 로 릴레이 — 저장 즉시 경고 배너가 사라지고 생성 버튼이 활성화된다.
-        config.OnConfigChanged += () => OnChange?.Invoke();
+        config.OnConfigChanged += RaiseChange;
     }
 
     /// <summary>상태 변경 브로드캐스트(구독: 컴포넌트 OnInitialized / 해지: Dispose).</summary>
@@ -89,7 +89,7 @@ public sealed class WanJobState : IProgress<WanProgress>, IProgress<double>
             for (var pass = 0; ; pass++)
             {
                 // ── 1) 원격 생성(제출→폴링) · 진행은 IProgress<WanProgress>(this) 로 흡수 ──
-                var gen = await _wan.GenerateAsync(attempt, this, ct).ConfigureAwait(false);
+                var gen = await GenerateWithBackoffAsync(attempt, ct).ConfigureAwait(false);
                 if (gen.Status == WanTaskStatus.Canceled) { SetPhase(WanJobPhase.Canceled, "작업이 취소되었습니다."); return; }
                 if (!gen.Ok || gen.VideoUrl is null) { Fail(gen.Message); return; }
 
@@ -100,7 +100,7 @@ public sealed class WanJobState : IProgress<WanProgress>, IProgress<double>
                 Percent = 0;
                 SetPhase(WanJobPhase.Downloading, "완성 영상 다운로드 중…");
                 var jobId = gen.TaskId ?? Guid.NewGuid().ToString("N");
-                var dl = await _media.DownloadAsync(jobId, gen.VideoUrl, this, ct).ConfigureAwait(false);
+                var dl = await DownloadWithBackoffAsync(jobId, gen.VideoUrl, ct).ConfigureAwait(false);
 
                 if (ct.IsCancellationRequested)
                 {
@@ -240,6 +240,66 @@ public sealed class WanJobState : IProgress<WanProgress>, IProgress<double>
         };
     }
 
+    // ── ⏳ 일시 장애 유한 백오프(최대 2회 · 1.5s → 3.5s · 취소 즉시 중단) ──
+    /// <summary>재시도 간격 주입(테스트) — null 이면 <see cref="PromptFlowStudio.Services.Render.TransientRetryPolicy.DefaultDelays"/>.</summary>
+    public System.Collections.Generic.IReadOnlyList<TimeSpan>? TransientRetryDelays { get; set; }
+
+    /// <summary>
+    /// 원격 생성 — 429/502/503/504·타임아웃·순단이면 재제출. 단, 서버 태스크가 이미 발번되어 아직 진행 중일 수 있는 경우
+    /// (TaskId 있음 + 서버 종료 상태 아님)는 중복 과금 방지를 위해 재제출하지 않는다.
+    /// </summary>
+    private async Task<WanGenerationResult> GenerateWithBackoffAsync(WanVideoRequest request, CancellationToken ct)
+    {
+        var delays = TransientRetryDelays ?? PromptFlowStudio.Services.Render.TransientRetryPolicy.DefaultDelays;
+        for (var i = 0; ; i++)
+        {
+            WanGenerationResult gen;
+            try { gen = await _wan.GenerateAsync(request, this, ct).ConfigureAwait(false); }
+            catch (Exception ex) when (i < delays.Count && PromptFlowStudio.Services.Render.TransientRetryPolicy.IsTransient(ex, ct))
+            {
+                await TransientWaitAsync(WanJobPhase.Submitting, i, delays, ct).ConfigureAwait(false);
+                continue;
+            }
+            var safeToResubmit = gen.TaskId is null || gen.Status == WanTaskStatus.Failed;
+            if (!gen.Ok && gen.Status != WanTaskStatus.Canceled && safeToResubmit && i < delays.Count
+                && !ct.IsCancellationRequested && PromptFlowStudio.Services.Render.TransientRetryPolicy.IsTransientMessage(gen.Message))
+            {
+                await TransientWaitAsync(WanJobPhase.Submitting, i, delays, ct).ConfigureAwait(false);
+                continue;
+            }
+            return gen;
+        }
+    }
+
+    /// <summary>로컬 자산화 — 일시 장애 메시지면 재다운로드(멱등 · 부분파일은 서비스가 정리).</summary>
+    private async Task<PromptFlowStudio.Services.Media.LocalMediaResult> DownloadWithBackoffAsync(string jobId, string url, CancellationToken ct)
+    {
+        var delays = TransientRetryDelays ?? PromptFlowStudio.Services.Render.TransientRetryPolicy.DefaultDelays;
+        for (var i = 0; ; i++)
+        {
+            var dl = await _media.DownloadAsync(jobId, url, this, ct).ConfigureAwait(false);
+            if (dl.Ok || ct.IsCancellationRequested || i >= delays.Count
+                || !PromptFlowStudio.Services.Render.TransientRetryPolicy.IsTransientMessage(dl.Message)) return dl;
+            await TransientWaitAsync(WanJobPhase.Downloading, i, delays, ct).ConfigureAwait(false);
+            Percent = 0;
+        }
+    }
+
+    private async Task TransientWaitAsync(WanJobPhase phase, int attempt, System.Collections.Generic.IReadOnlyList<TimeSpan> delays, CancellationToken ct)
+    {
+        SetPhase(phase, PromptFlowStudio.Services.Render.TransientRetryPolicy.Notice(attempt + 1, delays.Count));
+        var d = delays[attempt];
+        if (d > TimeSpan.Zero) await Task.Delay(d, ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+    }
+
+    /// <summary>구독자 예외 격리 — 백그라운드 스레드에서 UI 구독자가 던져도 작업 상태 머신·fire-and-forget Task 가 무너지지 않게.</summary>
+    private void RaiseChange()
+    {
+        try { OnChange?.Invoke(); }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("WanJob.OnChange", ex); }
+    }
+
     /// <summary>진행 중 작업 취소(폴링·다운로드 중단). 원격 서버 태스크 자체는 계속될 수 있다.</summary>
     public void Cancel() => _cts?.Cancel();
 
@@ -252,7 +312,7 @@ public sealed class WanJobState : IProgress<WanProgress>, IProgress<double>
         Error = null; TaskId = null; Elapsed = TimeSpan.Zero;
         ClearQc();   // 🩺 초기 화면 복귀 시 이전 클립의 'QC 자가 치유됨/경고' 배지 잔존 방지
         RenderMeta = null;
-        OnChange?.Invoke();
+        RaiseChange();
     }
 
     // ── IProgress<WanProgress> — 원격 생성(제출/폴링) 진행 보고 ──
@@ -270,7 +330,7 @@ public sealed class WanJobState : IProgress<WanProgress>, IProgress<double>
             WanTaskStatus.Canceled => WanJobPhase.Canceled,
             _                      => Phase,   // Succeeded 는 StartAsync 가 Downloading 으로 이어받음 · Unknown 유지
         };
-        OnChange?.Invoke();
+        RaiseChange();
     }
 
     // ── IProgress<double> — 로컬 다운로드 진행 보고(0–100 · Downloading 단계에서만) ──
@@ -278,19 +338,19 @@ public sealed class WanJobState : IProgress<WanProgress>, IProgress<double>
     {
         Percent = (int)Math.Clamp(pct, 0, 100);
         StatusText = $"완성 영상 다운로드 중… {Percent}%";
-        OnChange?.Invoke();
+        RaiseChange();
     }
 
     private void SetPhase(WanJobPhase phase, string text)
     {
         Phase = phase; StatusText = text;
-        OnChange?.Invoke();
+        RaiseChange();
     }
 
     private void Fail(string message)
     {
         Error = message; Phase = WanJobPhase.Failed; StatusText = message;
-        OnChange?.Invoke();
+        RaiseChange();
     }
 
     /// <summary>바이트를 사람이 읽는 단위로(B/KB/MB/GB).</summary>

@@ -109,6 +109,12 @@ public sealed class RenderQueueViewModel : IDisposable
     public void Retry(Guid jobId) => _queue.RetryJob(jobId);
     /// <summary>🧹 완료/실패/취소 항목을 목록에서만 정리(산출 미디어 파일 보존) — 제거 개수.</summary>
     public int ClearFinished() => _queue.ClearFinished();
+    /// <summary>♻️ 복원 대기 작업 수(배너 표시 조건).</summary>
+    public int RecoverableCount { get; private set; }
+    /// <summary>그중 렌더 도중 중단된 작업 수.</summary>
+    public int InterruptedCount { get; private set; }
+    public int ResumeInterrupted() => _queue.ResumeInterrupted();
+    public int DismissInterrupted() => _queue.DismissInterrupted();
     /// <summary>정리 가능한 끝난 항목 수(완료 + 실패/취소).</summary>
     public int FinishedCount => CompletedCount + FailedCount;
 
@@ -205,6 +211,8 @@ public sealed class RenderQueueViewModel : IDisposable
         IsPaused = _queue.IsPaused;
         IsVramPaused = _queue.IsVramPaused;
         IsDiskPaused = _queue.IsDiskPaused;
+        RecoverableCount = _queue.RecoverableCount;
+        InterruptedCount = _queue.InterruptedCount;
         TotalJobsCount = snap.Length;
         PendingCount = pending;
         ProcessingCount = processing;
@@ -212,7 +220,7 @@ public sealed class RenderQueueViewModel : IDisposable
         FailedCount = failed;
         UpdateEta();
 
-        var sig = HashCode.Combine(snap.Length, pending, processing, completed, failed, IsPaused, IsVramPaused, HashCode.Combine(ActiveJob?.JobId, ActiveEngineKind, lastError, IsDiskPaused, order.ToHashCode()));
+        var sig = HashCode.Combine(snap.Length, pending, processing, completed, failed, IsPaused, IsVramPaused, HashCode.Combine(ActiveJob?.JobId, ActiveEngineKind, lastError, IsDiskPaused, order.ToHashCode(), RecoverableCount, InterruptedCount));
         var data = HashCode.Combine(sig, progress.ToHashCode());
         structural = sig != _structSig;
         _structSig = sig;

@@ -1,15 +1,16 @@
 # STATUS (2026-11-30)
 
-## 최근 작업 — Phase 2 · Step 2.5(최종): ⏹️ 라이브 이탈 자동 중지 · 💾 브랜드 프리셋 · 🌗 로그인 오버레이
-- 라이브: `LiveStudioViewModel.StopOnLeave`(기본 ON) 토글 · `OnPageLeave`/`OnPageEnter` — ON 이면 페이지 Dispose 시 타이머 정리 후 중지, OFF 면 백그라운드 송출 유지 배지
-- 커머셜: `CommercialBrandService` 프리셋 저장/불러오기/삭제(`%LocalAppData%\PromptFlowStudio\commercial_brand_presets.json`, 경로 주입 가능) · VM `SaveCurrentAsPreset`/`LoadPreset`/`DeletePreset` · 스튜디오 칩 UI
-- 로그인: `LoginBackgroundService.OverlayOpacityPercent`(20~85 · 기본 55 · 원자 저장) · 설정 슬라이더 실시간 미리보기(+샘플 폼) · `Login.razor` 베일에 동일 opacity 적용
-- 감사 수정: 라이브 시작/중지/이탈 `_lifeGate` 직렬화 + 대기 틱 세션 재확인 · 로그인 배경 복사 실패/취소 시 `.part` 잔존 → finally 정리, 설정 저장 실패 시 고아 관리 사본 삭제, Persist 실패 시 `.tmp` 정리 · 프리셋 이름 정규화/필드 상한/50개 상한 · 손상 JSON `.corrupt` 보존(덮어쓰기 방지) · 고유 임시파일 원자 교체 + 실패 시 메모리 롤백 · `?tab=loginbg` 직결 진입 시 슬라이더 동기화
+## 최근 작업 — Phase 4 · Step 4.1: ♻️ 렌더 큐 크래시 복구 · ⏳ 일시 장애 백오프 · 🧯 스트림/부분파일 정리
+- 체크포인트: `RenderQueueService.Checkpoint.cs` — 구조 전이마다 `%LocalAppData%\PromptFlowStudio\render_queue_checkpoint.json` 원자 교체(진행률 틱 IO 0) · 버전 단조로 늦은 스냅샷 덮어쓰기 차단 · 합본 그룹 완료 컷 동반 보존
+- 복원: Processing → Failed(`이전 세션에서 중단됨` · `WasInterrupted`) · Queued → Pending(자동 디스패치 없음) · 손상 JSON `.corrupt` 격리 후 빈 큐 기동 · `RenderQueue.razor` 배너(🔄 재개 / 🧹 정리)
+- 백오프: `TransientRetryPolicy`(408/429/502/503/504 · 순단 · HttpClient 타임아웃 · 숫자 경계 토큰) 최대 2회 1.5s→3.5s, 취소 즉시 중단 · 큐 엔진 실행 + `WanJobState` 생성/다운로드 · 상태 `⏳ 일시적 API 지연 재시도 중 (n/2)…`
+- Wan 재제출 가드: TaskId 발번 후 진행 중일 수 있는 폴링 실패는 재제출 안 함(중복 과금 방지)
+- 감사 수정: `WanJobState.OnChange` 구독자 예외 격리 · 로컬 복사 `.part` 경유 원자 교체 + 다운로드 Delete→Move 공백 제거 · 오버레이 번인 취소/실패 부분 산출물 삭제(입력 동일 경로 보호) · 0바이트 마지막 프레임 PNG 삭제(I2V 앵커 오염 차단)
 
 ## 검증
-- Desktop/Tests Release `-m:2 -warnaserror` 0W/0E
-- 전체 xUnit 1700/1700 (MaxCpuCount=2, 11m46s) · 신규 `FinalPolishLiveCommercialLoginTests` 포함
-- Pluto 9/6/2 불변 · DI 등록 변경 없음(DI 해석 테스트로 확인) · 모바일 빌드 미실행(공유 변경은 BCL 만)
+- Desktop/Tests Release `-m:2 -p:BuildInParallel=false -warnaserror` 0W/0E
+- 대상 xUnit 172/172(지정 4클래스 + 신규 `RenderQueueResilienceTests` 26건, MaxCpuCount=2) · 전체 스위트 미실행
+- Pluto 9/6/2 불변 · DI 등록 변경 없음(체크포인트는 DI ctor 내부 활성) · 모바일 빌드 미실행(신규 파일 BCL 만)
 
 ## 다음
-- 실기: 슬라이더 드래그 시 미리보기 반응 · 라이브 화면 이탈/복귀 시 배지 육안 확인
+- 실기: 렌더 중 강제 종료 → 재기동 시 배너 · 재개 후 합본 확인

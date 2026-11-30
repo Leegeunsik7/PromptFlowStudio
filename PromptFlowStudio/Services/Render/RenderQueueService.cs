@@ -61,6 +61,10 @@ public sealed partial class RenderQueueService : IRenderQueueService
     {
         _telemetry = telemetry;
         _stitcher = new FFmpegVideoStitchService();
+        // ♻️ 크래시 복구 체크포인트(DI 기본만 — 테스트 ctor 는 EnableCheckpoint 로 격리 경로 지정). 실패는 격리(큐 정상 기동).
+        try { EnableCheckpoint(DefaultCheckpointPath); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException)
+        { Program.Log("RenderQueue.Checkpoint", ex); }
     }
 
     /// <summary>멀티 샷 후처리기(마지막 프레임 I2V 앵커 추출 · 그룹 합본) — null 이면 체이닝 후처리 생략(DI 기본 ctor 는 ffmpeg 실물).</summary>
@@ -114,7 +118,7 @@ public sealed partial class RenderQueueService : IRenderQueueService
                 added++;
             }
         }
-        if (added > 0) { Raise(); EnsureWorker(); }
+        if (added > 0) { Raise(); PersistCheckpoint(); EnsureWorker(); }
         return added;
     }
 
@@ -144,6 +148,7 @@ public sealed partial class RenderQueueService : IRenderQueueService
         }
         if (cts is not null) { try { cts.Cancel(); } catch (ObjectDisposedException) { } }
         Raise();
+        PersistCheckpoint();
         return true;
     }
 
@@ -165,7 +170,7 @@ public sealed partial class RenderQueueService : IRenderQueueService
             }
         }
         if (cts is not null) { try { cts.Cancel(); } catch (ObjectDisposedException) { } }   // 엔진 프로세스 킬 + ComfyUI /interrupt 전파
-        if (n > 0) Raise();
+        if (n > 0) { Raise(); PersistCheckpoint(); }
         return n;
     }
 
@@ -184,6 +189,7 @@ public sealed partial class RenderQueueService : IRenderQueueService
             ResetRunInfo(job);
         }
         Raise();
+        PersistCheckpoint();
         EnsureWorker();
         return true;
     }
@@ -241,6 +247,7 @@ public sealed partial class RenderQueueService : IRenderQueueService
             if (job.StitchGroupId is { Length: > 0 } g) _stitchedGroups.Remove(g);   // 듀레이션 그룹 재합본 허용
         }
         Raise();
+        PersistCheckpoint();
         EnsureWorker();
         return true;
     }
@@ -268,7 +275,7 @@ public sealed partial class RenderQueueService : IRenderQueueService
                 removed++;
             }
         }
-        if (removed > 0) Raise();
+        if (removed > 0) { Raise(); PersistCheckpoint(); }
         return removed;
     }
 
@@ -284,7 +291,7 @@ public sealed partial class RenderQueueService : IRenderQueueService
                 removed++;
             }
         }
-        if (removed > 0) Raise();
+        if (removed > 0) { Raise(); PersistCheckpoint(); }
         return removed;
     }
 
@@ -310,6 +317,7 @@ public sealed partial class RenderQueueService : IRenderQueueService
             _resume.TrySetResult();
         }
         Raise();
+        PersistCheckpoint();
         EnsureWorker();
     }
 
@@ -349,6 +357,7 @@ public sealed partial class RenderQueueService : IRenderQueueService
                 _activeCts = jobCts;
             }
             Raise();
+            PersistCheckpoint();   // ♻️ 렌더 시작 기록 — 비정상 종료 시 재기동에서 '중단됨' 판정 근거
 
             var startedAt = DateTimeOffset.Now;
             try
@@ -395,6 +404,7 @@ public sealed partial class RenderQueueService : IRenderQueueService
                 lock (_gate) { _activeJob = null; _activeCts = null; }
                 jobCts.Dispose();
                 Raise();
+                PersistCheckpoint();
             }
         }
     }
@@ -587,16 +597,49 @@ public sealed partial class RenderQueueService : IRenderQueueService
         lock (_gate) job.EngineKind = engine.EngineKind;
         Raise();
 
-        var result = await engine.ExecuteAsync(job, new JobProgress(this, job), ct).ConfigureAwait(false);
-        ct.ThrowIfCancellationRequested();
-        if (result is null || !result.Ok)
+        var delays = TransientRetryDelays ?? TransientRetryPolicy.DefaultDelays;
+        RenderExecutionResult? result;
+        for (var attempt = 0; ; attempt++)
+        {
+            // ⏳ 일시 장애(429/502/503/504·타임아웃·순단) — 최대 2회 유한 지수 백오프 후 재실행. OOM·영구 오류·사용자 취소는 즉시 기존 경로.
+            var canRetry = attempt < delays.Count;
+            try { result = await engine.ExecuteAsync(job, new JobProgress(this, job), ct).ConfigureAwait(false); }
+            catch (Exception ex) when (canRetry && TransientRetryPolicy.IsTransient(ex, ct) && !VideoEngineRenderExecutionEngine.IsCudaOom(ex.Message))
+            {
+                await TransientBackoffAsync(job, attempt, delays, ex.Message, ct).ConfigureAwait(false);
+                continue;
+            }
+            ct.ThrowIfCancellationRequested();
+            if (result is not null && result.Ok) break;
+            if (canRetry && TransientRetryPolicy.IsTransientMessage(result?.Message) && !VideoEngineRenderExecutionEngine.IsCudaOom(result?.Message))
+            {
+                await TransientBackoffAsync(job, attempt, delays, result?.Message, ct).ConfigureAwait(false);
+                continue;
+            }
             throw new InvalidOperationException(string.IsNullOrWhiteSpace(result?.Message) ? "렌더 엔진 실행 실패" : result.Message);
+        }
+        lock (_gate) { if (job.ErrorMessage?.StartsWith(TransientRetryPolicy.NoticePrefix, StringComparison.Ordinal) == true) job.ErrorMessage = null; }   // 재시도 성공 — 안내 문구 해제
 
         // 산출물 실존 가드 — 엔진이 경로를 비워 보내면 작업 OutputPath 로 재확인. 로컬 경로인데 부재/0바이트면 '유령 완료' 대신 Failed.
         var output = string.IsNullOrWhiteSpace(result.OutputPath) ? job.OutputPath : result.OutputPath;
         if (IsLocalPath(output) && !HasLocalOutput(output!))
             throw new FileNotFoundException("렌더 산출 파일 없음(디스크 미존재 또는 0바이트): " + output, output);
         lock (_gate) { job.EngineKind = result.EngineKind; job.ResultPath = output; }
+    }
+
+    /// <summary>⏳ 일시 장애 재시도 간격 주입(테스트) — null 이면 <see cref="TransientRetryPolicy.DefaultDelays"/>(1.5s · 3.5s). 개수 = 최대 재시도 횟수.</summary>
+    public IReadOnlyList<TimeSpan>? TransientRetryDelays { get; set; }
+
+    /// <summary>재시도 안내 표시 + 취소 즉시 반응 대기(OCE 전파 → 워커가 Cancelled/Queued 처리).</summary>
+    private async Task TransientBackoffAsync(BatchRenderJob job, int attempt, IReadOnlyList<TimeSpan> delays, string? cause, CancellationToken ct)
+    {
+        var notice = TransientRetryPolicy.Notice(attempt + 1, delays.Count);
+        lock (_gate) job.ErrorMessage = notice;
+        Raise();
+        Program.Log("RenderQueue.TransientRetry", new InvalidOperationException(notice + " · " + cause));
+        var d = delays[attempt];
+        if (d > TimeSpan.Zero) await Task.Delay(d, ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
     }
 
     /// <summary>로컬 산출물 실존 + 비어있지 않음.</summary>
@@ -768,6 +811,7 @@ public sealed partial class RenderQueueService : IRenderQueueService
         job.ResultPath = null;
         job.ErrorMessage = null;
         job.UserCancelRequested = false;
+        job.WasInterrupted = false;
         job.IsQuarantined = false;
         job.QuarantineReason = null;
         job.StartedAtUtc = null;
@@ -805,6 +849,7 @@ public sealed partial class RenderQueueService : IRenderQueueService
             Queue.Move(i, j);
         }
         Raise();
+        PersistCheckpoint();
         return true;
     }
 
@@ -821,6 +866,7 @@ public sealed partial class RenderQueueService : IRenderQueueService
             Queue.Move(i, j);
         }
         Raise();
+        PersistCheckpoint();
         return true;
     }
 
@@ -837,6 +883,7 @@ public sealed partial class RenderQueueService : IRenderQueueService
             Queue.Move(i, first);
         }
         Raise();
+        PersistCheckpoint();
         return true;
     }
 

@@ -473,7 +473,9 @@ public sealed class FFmpegVideoStitchService
             var dir = Path.GetDirectoryName(full);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             var ok = await _run(ffmpeg, MultiDurationPlanner.BuildLastFrameArgs(Path.GetFullPath(videoPath), full), ct).ConfigureAwait(false);
-            return ok && !ct.IsCancellationRequested && File.Exists(full) && new FileInfo(full).Length > 0;
+            if (ok && !ct.IsCancellationRequested && File.Exists(full) && new FileInfo(full).Length > 0) return true;
+            TryDeleteOutput(full, videoPath);   // 🧯 잘린/0바이트 PNG 가 다음 컷 I2V 앵커로 재사용되지 않게
+            return false;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -658,8 +660,9 @@ public sealed class FFmpegVideoStitchService
             if (textFile is not null) File.WriteAllText(textFile, text, new UTF8Encoding(false));
             var args = CommercialBrandService.BuildOverlayArgs(Path.GetFullPath(inputPath), logo, textFile, PromptFlowStudio.Services.Media.FontResolver.FindKoreanFont(bold: true), placement, full);
             var ok = await _run(ffmpeg, args, ct).ConfigureAwait(false);
-            if (ct.IsCancellationRequested) return new(false, false, null, 1, "취소됨");
-            if (!ok || !File.Exists(full) || new FileInfo(full).Length == 0) return new(false, false, null, 1, "ffmpeg 로고/자막 합성 실패");
+            // 🧯 취소·실패 시 ffmpeg 가 남긴 부분 산출물 제거(갤러리·발행 유출 · 다음 실행 파일 잠금 방지) — 원본과 같은 경로면 보존
+            if (ct.IsCancellationRequested) { TryDeleteOutput(full, inputPath); return new(false, false, null, 1, "취소됨"); }
+            if (!ok || !File.Exists(full) || new FileInfo(full).Length == 0) { TryDeleteOutput(full, inputPath); return new(false, false, null, 1, "ffmpeg 로고/자막 합성 실패"); }
             return new(true, false, full, 1, "로고/디스클레이머 번인 완료");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -847,6 +850,18 @@ public sealed class FFmpegVideoStitchService
     {
         var r = await ProcessRunner.RunAsync(exe, args, ct: ct).ConfigureAwait(false);
         return r.Ok && r.ExitCode == 0;
+    }
+
+    /// <summary>부분 산출물 제거 — 입력과 같은 파일이면 절대 삭제하지 않음(원본 보호).</summary>
+    internal static void TryDeleteOutput(string output, string? input)
+    {
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(input)
+                && string.Equals(Path.GetFullPath(output), Path.GetFullPath(input), StringComparison.OrdinalIgnoreCase)) return;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { return; }
+        TryDelete(output);
     }
 
     private static void TryDelete(string path)

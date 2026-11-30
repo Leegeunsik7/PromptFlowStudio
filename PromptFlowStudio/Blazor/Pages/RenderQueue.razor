@@ -50,6 +50,14 @@
     {
         <div class="q-err q-vram" role="alert">💾 @PromptFlowStudio.ViewModels.RenderQueueViewModel.DiskPauseNotice</div>
     }
+    @if (Vm.RecoverableCount > 0)
+    {
+        <div class="q-health-msg q-recover" role="status" data-queue-recovery="1">
+            ♻️ 이전 세션에서 끝나지 않은 렌더 @(Vm.RecoverableCount.ToString(CultureInfo.InvariantCulture))건을 복원했습니다@(Vm.InterruptedCount > 0 ? " (렌더 도중 중단 " + Vm.InterruptedCount.ToString(CultureInfo.InvariantCulture) + "건)" : "").
+            <button class="q-btn ghost" data-queue-recovery-resume="1" @onclick="ResumeInterrupted">🔄 중단된 작업 재개</button>
+            <button class="q-btn ghost" data-queue-recovery-dismiss="1" @onclick="DismissInterrupted">🧹 중단 기록 정리</button>
+        </div>
+    }
     @if (_cacheMessage is not null)
     {
         <div class="q-health-msg" role="status">@_cacheMessage</div>
@@ -357,6 +365,18 @@
         var n = Vm.ClearFinished();
         _cacheMessage = n == 0 ? "정리할 완료/실패 항목이 없습니다(합본 대기 중인 그룹은 보존)."
             : "🧹 큐 항목 " + n.ToString(CultureInfo.InvariantCulture) + "건 정리 — 내보낸 영상 파일은 그대로 보존됩니다.";
+        _extDirty = true;
+    }
+    private void ResumeInterrupted()
+    {
+        var n = Vm.ResumeInterrupted();
+        _cacheMessage = n == 0 ? null : "🔄 중단된 작업 " + n.ToString(CultureInfo.InvariantCulture) + "건을 다시 대기열에 올렸습니다.";
+        _extDirty = true;
+    }
+    private void DismissInterrupted()
+    {
+        var n = Vm.DismissInterrupted();
+        _cacheMessage = n == 0 ? null : "🧹 중단 기록 " + n.ToString(CultureInfo.InvariantCulture) + "건을 정리했습니다(내보낸 영상 파일은 보존).";
         _extDirty = true;
     }
     private void OnCh() => InvokeAsync(StateHasChanged);

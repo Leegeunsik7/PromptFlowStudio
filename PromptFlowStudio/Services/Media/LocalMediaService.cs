@@ -55,7 +55,14 @@ public sealed class LocalMediaService(IConfiguration cfg, IVideoMergeService mer
             {
                 Directory.CreateDirectory(dir);
                 var localFinal = Path.Combine(dir, Path.GetFileName(remoteUrl));
-                File.Copy(remoteUrl, localFinal, overwrite: true);
+                var localPart = localFinal + ".part";
+                try
+                {
+                    // 부분 복사본이 완성본 이름으로 남지 않도록 .part 경유 → 원자 교체(디스크 풀·잠금 실패 시 .part 제거).
+                    File.Copy(remoteUrl, localPart, overwrite: true);
+                    File.Move(localPart, localFinal, overwrite: true);
+                }
+                finally { TryDelete(localPart); }
                 var lb = new FileInfo(localFinal).Length;
                 try { await merge.ExtractPosterAsync(localFinal, ct).ConfigureAwait(false); } catch { /* 썸네일 실패 무시 */ }
                 progress?.Report(100);
@@ -89,9 +96,8 @@ public sealed class LocalMediaService(IConfiguration cfg, IVideoMergeService mer
                 await file.FlushAsync(ct).ConfigureAwait(false);
             }
 
-            // 부분파일 → 최종파일 교체(반쯤 받다 죽은 파일이 완성본처럼 보이는 것을 방지).
-            if (File.Exists(finalPath)) File.Delete(finalPath);
-            File.Move(tempPath, finalPath);
+            // 부분파일 → 최종파일 원자 교체(반쯤 받다 죽은 파일이 완성본처럼 보이는 것을 방지 · Delete→Move 사이 공백 제거).
+            File.Move(tempPath, finalPath, overwrite: true);
 
             var bytes = new FileInfo(finalPath).Length;
             try { await merge.ExtractPosterAsync(finalPath, ct).ConfigureAwait(false); } catch { /* 썸네일 실패는 무시(영상은 정상) */ }
