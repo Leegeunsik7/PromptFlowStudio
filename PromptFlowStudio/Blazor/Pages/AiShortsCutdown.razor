@@ -85,7 +85,10 @@
                     {
                         <div class="ash-cut-qc" data-cut-qc="@(cut.CutIndex)">
                             <span class="mc-qc @(PromptFlowStudio.Services.Render.MultiCutContinuity.Css(s.State))" title="@(s.Diagnosis)">@(PromptFlowStudio.Services.Render.MultiCutContinuity.Label(s.State))@(s.Regenerations > 0 ? " · 재생성 " + s.Regenerations.ToString(CultureInfo.InvariantCulture) : "")</span>
-                            <button class="mc-regen" data-cut-regen="@(cut.CutIndex)" disabled="@(_stitching || !PromptFlowStudio.Services.Render.MultiCutContinuity.CanRegenerate(s.State))" @onclick="() => RegenerateShortsCut(cut.CutIndex)" title="이 컷만 새 시드로 다시 렌더(나머지 컷 유지 · 전체 재렌더 없음)">↻ 이 컷만 재생성</button>
+                            @{ var ci = cut.CutIndex; var canRegen = PromptFlowStudio.Services.Render.MultiCutContinuity.CanRegenerate(s.State); var editText = CutEditText(ci, s.EditablePrompt); }
+                            <input class="mc-edit" data-cut-edit="@(ci)" value="@editText" disabled="@(_stitching || !canRegen)"
+                                   @oninput="e => _cutEdits[ci] = e.Value?.ToString() ?? string.Empty" title="이 컷 프롬프트를 수정한 뒤 재생성 — 피사체·의상·장소·학습 앵커는 자동 유지" />
+                            <button class="mc-regen" data-cut-regen="@(ci)" disabled="@(_stitching || !canRegen || string.IsNullOrWhiteSpace(editText))" @onclick="() => RegenerateShortsCut(ci)" title="이 컷만 새 시드(+수정 프롬프트)로 다시 렌더(나머지 컷 유지 · 전체 재렌더 없음)">↻ 이 컷만 재생성</button>
                         </div>
                     }
                 </div>
@@ -264,6 +267,9 @@
     .mc-regen{font:800 10px Pretendard,'Malgun Gothic',sans-serif; padding:3px 8px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--text-secondary); cursor:pointer}
     .mc-regen:hover:not(:disabled){border-color:var(--accent); color:var(--text-primary)}
     .mc-regen:disabled{opacity:.45; cursor:not-allowed}
+    .mc-edit{flex:1 1 160px; min-width:0; font:600 10.5px Pretendard,'Malgun Gothic',sans-serif; padding:3px 7px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--text-primary)}
+    .mc-edit:focus{outline:none; border-color:var(--accent)}
+    .mc-edit:disabled{opacity:.5}
 </style>
 
 @code {
@@ -341,6 +347,7 @@
             {
                 _fullVideoPath = null;   // 이전 합본은 새 전송과 무관 — 낡은 영상 발행 방지
                 _stitchTotal = _stitchDone = 0; _statusSig = 0;
+                _cutEdits.Clear();   // 새 그룹 — 이전 컷 수정 초안 무관
             }
             _stitchMessage = null;
             RefreshStitchProgress();
@@ -354,11 +361,17 @@
         if (_stitching) return;
         try
         {
-            if (Vm.RegenerateCut(cutIndex)) { _fullVideoPath = null; _stitchMessage = null; }
+            var edited = _cutEdits.TryGetValue(cutIndex, out var t) ? t : null;   // 수정 안 했으면 null(시드만 교체) · 공백은 VM 이 거부
+            if (Vm.RegenerateCut(cutIndex, edited)) { _cutEdits.Remove(cutIndex); _fullVideoPath = null; _stitchMessage = null; }
             RefreshStitchProgress();
         }
         catch (Exception ex) { Program.Log("AiShorts.RegenerateCut", ex); }
     }
+
+    // ✏️ 컷별 인라인 수정 초안(CutIndex → 텍스트) — 재생성 성공/새 전송 시 제거.
+    private readonly Dictionary<int, string> _cutEdits = new();
+
+    private string CutEditText(int cutIndex, string? current) => _cutEdits.TryGetValue(cutIndex, out var t) ? t : current ?? string.Empty;
 
     private static PromptFlowStudio.Services.Render.CutStatus? StatusOf(List<PromptFlowStudio.Services.Render.CutStatus> list, int cutIndex)
     {

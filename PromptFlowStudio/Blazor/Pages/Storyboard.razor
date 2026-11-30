@@ -884,8 +884,11 @@
                             <div class="sb-cutqc-i">
                                 <b>컷 @(ci)</b>
                                 <span class="sb-cutqc-b @(PromptFlowStudio.Services.Render.MultiCutContinuity.Css(cs.State))" title="@(cs.Diagnosis)">@(PromptFlowStudio.Services.Render.MultiCutContinuity.Label(cs.State))@(cs.Regenerations > 0 ? " · 재생성 " + cs.Regenerations.ToString(System.Globalization.CultureInfo.InvariantCulture) : "")</span>
-                                <button class="sb-cutqc-r" data-cut-regen="@(ci)" disabled="@(_stitching || _autoStitching || !PromptFlowStudio.Services.Render.MultiCutContinuity.CanRegenerate(cs.State))"
-                                        @onclick="() => RegenerateDeckCut(ci)" title="이 컷만 새 시드로 다시 렌더 — 나머지 컷 유지 · 완료 시 마스터 자동 재합성">↻</button>
+                                @{ var canRegen = PromptFlowStudio.Services.Render.MultiCutContinuity.CanRegenerate(cs.State); var editText = CutEditText(ci, cs.EditablePrompt); }
+                                <input class="sb-cutqc-e" data-cut-edit="@(ci)" value="@editText" disabled="@(_stitching || _autoStitching || !canRegen)"
+                                       @oninput="e => _cutEdits[ci] = e.Value?.ToString() ?? string.Empty" title="이 컷 프롬프트를 수정한 뒤 ↻ — 피사체·의상·장소·학습 앵커는 자동 유지" />
+                                <button class="sb-cutqc-r" data-cut-regen="@(ci)" disabled="@(_stitching || _autoStitching || !canRegen || string.IsNullOrWhiteSpace(editText))"
+                                        @onclick="() => RegenerateDeckCut(ci)" title="이 컷만 새 시드(+수정 프롬프트)로 다시 렌더 — 나머지 컷 유지 · 완료 시 마스터 자동 재합성">↻</button>
                             </div>
                         }
                     </div>
@@ -1457,6 +1460,9 @@
     .sb-cutqc-r { font: 800 11px inherit; padding: 1px 7px; border-radius: 7px; border: 1px solid var(--line); background: var(--card); color: var(--text-secondary); cursor: pointer; }
     .sb-cutqc-r:hover:not(:disabled) { border-color: var(--accent); color: var(--text-primary); }
     .sb-cutqc-r:disabled { opacity: .45; cursor: not-allowed; }
+    .sb-cutqc-e { width: 180px; max-width: 42vw; font: 600 10.5px inherit; padding: 2px 6px; border-radius: 7px; border: 1px solid var(--line); background: var(--card); color: var(--text-primary); }
+    .sb-cutqc-e:focus { outline: none; border-color: var(--accent); }
+    .sb-cutqc-e:disabled { opacity: .5; }
 
     .sb-ff { font: 700 10.5px var(--mono); border-radius: 999px; padding: 4px 10px; border: 1px solid var(--line); }
     .sb-ff.ok { color: #10b981; border-color: color-mix(in srgb, #10b981 45%, var(--line)); }
@@ -3108,6 +3114,7 @@
         try
         {
             var n = Vm.DispatchToRenderQueue(RenderQueue, _project.ExportResolution);
+            if (n > 0) { _cutEdits.Clear(); _masterPath = null; }   // 새 그룹 — 이전 그룹 컷 수정 초안·마스터는 무관(낡은 마스터 재생/내보내기 방지)
             _stitchMessage = null;
             RefreshStitchProgress();
             ShowToast(n > 0 ? "📥 " + n.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷 렌더 큐 적재 — 1번 컷 피사체 앵커 공통 적용" : "렌더 큐 적재 실패(중복 또는 빈 덱)");
@@ -3115,14 +3122,23 @@
         catch (Exception ex) { Program.Log("Storyboard.DispatchDeck", ex); ShowToast("렌더 큐 적재 실패"); }
     }
 
-    /// <summary>🔁 결함 컷 1건만 재렌더 — 완료되면 같은 그룹이 다시 4/4 가 되어 마스터 자동 재합성.</summary>
+    // ✏️ 컷별 인라인 수정 초안(CutIndex → 텍스트) — 재생성 성공 시 제거.
+    private readonly Dictionary<int, string> _cutEdits = new();
+
+    private string CutEditText(int cutIndex, string? current) => _cutEdits.TryGetValue(cutIndex, out var t) ? t : current ?? string.Empty;
+
+    /// <summary>🔁 결함 컷 1건만 재렌더(✏️ 인라인 수정 반영) — 완료되면 같은 그룹이 다시 4/4 가 되어 마스터 자동 재합성.</summary>
     private void RegenerateDeckCut(int cutIndex)
     {
         if (_stitching || _autoStitching) return;
         try
         {
-            if (Vm.RegenerateCut(RenderQueue, cutIndex))
+            var edited = _cutEdits.TryGetValue(cutIndex, out var t) ? t : null;   // 수정 안 했으면 null(시드만 교체)
+            if (edited is not null && string.IsNullOrWhiteSpace(edited)) { ShowToast("재생성할 수 없습니다 — 컷 프롬프트가 비어 있습니다."); return; }
+            if (Vm.RegenerateCut(RenderQueue, cutIndex, edited))
             {
+                _cutEdits.Remove(cutIndex);
+                _masterPath = null;   // 낡은 마스터 — 재생성 컷 완료 후 자동 재합성될 때까지 재생/내보내기 차단
                 _autoStitchedGroup = null;   // 재합성 허용(그룹당 1회 가드 해제)
                 _stitchMessage = null;
                 ShowToast("🔁 컷 " + cutIndex.ToString(System.Globalization.CultureInfo.InvariantCulture) + "만 새 시드로 재생성합니다 — 나머지 컷 유지");

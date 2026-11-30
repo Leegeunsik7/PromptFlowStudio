@@ -23,8 +23,8 @@ public sealed record StitchCut(string VideoPath, double DurationSec, string? Scr
 /// <summary>ffmpeg 실행기(테스트 주입) — 정상 종료(코드 0) 여부. 취소 시 프로세스 트리 종료 후 false.</summary>
 public delegate Task<bool> FfmpegRunner(string ffmpegExe, IReadOnlyList<string> args, CancellationToken ct);
 
-/// <summary>컷 스트림 정보 — 첫 비디오 스트림 해상도 · 오디오 스트림 유무.</summary>
-public sealed record StitchProbe(int Width, int Height, bool HasAudio);
+/// <summary>컷 스트림 정보 — 첫 비디오 스트림 해상도 · 오디오 스트림 유무 · 프레임레이트(0 = 불명) · 비정사각 픽셀(SAR≠1:1) 여부.</summary>
+public sealed record StitchProbe(int Width, int Height, bool HasAudio, double Fps = 0, bool NonSquareSar = false);
 
 /// <summary>컷 프로브(테스트 주입) — 실패/불명은 null.</summary>
 public delegate Task<StitchProbe?> FfmpegProber(string ffmpegExe, string videoPath, CancellationToken ct);
@@ -85,6 +85,8 @@ public sealed class FFmpegVideoStitchService
 
     /// <summary>프로브 불명 시 재인코딩 기준 해상도.</summary>
     public const int FallbackWidth = 1920, FallbackHeight = 1080;
+    /// <summary>프레임레이트 불명 시 정규화 기준(CFR) · 상한.</summary>
+    public const double DefaultNormalizeFps = 30, MaxNormalizeFps = 60;
 
     public FFmpegVideoStitchService() : this(null, null) { }
 
@@ -214,10 +216,18 @@ public sealed class FFmpegVideoStitchService
     /// 레터박스 후 concat 필터 → <c>libx264</c>/<c>aac</c>. <paramref name="includeAudio"/>=false 면 <c>anullsrc</c> 무음 트랙(aac) 부여.
     /// </summary>
     public static string[] BuildTranscodeConcatArgs(IReadOnlyList<string> parts, int width, int height, bool includeAudio, string outputPath)
+        => BuildTranscodeConcatArgs(parts, width, height, DefaultNormalizeFps, includeAudio, outputPath);
+
+    /// <summary>
+    /// 🎚️ 사전 정규화 합본 인자 — 컷별 <c>scale+pad+setsar=1+fps={fps}+format=yuv420p</c>(해상도 · 픽셀 비율 · CFR 통일) 후 concat 필터.
+    /// 재생성 컷이 다른 해상도/FPS/SAR 로 나와도 concat 실패·종횡비 왜곡·타임스탬프 어긋남 없음.
+    /// </summary>
+    public static string[] BuildTranscodeConcatArgs(IReadOnlyList<string> parts, int width, int height, double fps, bool includeAudio, string outputPath)
     {
         var inv = System.Globalization.CultureInfo.InvariantCulture;
         var w = (width & ~1).ToString(inv);
         var h = (height & ~1).ToString(inv);
+        var r = FormatFps(fps);
         var args = new List<string>(32 + parts.Count * 2) { "-y", "-hide_banner", "-loglevel", "error" };
         for (var i = 0; i < parts.Count; i++) { args.Add("-i"); args.Add(parts[i]); }
         if (!includeAudio) { args.Add("-f"); args.Add("lavfi"); args.Add("-i"); args.Add("anullsrc=r=44100:cl=stereo"); }
@@ -227,7 +237,7 @@ public sealed class FFmpegVideoStitchService
         {
             var n = i.ToString(inv);
             f.Append('[').Append(n).Append(":v]scale=").Append(w).Append(':').Append(h).Append(":force_original_aspect_ratio=decrease,pad=")
-             .Append(w).Append(':').Append(h).Append(":(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[v").Append(n).Append("];");
+             .Append(w).Append(':').Append(h).Append(":(ow-iw)/2:(oh-ih)/2,setsar=1,fps=").Append(r).Append(",format=yuv420p[v").Append(n).Append("];");
             if (includeAudio)
                 f.Append('[').Append(n).Append(":a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[a").Append(n).Append("];");
         }
@@ -251,7 +261,7 @@ public sealed class FFmpegVideoStitchService
     /// 독립 컷 크로스페이드 합본 인자 — 컷별 레터박스 정규화(<c>scale+pad+setsar+fps+format+settb</c>) 후
     /// <c>xfade=transition=fade</c> 체인(offset = 누적 길이 − k·겹침), 전 컷 오디오면 <c>acrossfade</c> 동기, 아니면 <c>anullsrc</c> 무음 트랙.
     /// </summary>
-    public static string[] BuildCrossfadeArgs(IReadOnlyList<string> parts, IReadOnlyList<double> durations, int width, int height, bool includeAudio, double crossfadeSec, string outputPath)
+    public static string[] BuildCrossfadeArgs(IReadOnlyList<string> parts, IReadOnlyList<double> durations, int width, int height, bool includeAudio, double crossfadeSec, string outputPath, double fps = DefaultNormalizeFps)
     {
         var inv = System.Globalization.CultureInfo.InvariantCulture;
         var w = (width & ~1).ToString(inv);
@@ -266,7 +276,7 @@ public sealed class FFmpegVideoStitchService
         {
             var n = i.ToString(inv);
             f.Append('[').Append(n).Append(":v]scale=").Append(w).Append(':').Append(h).Append(":force_original_aspect_ratio=decrease,pad=")
-             .Append(w).Append(':').Append(h).Append(":(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p,settb=AVTB[v").Append(n).Append("];");
+             .Append(w).Append(':').Append(h).Append(":(ow-iw)/2:(oh-ih)/2,setsar=1,fps=").Append(FormatFps(fps)).Append(",format=yuv420p,settb=AVTB[v").Append(n).Append("];");
             if (includeAudio)
                 f.Append('[').Append(n).Append(":a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[a").Append(n).Append("];");
         }
@@ -341,8 +351,9 @@ public sealed class FFmpegVideoStitchService
             for (var i = 0; i < probes.Length; i++) probes[i] = await SafeProbeAsync(ffmpeg, parts[i], ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested) return new(false, false, null, parts.Length, "취소됨");
             var plan = PlanTranscode(probes);
-            var ok = await _run(ffmpeg, BuildCrossfadeArgs(parts, durs, plan.Width, plan.Height, plan.AllAudio, x, full), ct).ConfigureAwait(false);
-            if (ct.IsCancellationRequested) return new(false, false, null, parts.Length, "취소됨");
+            var rate = PlanFrameRate(probes);
+            var ok = await _run(ffmpeg, BuildCrossfadeArgs(parts, durs, plan.Width, plan.Height, plan.AllAudio, x, full, rate.Fps), ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested) { TryDelete(full); return new(false, false, null, parts.Length, "취소됨"); }   // 중단된 부분 파일 제거
             if (ok && File.Exists(full) && new FileInfo(full).Length > 0)
                 return new(true, false, full, parts.Length, parts.Length.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷 크로스페이드 합본 완료");
             TryDelete(full);
@@ -373,12 +384,56 @@ public sealed class FFmpegVideoStitchService
         return w == 0 ? (FallbackWidth, FallbackHeight, false, false) : (w, h, allAudio, mixed);
     }
 
-    /// <summary>ffprobe <c>-show_entries stream=codec_type,width,height -of csv=p=0</c> 출력 파싱 — 첫 video 해상도 · audio 유무.</summary>
+    /// <summary>
+    /// 🎚️ 정규화 기준 프레임레이트 — 알려진 최대 FPS(상한 <see cref="MaxNormalizeFps"/>, 불명이면 <see cref="DefaultNormalizeFps"/>).
+    /// Mixed = 알려진 FPS 가 0.01 이상 다르거나 비정사각 픽셀(SAR≠1:1) 컷 존재 → <c>-c copy</c> 생략하고 정규화 재인코딩.
+    /// </summary>
+    public static (double Fps, bool Mixed) PlanFrameRate(IReadOnlyList<StitchProbe?> probes)
+    {
+        double max = 0, first = 0;
+        var mixed = false;
+        for (var i = 0; i < probes.Count; i++)
+        {
+            if (probes[i] is not { } p) continue;
+            if (p.NonSquareSar) mixed = true;
+            if (!(p.Fps > 0) || double.IsInfinity(p.Fps)) continue;
+            if (first == 0) first = p.Fps;
+            else if (Math.Abs(p.Fps - first) >= 0.01) mixed = true;
+            if (p.Fps > max) max = p.Fps;
+        }
+        return (max > 0 ? Math.Min(max, MaxNormalizeFps) : DefaultNormalizeFps, mixed);
+    }
+
+    /// <summary>합본 전 정규화 필요 여부 — 해상도 · FPS · SAR 중 하나라도 불일치.</summary>
+    public static bool NeedsNormalization(IReadOnlyList<StitchProbe?> probes) => PlanTranscode(probes).Mixed || PlanFrameRate(probes).Mixed;
+
+    /// <summary>ffprobe 유리수 프레임레이트(<c>30000/1001</c> · <c>30</c>) → double. 불명(<c>0/0</c>)·잘못된 값은 0.</summary>
+    public static double ParseFrameRate(string? s)
+    {
+        if (string.IsNullOrWhiteSpace(s)) return 0;
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        var slash = s.IndexOf('/');
+        if (slash < 0) return double.TryParse(s, System.Globalization.NumberStyles.Float, inv, out var v) && v > 0 && v < 1000 ? v : 0;
+        if (!double.TryParse(s.AsSpan(0, slash), System.Globalization.NumberStyles.Float, inv, out var num)
+            || !double.TryParse(s.AsSpan(slash + 1), System.Globalization.NumberStyles.Float, inv, out var den) || den <= 0) return 0;
+        var fps = num / den;
+        return fps > 0 && fps < 1000 ? fps : 0;
+    }
+
+    private static string FormatFps(double fps)
+        => (fps > 0 && !double.IsInfinity(fps) ? Math.Min(fps, MaxNormalizeFps) : DefaultNormalizeFps).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
+
+    /// <summary>
+    /// ffprobe <c>-show_entries stream=codec_type,width,height,sample_aspect_ratio,r_frame_rate -of csv=p=0</c> 출력 파싱 —
+    /// 첫 video 해상도 · SAR(<c>a:b</c>, 1:1/0:1/N/A 는 정사각) · FPS(<c>a/b</c>) · audio 유무. 필드 순서와 무관(구분자로 식별).
+    /// </summary>
     public static StitchProbe? ParseProbeOutput(string? stdout)
     {
         if (string.IsNullOrWhiteSpace(stdout)) return null;
         int w = 0, h = 0;
         var audio = false;
+        double fps = 0;
+        var nonSquare = false;
         foreach (var raw in stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
             var t = raw.Split(',', StringSplitOptions.TrimEntries);
@@ -386,9 +441,21 @@ public sealed class FFmpegVideoStitchService
             else if (t[0] == "video" && w == 0 && t.Length >= 3
                 && int.TryParse(t[1], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var pw)
                 && int.TryParse(t[2], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var ph)
-                && pw > 0 && ph > 0) { w = pw; h = ph; }
+                && pw > 0 && ph > 0)
+            {
+                w = pw; h = ph;
+                for (var k = 3; k < t.Length; k++)
+                {
+                    var tok = t[k];
+                    if (tok.Contains('/')) { if (fps == 0) fps = ParseFrameRate(tok); }
+                    else if (tok.IndexOf(':') is var c and > 0
+                        && int.TryParse(tok.AsSpan(0, c), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var sn)
+                        && int.TryParse(tok.AsSpan(c + 1), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var sd)
+                        && sn > 0 && sd > 0 && sn != sd) nonSquare = true;
+                }
+            }
         }
-        return w == 0 ? null : new StitchProbe(w, h, audio);
+        return w == 0 ? null : new StitchProbe(w, h, audio, fps, nonSquare);
     }
 
     /// <summary>
@@ -440,23 +507,27 @@ public sealed class FFmpegVideoStitchService
             for (var i = 0; i < probes.Length; i++) probes[i] = await SafeProbeAsync(ffmpeg, parts[i], ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested) return new(false, false, null, parts.Count, "취소됨");
             var plan = PlanTranscode(probes);
+            var rate = PlanFrameRate(probes);
 
-            if (!plan.Mixed)
+            if (!plan.Mixed && !rate.Mixed)   // 해상도 · FPS · SAR 모두 일치할 때만 무손실 copy
             {
                 File.WriteAllText(list, BuildConcatList(parts), new UTF8Encoding(false));
                 var ok = await _run(ffmpeg, BuildConcatArgs(list, full), ct).ConfigureAwait(false);
-                if (ct.IsCancellationRequested) return new(false, false, null, parts.Count, "취소됨");
+                if (ct.IsCancellationRequested) { TryDelete(full); return new(false, false, null, parts.Count, "취소됨"); }   // 중단된 부분 파일 제거
                 if (ok && File.Exists(full) && new FileInfo(full).Length > 0)
                     return new(true, false, full, parts.Count, count + "컷 합본 완료");
                 TryDelete(full);
             }
 
-            // 해상도/코덱 불일치 — 최대 해상도 레터박스 재인코딩 폴백
-            var re = await _run(ffmpeg, BuildTranscodeConcatArgs(parts, plan.Width, plan.Height, plan.AllAudio, full), ct).ConfigureAwait(false);
-            if (ct.IsCancellationRequested) return new(false, false, null, parts.Count, "취소됨");
+            // 해상도/FPS/SAR/코덱 불일치 — 최대 해상도 레터박스 + CFR 사전 정규화 재인코딩 폴백
+            var re = await _run(ffmpeg, BuildTranscodeConcatArgs(parts, plan.Width, plan.Height, rate.Fps, plan.AllAudio, full), ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested) { TryDelete(full); return new(false, false, null, parts.Count, "취소됨"); }
             if (!re || !File.Exists(full) || new FileInfo(full).Length == 0)
+            {
+                TryDelete(full);   // 0바이트/부분 산출물이 갤러리·발행으로 새지 않게
                 return new(false, false, null, parts.Count, "ffmpeg 합본 실패(스트림 복사·재인코딩 모두 실패).");
-            return new(true, false, full, parts.Count, count + "컷 합본 완료(해상도 통일 재인코딩 " + (plan.Width & ~1).ToString(System.Globalization.CultureInfo.InvariantCulture) + "x" + (plan.Height & ~1).ToString(System.Globalization.CultureInfo.InvariantCulture) + ")");
+            }
+            return new(true, false, full, parts.Count, count + "컷 합본 완료(해상도 통일 재인코딩 " + (plan.Width & ~1).ToString(System.Globalization.CultureInfo.InvariantCulture) + "x" + (plan.Height & ~1).ToString(System.Globalization.CultureInfo.InvariantCulture) + " · " + FormatFps(rate.Fps) + "fps)");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -768,7 +839,7 @@ public sealed class FFmpegVideoStitchService
         var dir = Path.GetDirectoryName(ffmpeg);
         var name = OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe";
         var probe = !string.IsNullOrEmpty(dir) && File.Exists(Path.Combine(dir, name)) ? Path.Combine(dir, name) : name;
-        var r = await ProcessRunner.RunAsync(probe, ["-v", "error", "-show_entries", "stream=codec_type,width,height", "-of", "csv=p=0", part], ct: ct).ConfigureAwait(false);
+        var r = await ProcessRunner.RunAsync(probe, ["-v", "error", "-show_entries", "stream=codec_type,width,height,sample_aspect_ratio,r_frame_rate", "-of", "csv=p=0", part], ct: ct).ConfigureAwait(false);
         return r.Ok ? ParseProbeOutput(r.StdOut) : null;
     }
 

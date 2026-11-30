@@ -31,10 +31,17 @@ public sealed class AiShortsViewModel
     public List<CutStatus> CutStatuses() => MultiCutContinuity.GroupStatuses(_queue.Snapshot(), LastDispatchGroupId);
 
     /// <summary>🔁 결함 컷 1건만 새 시드로 재렌더(나머지 컷 유지).</summary>
-    public bool RegenerateCut(int cutIndex)
+    /// <param name="editedPrompt">✏️ 인라인 수정 컷 원문(null = 시드만 교체 · 공백 = 거부) — 공유 앵커는 재부착.</param>
+    public bool RegenerateCut(int cutIndex, string? editedPrompt = null)
     {
-        var ok = MultiCutContinuity.RegenerateCut(_queue, LastDispatchGroupId, cutIndex);
-        StatusMessage = ok ? "컷 " + cutIndex.ToString(System.Globalization.CultureInfo.InvariantCulture) + " 재생성 적재 — 나머지 컷 유지" : "재생성 불가(진행 중이거나 대상 없음)";
+        if (editedPrompt is not null && string.IsNullOrWhiteSpace(editedPrompt))
+        {
+            StatusMessage = "재생성 불가 — 컷 프롬프트가 비어 있습니다";
+            Raise();
+            return false;
+        }
+        var ok = MultiCutContinuity.RegenerateCut(_queue, LastDispatchGroupId, cutIndex, editedPrompt);
+        StatusMessage = ok ? "컷 " + cutIndex.ToString(System.Globalization.CultureInfo.InvariantCulture) + (editedPrompt is null ? " 재생성 적재" : " 수정 프롬프트로 재생성 적재") + " — 나머지 컷 유지" : "재생성 불가(진행 중이거나 대상 없음)";
         Raise();
         return ok;
     }
@@ -78,7 +85,7 @@ public sealed class AiShortsViewModel
             var cut = Cuts[i];
             jobs[i] = new BatchRenderJob
             {
-                Prompt = MultiCutContinuity.Apply(cut.VisualPrompt, shared, cut.CutIndex, guidance),   // 학습 앵커(전 컷) + 피사체/의상/장소(컷 2~)
+                Prompt = MultiCutContinuity.Apply(cut.VisualPrompt, shared, cut.CutIndex, guidance, Cuts.Count),   // 🎥 샷 리듬 + 학습 앵커(전 컷) + 피사체/의상/장소(컷 2~)
                 Seed = cut.Seed,
                 Resolution = AiShortsService.NormalizeVerticalResolution(cut.Resolution),   // 9:16 잠금 — 가로형/빈 값이 섞여도 세로로 강제
                 DurationSec = cut.DurationSec,
@@ -87,7 +94,8 @@ public sealed class AiShortsViewModel
                 BgmBpm = cut.BgmBpm,
                 TransitionBeatIndex = cut.TransitionBeatIndex,
                 TransitionFx = cut.TransitionFx,
-                Metadata = FFmpegVideoStitchService.WithGroup(MultiCutContinuity.WithHardCut(null), group, cut.Script),   // 하드 컷 기본 + 나레이션 대본 → 합본 TTS·SRT
+                Metadata = FFmpegVideoStitchService.WithGroup(MultiCutContinuity.WithCutPrompt(MultiCutContinuity.WithHardCut(null), cut.VisualPrompt,
+                    MultiCutContinuity.EncodeAnchors(shared, cut.CutIndex, guidance, Cuts.Count)), group, cut.Script),   // 하드 컷 기본 + ✏️ 수정용 원문/앵커 + 나레이션 대본 → 합본 TTS·SRT
             };
         }
         var added = _queue.Enqueue(jobs);

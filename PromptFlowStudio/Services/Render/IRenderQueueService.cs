@@ -70,6 +70,12 @@ public interface IRenderQueueService : IDisposable
     /// </summary>
     bool RegenerateJob(Guid jobId, long newSeed) => false;
     /// <summary>
+    /// ✏️ 인라인 수정 재생성 — <see cref="RegenerateJob(Guid, long)"/> 과 같되 <paramref name="editedPrompt"/>(컷 원문)로 교체하고
+    /// 저장된 공유 앵커(<see cref="MultiCutContinuity.MetaAnchors"/>)를 재부착. null 이면 기존 재생성, 공백뿐이면 false.
+    /// 미지원 큐는 수정 없는 재생성만 허용(수정문을 조용히 버리지 않도록 false).
+    /// </summary>
+    bool RegenerateJob(Guid jobId, long newSeed, string? editedPrompt) => editedPrompt is null && RegenerateJob(jobId, newSeed);
+    /// <summary>
     /// 🎲 1클릭 재시도 — <see cref="RegenerateJob"/> 과 같되 <paramref name="stabilize"/> 면 원문을 보존하고 QC 안정화 앵커를 붙여 재적재.
     /// 미지원 큐는 새 시드 재생성으로 폴백.
     /// </summary>

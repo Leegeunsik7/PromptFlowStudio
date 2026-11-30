@@ -16,7 +16,8 @@ public readonly record struct MultiCutAnchor(string? Subject, string? Wardrobe, 
 public enum CutQcState : byte { Waiting, Rendering, Healing, Passed, SelfHealed, Degraded, Failed }
 
 /// <summary>합본 그룹 내 컷 1건의 상태 스냅샷.</summary>
-public readonly record struct CutStatus(int CutIndex, Guid JobId, CutQcState State, string? Diagnosis, int Regenerations);
+/// <param name="EditablePrompt">인라인 수정용 컷 원문(앵커 제외) — 메타 없으면 현재 프롬프트.</param>
+public readonly record struct CutStatus(int CutIndex, Guid JobId, CutQcState State, string? Diagnosis, int Regenerations, string? EditablePrompt = null);
 
 /// <summary>
 /// 🎞️ 멀티 컷(4컷 성장 일기 · 15초 릴스) 연속성 — 컷 1 피사체/의상/장소 앵커를 전 컷에 전파하고 🧠 플루토 학습 앵커를 공통 부착,
@@ -36,6 +37,27 @@ public static class MultiCutContinuity
     public const string MetaRegenCount = "cut.regen";
     /// <summary>재생성 시드 간격 — 원 시드 계열(MasterSeed + i)과 겹치지 않게.</summary>
     public const long RegenSeedStride = 7919;
+    /// <summary>컷 원문(앵커 부착 전) 메타 — 인라인 수정 입력의 초깃값.</summary>
+    public const string MetaRawPrompt = "cut.raw";
+    /// <summary>컷 공유 앵커 조각 메타(줄 단위 <c>종류|문구</c>) — 인라인 수정 후에도 연속성 앵커 재부착.</summary>
+    public const string MetaAnchors = "cut.anchors";
+    /// <summary>인라인 수정 프롬프트 최대 길이(문자) — 초과분 절단.</summary>
+    public const int MaxEditedPromptLength = 2000;
+
+    /// <summary>🎥 기본 샷 스케일 리듬 — 컷 1 설정(와이드) → 중간 컷 미디엄/미디엄 클로즈업 교차 → 마지막(4컷 이상) 마무리 와이드.</summary>
+    public const string ShotEstablishing = "establishing wide shot";
+    public const string ShotMedium = "medium shot";
+    public const string ShotMediumCloseUp = "medium close-up shot";
+    public const string ShotResolution = "medium-wide resolution shot";
+
+    // 사용자가 카메라 거리를 이미 지정했는지 판정 — 지정 시 리듬 미부착.
+    private static readonly string[] ShotKeys =
+    {
+        "close-up", "closeup", "close up", "wide shot", "wide-shot", "wide angle", "wide-angle", "medium shot", "medium-wide", "medium wide",
+        "long shot", "full shot", "full body", "full-body", "establishing", "extreme close", "extreme wide", "aerial", "bird's-eye", "birds-eye", "overhead shot",
+        "macro", "cowboy shot", "two-shot", "two shot", "over-the-shoulder", "point of view", "pov shot", "pov,", "headshot", "bust shot",
+        "클로즈업", "클로즈 업", "와이드", "풀샷", "풀 샷", "미디엄", "바스트샷", "롱샷", "부감", "항공샷", "전신", "익스트림", "근접", "원경", "광각",
+    };
 
     private static readonly string[] WardrobeKeys =
     {
@@ -57,7 +79,7 @@ public static class MultiCutContinuity
     /// </summary>
     public static MultiCutAnchor Extract(string? firstPrompt, string? subject)
     {
-        var subj = string.IsNullOrWhiteSpace(subject) ? null : Clip(subject.Trim());
+        var subj = string.IsNullOrWhiteSpace(subject) ? null : Clip(StripShotClauses(subject.Trim()));   // 컷 1 카메라 거리가 전 컷 피사체 앵커로 번지지 않게
         string? wardrobe = null, setting = null;
         var clauses = MultiDurationPlanner.SplitClauses(firstPrompt, true, out _, alwaysComma: true);
         for (var i = 0; i < clauses.Count; i++)
@@ -73,21 +95,134 @@ public static class MultiCutContinuity
     /// <summary>
     /// 컷 프롬프트에 공유 앵커 부착(멱등 · 대소문자 무시 포함 검사). 학습 앵커는 전 컷 공통(최대 <see cref="MaxLearnedAnchors"/>),
     /// 의상/장소는 컷 2부터, 피사체 구문은 항상 마지막(기존 계약: <c>…, same subject as cut 1: X</c>).
+    /// <paramref name="totalCuts"/> ≥ 2 면 카메라 거리 미지정 컷에 샷 스케일 리듬(<see cref="ShotScaleFor"/>)을 원문 바로 뒤에 부착.
     /// </summary>
-    public static string Apply(string? prompt, MultiCutAnchor anchor, int cutIndex, PlutoLearnedGuidance? guidance = null)
+    public static string Apply(string? prompt, MultiCutAnchor anchor, int cutIndex, PlutoLearnedGuidance? guidance = null, int totalCuts = 0)
+        => Compose(prompt, Pieces(anchor, cutIndex, guidance, totalCuts));
+
+    /// <summary>
+    /// 🎥 컷 위치별 기본 샷 스케일 — 컷 1 <see cref="ShotEstablishing"/>, 4컷 이상의 마지막 <see cref="ShotResolution"/>,
+    /// 그 사이 <see cref="ShotMedium"/> ↔ <see cref="ShotMediumCloseUp"/> 교차. 단일 컷/범위 밖은 null(리듬 없음).
+    /// </summary>
+    public static string? ShotScaleFor(int cutIndex, int totalCuts)
     {
-        var p = (prompt ?? "").Trim().TrimEnd(',', ' ');
+        if (totalCuts < 2 || cutIndex < 1 || cutIndex > totalCuts) return null;
+        if (cutIndex == 1) return ShotEstablishing;
+        if (totalCuts >= 4 && cutIndex == totalCuts) return ShotResolution;
+        return (cutIndex & 1) == 0 ? ShotMedium : ShotMediumCloseUp;
+    }
+
+    /// <summary>프롬프트가 카메라 거리/샷 스케일을 이미 지정했는지(대소문자 무시).</summary>
+    public static bool HasShotScale(string? prompt) => !string.IsNullOrEmpty(prompt) && ContainsAny(prompt, ShotKeys);
+
+    /// <summary>앵커 조각 직렬화(<see cref="MetaAnchors"/> 값) — 인라인 수정 재생성 시 <see cref="ReapplyAnchors"/> 로 재부착.</summary>
+    public static string EncodeAnchors(MultiCutAnchor anchor, int cutIndex, PlutoLearnedGuidance? guidance = null, int totalCuts = 0)
+    {
+        var pieces = Pieces(anchor, cutIndex, guidance, totalCuts);
+        var sb = new System.Text.StringBuilder(pieces.Count * 48);
+        for (var i = 0; i < pieces.Count; i++)
+        {
+            if (sb.Length > 0) sb.Append('\n');
+            sb.Append(pieces[i].Kind).Append('|').Append(pieces[i].Text.Replace('\n', ' ').Replace('\r', ' '));
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// ✏️ 인라인 수정 원문에 공유 앵커 재부착 — <paramref name="encoded"/>(<see cref="MetaAnchors"/>) 우선, 없으면(구 작업)
+    /// <paramref name="previousPrompt"/> 의 <c>same … as cut 1:</c> 절만 보존. 수정문이 카메라 거리를 지정하면 샷 리듬 생략.
+    /// </summary>
+    public static string ReapplyAnchors(string? edited, string? encoded, string? previousPrompt)
+    {
+        var pieces = new List<(char Kind, string Text)>(6);
+        if (!string.IsNullOrEmpty(encoded))
+        {
+            foreach (var line in encoded.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+                if (line.Length > 2 && line[1] == '|' && IsPieceKind(line[0])) pieces.Add((line[0], line[2..]));
+        }
+        else if (!string.IsNullOrEmpty(previousPrompt))
+        {
+            foreach (var c in previousPrompt.Split(", ", StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (c.StartsWith(WardrobePrefix, StringComparison.Ordinal)) pieces.Add(('W', c[WardrobePrefix.Length..]));
+                else if (c.StartsWith(SettingPrefix, StringComparison.Ordinal)) pieces.Add(('S', c[SettingPrefix.Length..]));
+                else if (c.StartsWith(SubjectPrefix, StringComparison.Ordinal)) pieces.Add(('U', c[SubjectPrefix.Length..]));
+            }
+        }
+        return Compose(edited, pieces);
+    }
+
+    /// <summary>인라인 수정 입력 정규화 — 공백/null → null(재생성 거부 근거), 길이 상한 절단.</summary>
+    public static string? NormalizeEditedPrompt(string? edited)
+    {
+        if (string.IsNullOrWhiteSpace(edited)) return null;
+        var t = edited.Trim();
+        return t.Length <= MaxEditedPromptLength ? t : t[..MaxEditedPromptLength].TrimEnd();
+    }
+
+    /// <summary>작업 메타에 컷 원문 · 앵커 조각 기록(기존 키 보존).</summary>
+    public static Dictionary<string, string> WithCutPrompt(IReadOnlyDictionary<string, string>? meta, string? rawPrompt, string? encodedAnchors)
+    {
+        var d = meta is null ? new Dictionary<string, string>(StringComparer.Ordinal) : new Dictionary<string, string>(meta, StringComparer.Ordinal);
+        if (!string.IsNullOrWhiteSpace(rawPrompt)) d[MetaRawPrompt] = rawPrompt.Trim().TrimEnd(',', ' ');
+        if (!string.IsNullOrEmpty(encodedAnchors)) d[MetaAnchors] = encodedAnchors;
+        return d;
+    }
+
+    /// <summary>인라인 수정 초깃값 — 컷 원문 메타 → QC 안정화 이전 원문 → 현재 프롬프트.</summary>
+    public static string EditablePromptOf(BatchRenderJob job)
+    {
+        ArgumentNullException.ThrowIfNull(job);
+        return MultiDurationPlanner.MetaOf(job, MetaRawPrompt) is { Length: > 0 } raw ? raw
+             : MultiDurationPlanner.MetaOf(job, RenderQueueService.MetaQcRawPrompt) is { Length: > 0 } qc ? qc
+             : job.Prompt ?? "";
+    }
+
+    // 조각 종류: C 샷 스케일 · L 학습 앵커 · W 의상 · S 장소 · U 피사체(항상 마지막).
+    private static List<(char Kind, string Text)> Pieces(MultiCutAnchor anchor, int cutIndex, PlutoLearnedGuidance? guidance, int totalCuts)
+    {
+        var list = new List<(char Kind, string Text)>(6);
+        if (ShotScaleFor(cutIndex, totalCuts) is { } shot) list.Add(('C', shot));
         if (guidance is { PromptAnchors.Count: > 0 } g)
         {
             // 👍/👎 학습 앵커 우선 → 범용 seed 앵커 보충(PlutoStudioGuidance 와 동일 규칙) — seed 가 상한을 선점해 학습 레시피가 잘리던 문제 방지.
             var picked = PlutoStudioGuidance.PickAnchors(g, MaxLearnedAnchors);
-            for (var i = 0; i < picked.Count; i++) p = AppendOnce(p, picked[i], null);
+            for (var i = 0; i < picked.Count; i++) list.Add(('L', picked[i]));
         }
-        if (cutIndex <= 1) return p;
-        if (anchor.Wardrobe is { } w && !ContainsIc(anchor.Subject, w)) p = AppendOnce(p, w, WardrobePrefix);
-        if (anchor.Setting is { } s && !ContainsIc(anchor.Subject, s)) p = AppendOnce(p, s, SettingPrefix);
-        if (anchor.Subject is { } subj) p = AppendOnce(p, subj, SubjectPrefix);
+        if (cutIndex <= 1) return list;
+        if (anchor.Wardrobe is { } w && !ContainsIc(anchor.Subject, w)) list.Add(('W', w));
+        if (anchor.Setting is { } s && !ContainsIc(anchor.Subject, s)) list.Add(('S', s));
+        if (anchor.Subject is { } subj) list.Add(('U', subj));
+        return list;
+    }
+
+    private static string Compose(string? prompt, List<(char Kind, string Text)> pieces)
+    {
+        var p = (prompt ?? "").Trim().TrimEnd(',', ' ');
+        var userShot = HasShotScale(p);   // 사용자 지정 카메라 거리 우선
+        for (var i = 0; i < pieces.Count; i++)
+        {
+            var (kind, text) = pieces[i];
+            if (kind == 'C' && userShot) continue;
+            p = AppendOnce(p, text, kind switch { 'W' => WardrobePrefix, 'S' => SettingPrefix, 'U' => SubjectPrefix, _ => null });
+        }
         return p;
+    }
+
+    private static bool IsPieceKind(char kind) => kind is 'C' or 'L' or 'W' or 'S' or 'U';
+
+    private static string StripShotClauses(string subject)
+    {
+        if (!HasShotScale(subject)) return subject;
+        var clauses = MultiDurationPlanner.SplitClauses(subject, true, out _, alwaysComma: true);
+        var sb = new System.Text.StringBuilder(subject.Length);
+        for (var i = 0; i < clauses.Count; i++)
+        {
+            if (HasShotScale(clauses[i])) continue;
+            if (sb.Length > 0) sb.Append(", ");
+            sb.Append(clauses[i]);
+        }
+        return sb.Length > 0 ? sb.ToString() : subject;   // 전부 카메라 절이면 원문 유지(앵커 소실 방지)
     }
 
     /// <summary>작업 메타에 하드 컷 전환을 명시(기존 키 보존).</summary>
@@ -121,7 +256,7 @@ public static class MultiCutContinuity
             var regen = int.TryParse(MultiDurationPlanner.MetaOf(j, MetaRegenCount), NumberStyles.None, CultureInfo.InvariantCulture, out var r) ? r : 0;
             var state = StateOf(j);
             var diag = state is CutQcState.Failed ? j.ErrorMessage : MultiDurationPlanner.MetaOf(j, RenderQueueService.MetaQcDiagnosis);
-            list.Add(new CutStatus(j.CutIndex ?? list.Count + 1, j.JobId, state, diag, regen));
+            list.Add(new CutStatus(j.CutIndex ?? list.Count + 1, j.JobId, state, diag, regen, EditablePromptOf(j)));
         }
         list.Sort(static (a, b) => a.CutIndex.CompareTo(b.CutIndex));
         return list;
@@ -169,11 +304,14 @@ public static class MultiCutContinuity
 
     /// <summary>
     /// 결함 컷 1건만 재렌더 — 그룹/CutIndex 로 작업을 찾아 새 시드로 큐에 재적재(같은 작업 · 같은 그룹 → 합본 순서 유지).
-    /// 대상 없음/진행 중/큐 미지원이면 false.
+    /// 대상 없음/진행 중/큐 미지원이면 false. <paramref name="editedPrompt"/> 지정 시 ✏️ 인라인 수정 원문으로 교체(공유 앵커 재부착) —
+    /// 공백뿐인 수정문은 거부(빈 프롬프트 렌더 차단), 현재 원문과 같으면 수정 없음(시드만 교체)으로 취급.
     /// </summary>
-    public static bool RegenerateCut(IRenderQueueService? queue, string? groupId, int cutIndex)
+    public static bool RegenerateCut(IRenderQueueService? queue, string? groupId, int cutIndex, string? editedPrompt = null)
     {
         if (queue is null || string.IsNullOrEmpty(groupId)) return false;
+        string? edit = null;
+        if (editedPrompt is not null && (edit = NormalizeEditedPrompt(editedPrompt)) is null) return false;
         var snap = queue.Snapshot();
         for (var i = 0; i < snap.Length; i++)
         {
@@ -181,7 +319,9 @@ public static class MultiCutContinuity
             if (!InGroup(j, groupId) || j.CutIndex != cutIndex) continue;
             if (!CanRegenerate(StateOf(j))) return false;
             var attempt = (int.TryParse(MultiDurationPlanner.MetaOf(j, MetaRegenCount), NumberStyles.None, CultureInfo.InvariantCulture, out var r) ? r : 0) + 1;
-            return queue.RegenerateJob(j.JobId, RegenSeed(j.Seed, attempt));
+            if (edit is not null && string.Equals(edit, EditablePromptOf(j), StringComparison.Ordinal)) edit = null;   // 변경 없음 → 시드만 교체
+            var seed = RegenSeed(j.Seed, attempt);
+            return edit is null ? queue.RegenerateJob(j.JobId, seed) : queue.RegenerateJob(j.JobId, seed, edit);
         }
         return false;
     }

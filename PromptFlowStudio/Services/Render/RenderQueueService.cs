@@ -188,10 +188,20 @@ public sealed partial class RenderQueueService : IRenderQueueService
     }
 
     /// <inheritdoc/>
-    public bool RegenerateJob(Guid jobId, long newSeed) => RetryFresh(jobId, newSeed, stabilize: false);
+    public bool RegenerateJob(Guid jobId, long newSeed) => Requeue(jobId, newSeed, stabilize: false, editedPrompt: null);
 
     /// <inheritdoc/>
-    public bool RetryFresh(Guid jobId, long newSeed, bool stabilize)
+    public bool RegenerateJob(Guid jobId, long newSeed, string? editedPrompt)
+    {
+        if (editedPrompt is null) return RegenerateJob(jobId, newSeed);
+        var edit = MultiCutContinuity.NormalizeEditedPrompt(editedPrompt);
+        return edit is not null && Requeue(jobId, newSeed, stabilize: false, editedPrompt: edit);   // 빈 수정문 → 거부(빈 프롬프트 렌더 차단)
+    }
+
+    /// <inheritdoc/>
+    public bool RetryFresh(Guid jobId, long newSeed, bool stabilize) => Requeue(jobId, newSeed, stabilize, editedPrompt: null);
+
+    private bool Requeue(Guid jobId, long newSeed, bool stabilize, string? editedPrompt)
     {
         lock (_gate)
         {
@@ -200,6 +210,11 @@ public sealed partial class RenderQueueService : IRenderQueueService
             var job = Queue[i];
             if (job.Status is not (BatchJobStatus.Completed or BatchJobStatus.Failed or BatchJobStatus.Cancelled)) return false;
             if (MultiDurationPlanner.MetaOf(job, MetaQcRawPrompt) is { Length: > 0 } raw) job.Prompt = raw;   // 안정화 앵커 누적 방지 — 원문 복귀
+            if (editedPrompt is not null)
+            {
+                // ✏️ 인라인 수정 — 컷 원문 교체 + 공유 앵커(피사체·의상·장소·학습·샷 리듬) 재부착
+                job.Prompt = MultiCutContinuity.ReapplyAnchors(editedPrompt, MultiDurationPlanner.MetaOf(job, MultiCutContinuity.MetaAnchors), job.Prompt);
+            }
             var meta = job.Metadata is null ? new Dictionary<string, string>(StringComparer.Ordinal) : new Dictionary<string, string>(job.Metadata, StringComparer.Ordinal);
             meta.Remove(MetaQcSelfHealed);
             meta.Remove(MetaQcDegraded);
@@ -207,6 +222,7 @@ public sealed partial class RenderQueueService : IRenderQueueService
             meta.Remove(MetaQcRawPrompt);
             var prev = int.TryParse(MultiDurationPlanner.MetaOf(job, MultiCutContinuity.MetaRegenCount), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var n) ? n : 0;
             meta[MultiCutContinuity.MetaRegenCount] = (prev + 1).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (editedPrompt is not null) meta[MultiCutContinuity.MetaRawPrompt] = editedPrompt;   // 다음 수정 입력 초깃값
             job.Metadata = meta;
             job.Seed = newSeed;
             job.Status = BatchJobStatus.Queued;

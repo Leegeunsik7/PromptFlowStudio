@@ -172,7 +172,7 @@ public sealed class StoryboardViewModel : INotifyPropertyChanged, IDisposable
             var seed = _masterSeed is long m ? unchecked(m + i)
                      : cut.Seed != 0 ? cut.Seed
                      : unchecked(fallbackSeed + i);
-            var prompt = MultiCutContinuity.Apply(cut.RawPrompt, shared, i + 1, guidance);   // 학습 앵커(전 컷) + 의상/장소/피사체(컷 2~)
+            var prompt = MultiCutContinuity.Apply(cut.RawPrompt, shared, i + 1, guidance, Cuts.Count);   // 🎥 샷 리듬 + 학습 앵커(전 컷) + 의상/장소/피사체(컷 2~)
             jobs[i] = new BatchRenderJob
             {
                 Prompt = prompt,
@@ -184,7 +184,8 @@ public sealed class StoryboardViewModel : INotifyPropertyChanged, IDisposable
                 TransitionFx = cut.TransitionType.ToString(),
                 SubjectAnchor = anchor,
                 ReferenceImagePath = refImage,
-                Metadata = MultiCutContinuity.WithHardCut(null),   // 독립 T2V + 하드 컷 기본(마지막 프레임 체인 없음)
+                Metadata = MultiCutContinuity.WithCutPrompt(MultiCutContinuity.WithHardCut(null), cut.RawPrompt,
+                    MultiCutContinuity.EncodeAnchors(shared, i + 1, guidance, Cuts.Count)),   // 독립 T2V + 하드 컷 기본 · ✏️ 인라인 수정용 원문/앵커
             };
             start += jobs[i].DurationSec;
         }
@@ -192,8 +193,9 @@ public sealed class StoryboardViewModel : INotifyPropertyChanged, IDisposable
     }
 
     /// <summary>🔁 마지막 전송 그룹의 결함 컷 1건만 새 시드로 재렌더 — 나머지 컷은 그대로(전체 재렌더 없음).</summary>
-    public bool RegenerateCut(IRenderQueueService queue, int cutIndex)
-        => MultiCutContinuity.RegenerateCut(queue, LastDispatchGroupId, cutIndex);
+    /// <param name="editedPrompt">✏️ 인라인 수정 컷 원문(null = 시드만 교체 · 공백 = 거부) — 공유 앵커는 재부착.</param>
+    public bool RegenerateCut(IRenderQueueService queue, int cutIndex, string? editedPrompt = null)
+        => MultiCutContinuity.RegenerateCut(queue, LastDispatchGroupId, cutIndex, editedPrompt);
 
     /// <summary>마지막 일괄 전송 합본 그룹(<see cref="FFmpegVideoStitchService.MetaGroup"/>) — 전 컷 Completed 시 최종 합본 대상.</summary>
     public string? LastDispatchGroupId { get; private set; }
