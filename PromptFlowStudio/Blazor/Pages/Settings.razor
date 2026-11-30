@@ -365,6 +365,13 @@ else
                     }
                 </div>
             </div>
+            @* 📤/📥 학습 뇌 백업 — 내보내기(파일 + 클립보드) · 붙여넣기/파일 병합 가져오기(현재 학습 보존 · 크기/형식 검증 · 바쁨 게이트). *@
+            <div class="lbr-io" data-learning-io="1">
+                <button class="dh-btn" data-learning-export="1" disabled="@_brBusy" @onclick="ExportBrainAsync" title="학습 레시피·회피 규칙 전부를 버전 JSON 으로 내보내기 — 로컬 앱 데이터 exports 폴더에 저장 + 클립보드 복사">📤 학습 뇌 내보내기</button>
+                <label class="dh-btn lbr-file @(_brBusy ? "off" : null)" data-learning-import-file="1" title="내보낸 .json 파일 선택(최대 @(PromptFlowStudio.Services.AI.PlutoVideoLearningMemoryService.MaxImportBytes / 1024) KB) — 즉시 병합">📂 JSON 파일<InputFile OnChange="OnBrainImportFileAsync" accept=".json,application/json" disabled="@_brBusy" style="display:none" /></label>
+                <textarea class="lbr-paste" data-learning-import-text="1" rows="1" spellcheck="false" placeholder="내보낸 학습 뇌 JSON 붙여넣기" disabled="@_brBusy" @bind="_brImportText"></textarea>
+                <button class="dh-btn" data-learning-import="1" disabled="@_brBusy" @onclick="ImportBrainTextAsync" title="중복 규칙은 높은 가중치·📌 고정 유지로 병합 · 현재 학습은 삭제하지 않음 · 200건/📌50건 한도 준수">📥 학습 뇌 가져오기(병합)</button>
+            </div>
             <div class="lbr-chips" role="tablist">
                 @foreach (var f in BrainFilters)
                 {
@@ -413,6 +420,10 @@ else
     .lbr-actions{display:flex;gap:6px;flex-wrap:wrap}
     .lbr-danger{background:linear-gradient(135deg,#dc2626,#b91c1c)}
     .lbr-mute{background:linear-gradient(135deg,#475569,#334155)}
+    .lbr-io{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:2px 0 8px}
+    .lbr-file{cursor:pointer}
+    .lbr-file.off{opacity:.45;pointer-events:none}
+    .lbr-paste{flex:1 1 200px;min-width:0;min-height:30px;max-height:90px;resize:vertical;font:11.5px/1.3 Consolas,monospace;padding:5px 8px;border-radius:8px;color:var(--ink,#e6eefc);background:rgba(8,13,24,.45);border:1px solid var(--line,rgba(148,163,184,.28))}
     .lbr-chips{display:flex;gap:6px;flex-wrap:wrap;margin:4px 0 8px}
     .lbr-chip{appearance:none;cursor:pointer;font-family:inherit;font-size:12px;font-weight:700;padding:4px 11px;border-radius:999px;color:var(--sub,#93a3b8);background:transparent;border:1px solid var(--line,rgba(148,163,184,.28))}
     .lbr-chip.on{color:#c4b5fd;border-color:#8b5cf6;background:rgba(139,92,246,.14)}
@@ -582,6 +593,82 @@ else
     private Task TogglePinAsync(string id) => RunBrainActionAsync(() => PlutoLearn.TogglePinRule(id).MessageKo, "Settings.LearningPin");
 
     private Task DeleteRuleAsync(string id) => RunBrainActionAsync(() => PlutoLearn.DeleteRule(id).MessageKo, "Settings.LearningDelete");
+
+    // ── 📤/📥 학습 뇌 백업 ──
+    private string? _brImportText;
+
+    /// <summary>📤 내보내기 — 직렬화·파일 쓰기는 백그라운드, 클립보드는 UI 스레드 · 경로는 파일명만 노출.</summary>
+    private async Task ExportBrainAsync()
+    {
+        if (_brBusy) return;
+        _brBusy = true;
+        try
+        {
+            var (json, path) = await Task.Run(() => (PlutoLearn.ExportMemoryJson(), PlutoLearn.ExportMemoryToFile()));
+            var copied = false;
+            try { copied = Clipboard.SetText(json); }
+            catch (Exception ex) { Program.Log("Settings.LearningExportClipboard", ex); }
+            var n = _brStats.Recipes + _brStats.AvoidRules;
+            _brToast = path is null && !copied
+                ? "⚠ 학습 뇌 내보내기 실패 — 파일 저장과 클립보드 복사 모두 실패했습니다"
+                : "📤 학습 뇌 내보내기 — 규칙 " + n.ToString(CultureInfo.InvariantCulture) + "건"
+                  + (path is null ? " · 파일 저장 실패" : " · exports\\" + Path.GetFileName(path))
+                  + (copied ? " · 클립보드 복사됨" : "");
+        }
+        catch (Exception ex) { Program.Log("Settings.LearningExport", ex); _brToast = "⚠ 내보내기 실패: " + ex.GetType().Name; }
+        finally { _brBusy = false; if (!_disposed) RefreshBrain(); }
+    }
+
+    /// <summary>📥 붙여넣기 병합 — 성공 시 입력란 비움.</summary>
+    private async Task ImportBrainTextAsync()
+    {
+        if (_brBusy) return;
+        var text = _brImportText;
+        if (string.IsNullOrWhiteSpace(text)) { _brToast = "⚠ 가져올 JSON 을 붙여넣거나 📂 JSON 파일을 선택하세요."; return; }
+        _brBusy = true;
+        try { if (await ImportBrainCoreAsync(text)) _brImportText = null; }
+        finally { _brBusy = false; if (!_disposed) RefreshBrain(); }
+    }
+
+    /// <summary>📥 파일 병합 — 크기 사전 검사(스트림 읽기 전 거부) · UTF-8/BOM 자동.</summary>
+    private async Task OnBrainImportFileAsync(InputFileChangeEventArgs e)
+    {
+        if (_brBusy) return;
+        var f = e.File;
+        if (f.Size <= 0) { _brToast = "⚠ 빈 파일입니다."; return; }
+        if (f.Size > PromptFlowStudio.Services.AI.PlutoVideoLearningMemoryService.MaxImportBytes)
+        {
+            _brToast = "⚠ 파일이 너무 큽니다(" + (f.Size / 1024).ToString(CultureInfo.InvariantCulture) + " KB · 최대 "
+                + (PromptFlowStudio.Services.AI.PlutoVideoLearningMemoryService.MaxImportBytes / 1024).ToString(CultureInfo.InvariantCulture) + " KB) — 학습 뇌 내보내기 파일인지 확인하세요.";
+            return;
+        }
+        _brBusy = true;   // 파일 읽기 ~ 병합 완료까지 한 구간으로 게이트(중간 연타 차단)
+        try
+        {
+            string text;
+            try
+            {
+                await using var s = f.OpenReadStream(PromptFlowStudio.Services.AI.PlutoVideoLearningMemoryService.MaxImportBytes);
+                using var rd = new StreamReader(s, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+                text = await rd.ReadToEndAsync();
+            }
+            catch (Exception ex) { Program.Log("Settings.LearningImportFile", ex); _brToast = "⚠ 파일 읽기 실패: " + ex.GetType().Name; return; }
+            await ImportBrainCoreAsync(text);
+        }
+        finally { _brBusy = false; if (!_disposed) RefreshBrain(); }
+    }
+
+    /// <summary>병합 실행(호출자가 _brBusy 게이트 보유) — 서비스 호출은 백그라운드 · 실패 격리.</summary>
+    private async Task<bool> ImportBrainCoreAsync(string text)
+    {
+        try
+        {
+            var r = await Task.Run(() => PlutoLearn.ImportAndMergeMemoryJson(text));
+            _brToast = r.MessageKo;
+            return r.Ok;
+        }
+        catch (Exception ex) { Program.Log("Settings.LearningImport", ex); _brToast = "⚠ 가져오기 실패: " + ex.GetType().Name; return false; }
+    }
 
     private Task ConfirmResetLearningAsync()
     {

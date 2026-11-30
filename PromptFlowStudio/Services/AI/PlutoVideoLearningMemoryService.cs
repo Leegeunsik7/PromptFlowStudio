@@ -72,6 +72,23 @@ public sealed class PlutoDirectorMemoryDocument
     public DateTime LastDecayUtc { get; set; }
 }
 
+/// <summary>📤 학습 뇌 내보내기 스냅샷(버전 · 건수 헤더 + 학습 규칙).</summary>
+public sealed class PlutoLearningBrainExport
+{
+    public string Format { get; set; } = PlutoVideoLearningMemoryService.ExportFormat;
+    public int Version { get; set; } = PlutoVideoLearningMemoryService.ExportFormatVersion;
+    public DateTime ExportedUtc { get; set; }
+    public int RuleCount { get; set; }
+    public int PinnedCount { get; set; }
+    public List<PlutoLearnedRule> Rules { get; set; } = new();
+}
+
+/// <summary>📥 병합 가져오기 결과(UI 토스트 = <see cref="MessageKo"/>).</summary>
+public sealed record PlutoBrainImportResult(bool Ok, int Added, int Merged, int Skipped, int Conflicts, int OverCapacity, int PinsDropped, string MessageKo)
+{
+    public static PlutoBrainImportResult Fail(string messageKo) => new(false, 0, 0, 0, 0, 0, 0, messageKo);
+}
+
 /// <summary>📥 기존 갤러리 학습 흡수 결과.</summary>
 public sealed record PlutoGalleryBootstrapResult(int Scanned, int Imported, int Duplicates, int Skipped)
 {
@@ -220,7 +237,8 @@ public sealed class PlutoVideoLearningMemoryService
     }
 
     /// <summary>
-    /// 원문 프롬프트 → 관련 학습 가이던스. 범용 seed(앰비언트 여부 필터) + 키워드가 겹치는 성공 레시피(상위 3) · 실패 회피(상위 4), 가중치 내림차순.
+    /// 원문 프롬프트 → 관련 학습 가이던스. 범용 seed(앰비언트 여부 필터) + 관련 성공 레시피(상위 3) · 실패 회피(상위 4).
+    /// 순위 = 📌 고정 → 한/영 의미 점수(키워드 · 조사/복수형 · 도메인 개념 동의어 × 가중치 배율) — 관련 레시피가 무관한 고가중치 규칙을 앞선다.
     /// </summary>
     public PlutoLearnedGuidance GetLearnedGuidanceForPrompt(string? rawPrompt, bool isAmbientLoop = false)
     {
@@ -238,8 +256,9 @@ public sealed class PlutoVideoLearningMemoryService
                 Add(r, anchors, negs, ids);
             }
             var now = DateTime.UtcNow;
-            learned += AddTop("recipe", tokens, MaxRecipesPerGuidance, anchors, negs, ids, now, ref touched);
-            learned += AddTop("avoid", tokens, MaxAvoidPerGuidance, anchors, negs, ids, now, ref touched);
+            var mask = ConceptMask(tokens);
+            learned += AddTop("recipe", tokens, mask, MaxRecipesPerGuidance, anchors, negs, ids, now, ref touched);
+            learned += AddTop("avoid", tokens, mask, MaxAvoidPerGuidance, anchors, negs, ids, now, ref touched);
         }
         if (touched) Save();   // 규칙별 하루 1회 이상 경과 시에만 — 사용 중 규칙이 재시작 후 감쇠되지 않도록 LastUsedUtc 영속
         return new PlutoLearnedGuidance(anchors, negs, ids, learned);
@@ -544,27 +563,46 @@ public sealed class PlutoVideoLearningMemoryService
         string? aspectRatio = "16:9", bool isAmbientLoop = false, string? existingNegative = null)
         => RecordFailureAndGetRefinement(rawPrompt, ParseReason(reasonTag) ?? PlutoFeedbackReason.NarrativeRepetition, targetDurationSeconds, aspectRatio, isAmbientLoop, existingNegative);
 
-    /// <summary>유사 매칭 키워드(소문자 · 영문 3자+/한글 2자+ · 불용어 제외 · 중복 제거 · 최대 10).</summary>
+    /// <summary>
+    /// 유사 매칭 키워드(소문자 · 영문 3자+/한글 2자+ · 불용어 제외 · 중복 제거 · 최대 10).
+    /// 한글↔영문 경계에서 분리("neon밤거리" → neon · 밤거리) · 숫자는 중립(“2개” 분리 안 함) · 1음절 한글은 도메인 개념어(밤·숲·산·춤)만 허용.
+    /// </summary>
     public static List<string> Tokenize(string? text)
     {
         var list = new List<string>(10);
         if (string.IsNullOrWhiteSpace(text)) return list;
         var sb = new StringBuilder(24);
         var s = text.ToLowerInvariant();
+        var script = 0;   // 0 = 중립(숫자) · 1 = 한글 · 2 = 그 외 문자
         for (var i = 0; i <= s.Length; i++)
         {
             var c = i < s.Length ? s[i] : ' ';
-            if (char.IsLetterOrDigit(c)) { sb.Append(c); continue; }
+            if (char.IsLetterOrDigit(c))
+            {
+                var cs = char.IsDigit(c) ? 0 : IsHangul(c) ? 1 : 2;
+                if (cs != 0 && script != 0 && cs != script && sb.Length > 0)
+                {
+                    TryAddToken(list, sb.ToString());
+                    sb.Clear();
+                    if (list.Count >= 10) break;
+                }
+                if (cs != 0) script = cs;
+                sb.Append(c);
+                continue;
+            }
             if (sb.Length > 0) { TryAddToken(list, sb.ToString()); sb.Clear(); }
+            script = 0;
             if (list.Count >= 10) break;
         }
         return list;
     }
 
+    private static bool IsHangul(char c) => c >= '가' && c <= '힣';
+
     private static void TryAddToken(List<string> list, string tok)
     {
-        var hangul = tok[0] >= '가' && tok[0] <= '힣';
-        if (tok.Length < (hangul ? 2 : 3)) return;
+        var hangul = IsHangul(tok[0]);
+        if (tok.Length < (hangul ? 2 : 3) && !(hangul && tok.Length == 1 && IsSingleSyllableConcept(tok[0]))) return;
         foreach (var w in StopWords) if (w == tok) return;
         foreach (var x in list) if (x == tok) return;
         list.Add(tok);
@@ -575,8 +613,154 @@ public sealed class PlutoVideoLearningMemoryService
         var n = 0;
         foreach (var k in keywords)
             foreach (var t in tokens)
-                if (k == t) { n++; break; }
+                if (TokenEquals(k, t)) { n++; break; }
         return n;
+    }
+
+    // ── 🌐 한/영 이중 언어 의미 점수(개념 동의어 · 조사 · 복수형) ──
+
+    /// <summary>
+    /// 도메인 개념 → 한/영 동의어. 한글 다음절 어휘는 접두 일치(조사/복합어: 야경을 · 강아지들 · 바닷가), 1음절은 단독/조사만(밤 · 밤에 — 산책≠산),
+    /// 영문은 정확 일치 + 복수형(s/es).
+    /// </summary>
+    private static readonly (string Concept, string[] Terms)[] ConceptLexicon =
+    {
+        ("night", new[] { "밤", "야경", "야간", "밤하늘", "밤거리", "한밤", "네온", "달빛", "night", "nighttime", "neon", "midnight", "moonlight", "nightscape" }),
+        ("portrait", new[] { "인물", "사람", "여성", "남성", "여자", "남자", "소녀", "소년", "모델", "portrait", "person", "people", "woman", "women", "man", "men", "girl", "boy", "model" }),
+        ("animal", new[] { "동물", "강아지", "고양이", "반려견", "반려묘", "새끼", "animal", "dog", "puppy", "puppies", "cat", "kitten", "pet", "wildlife" }),
+        ("action", new[] { "스포츠", "농구", "축구", "야구", "달리기", "러닝", "점프", "춤", "sports", "sport", "basketball", "soccer", "football", "running", "runner", "sprint", "jump", "action", "dance", "dancing" }),
+        ("landscape", new[] { "풍경", "바다", "바닷가", "해변", "숲", "산", "산맥", "호수", "하늘", "landscape", "scenery", "ocean", "sea", "beach", "forest", "mountain", "lake", "sky" }),
+    };
+
+    private static readonly string[] KoParticles = { "에서", "으로", "까지", "부터", "처럼", "들이", "들을", "을", "를", "이", "가", "은", "는", "의", "에", "와", "과", "도", "로", "만", "들" };
+
+    /// <summary>개념 1건의 관련도 가산(정확 일치 1건과 동급 — 이중 언어 동의어는 축자 일치만큼 강한 신호).</summary>
+    public const double ConceptMatchScore = 1.0;
+
+    /// <summary>개념 이름 목록(디버그/UI · 비트 순서).</summary>
+    public static IReadOnlyList<string> ConceptNames
+    {
+        get
+        {
+            var a = new string[ConceptLexicon.Length];
+            for (var i = 0; i < a.Length; i++) a[i] = ConceptLexicon[i].Concept;
+            return a;
+        }
+    }
+
+    private static bool IsSingleSyllableConcept(char c)
+    {
+        foreach (var (_, terms) in ConceptLexicon)
+            foreach (var t in terms)
+                if (t.Length == 1 && t[0] == c) return true;
+        return false;
+    }
+
+    /// <summary>한글 조사 제거 길이(최소 1음절 보존 · 비한글은 원 길이).</summary>
+    private static int KoStemLength(string t)
+    {
+        if (t.Length < 2 || !IsHangul(t[0])) return t.Length;
+        foreach (var p in KoParticles)
+            if (t.Length - p.Length >= 1 && t.EndsWith(p, StringComparison.Ordinal)) return t.Length - p.Length;
+        return t.Length;
+    }
+
+    /// <summary>키워드 동치 — 정확 · 한글 조사 차이(고양이 ≡ 고양이가 · 어간 2음절+) · 영문 복수형(dog ≡ dogs).</summary>
+    private static bool TokenEquals(string a, string b)
+    {
+        if (a == b) return true;
+        if (a.Length == 0 || b.Length == 0) return false;
+        if (IsHangul(a[0]) && IsHangul(b[0]))
+        {
+            int la = KoStemLength(a), lb = KoStemLength(b);
+            if (la < a.Length && la == b.Length && string.CompareOrdinal(a, 0, b, 0, la) == 0) return true;
+            if (lb < b.Length && lb == a.Length && string.CompareOrdinal(a, 0, b, 0, lb) == 0) return true;
+            return la >= 2 && la == lb && string.CompareOrdinal(a, 0, b, 0, la) == 0;
+        }
+        return IsPlural(a, b) || IsPlural(b, a);
+    }
+
+    private static bool IsPlural(string plural, string singular)
+        => singular.Length >= 3 && plural.StartsWith(singular, StringComparison.Ordinal)
+           && ((plural.Length == singular.Length + 1 && plural[^1] == 's') || (plural.Length == singular.Length + 2 && plural.EndsWith("es", StringComparison.Ordinal)));
+
+    private static bool MatchesTerm(string tok, string term)
+    {
+        if (IsHangul(term[0]))
+        {
+            if (!tok.StartsWith(term, StringComparison.Ordinal)) return false;
+            return term.Length >= 2 || tok.Length == 1 || KoStemLength(tok) == 1;
+        }
+        return tok == term || IsPlural(tok, term);
+    }
+
+    /// <summary>토큰 1개 → 개념 비트마스크.</summary>
+    private static int TermConceptMask(string tok)
+    {
+        var m = 0;
+        if (tok.Length == 0) return 0;
+        for (var i = 0; i < ConceptLexicon.Length; i++)
+            foreach (var term in ConceptLexicon[i].Terms)
+                if (MatchesTerm(tok, term)) { m |= 1 << i; break; }
+        return m;
+    }
+
+    private static int ConceptMask(List<string> tokens)
+    {
+        var m = 0;
+        foreach (var t in tokens) m |= TermConceptMask(t);
+        return m;
+    }
+
+    /// <summary>텍스트 → 감지된 도메인 개념(night · portrait · animal · action · landscape).</summary>
+    public static IReadOnlyList<string> DetectConcepts(string? text)
+    {
+        var mask = ConceptMask(Tokenize(text));
+        var list = new List<string>(4);
+        for (var i = 0; i < ConceptLexicon.Length; i++) if ((mask & (1 << i)) != 0) list.Add(ConceptLexicon[i].Concept);
+        return list;
+    }
+
+    private static int PopCount(int v) => System.Numerics.BitOperations.PopCount((uint)v);
+
+    /// <summary>
+    /// 관련도 = 정확/조사/복수형 일치 키워드 수 + 정확 일치로 이미 설명되지 않은 공유 개념 수 × <see cref="ConceptMatchScore"/>(중복 가산 없음).
+    /// </summary>
+    private static double RelevanceCore(List<string> keywords, List<string> tokens, int promptMask)
+    {
+        var exact = 0;
+        var exactMask = 0;
+        var ruleMask = 0;
+        foreach (var k in keywords)
+        {
+            var km = TermConceptMask(k);
+            ruleMask |= km;
+            foreach (var t in tokens)
+                if (TokenEquals(k, t)) { exact++; exactMask |= km; break; }
+        }
+        var shared = PopCount(ruleMask & promptMask & ~exactMask);
+        return exact + shared * ConceptMatchScore;
+    }
+
+    /// <summary>
+    /// 최종 점수 = 관련도 × (1 + ln(1+가중치)/ln(1+MaxWeight)) — 가중치 배율은 [~1, 2] 로 묶여, 관련도가 2배인 규칙은 최대 가중치 무관 규칙을 이긴다. 관련도 0 → 0.
+    /// </summary>
+    private static double ScoreCore(PlutoLearnedRule r, List<string> tokens, int promptMask)
+    {
+        var rel = RelevanceCore(r.Keywords, tokens, promptMask);
+        if (rel <= 0) return 0;
+        var w = double.IsNaN(r.Weight) ? 1.0 : Math.Clamp(r.Weight, MinWeight, MaxWeight);
+        return rel * (1.0 + Math.Log(1.0 + w) / Math.Log(1.0 + MaxWeight));
+    }
+
+    /// <summary>규칙 1건의 프롬프트 의미 점수(테스트/진단용 · 0 = 무관).</summary>
+    public static double ScoreRuleForPrompt(PlutoLearnedRule? rule, string? prompt)
+    {
+        if (rule is null) return 0;
+        var tokens = Tokenize(prompt);
+        if (tokens.Count == 0) return 0;
+        rule.Keywords ??= new List<string>();
+        return ScoreCore(rule, tokens, ConceptMask(tokens));
     }
 
     private static void MergeKeywords(List<string> into, List<string> add)
@@ -601,16 +785,24 @@ public sealed class PlutoVideoLearningMemoryService
         return best;
     }
 
-    private int AddTop(string kind, List<string> tokens, int max, List<string> anchors, List<string> negs, List<string> ids, DateTime now, ref bool touched)
+    private int AddTop(string kind, List<string> tokens, int promptMask, int max, List<string> anchors, List<string> negs, List<string> ids, DateTime now, ref bool touched)
     {
         if (tokens.Count == 0) return 0;
-        var picked = new List<PlutoLearnedRule>(max);
+        var picked = new List<PlutoLearnedRule>(max + 1);
+        var scores = new List<double>(max + 1);
         foreach (var r in _doc.Rules)
         {
-            if (r.Kind != kind || Overlap(r.Keywords, tokens) == 0) continue;
+            if (r.Kind != kind) continue;
+            var s = ScoreCore(r, tokens, promptMask);
+            if (s <= 0) continue;
             var i = 0;
-            while (i < picked.Count && RanksAtLeast(picked[i], r)) i++;
-            if (i < max) { picked.Insert(i, r); if (picked.Count > max) picked.RemoveAt(max); }
+            while (i < picked.Count && RanksAtLeast(picked[i], scores[i], r, s)) i++;
+            if (i < max)
+            {
+                picked.Insert(i, r);
+                scores.Insert(i, s);
+                if (picked.Count > max) { picked.RemoveAt(max); scores.RemoveAt(max); }
+            }
         }
         foreach (var r in picked)
         {
@@ -621,9 +813,13 @@ public sealed class PlutoVideoLearningMemoryService
         return picked.Count;
     }
 
-    /// <summary>a 가 b 이상 순위인가 — 📌 고정 우선, 그다음 가중치.</summary>
-    private static bool RanksAtLeast(PlutoLearnedRule a, PlutoLearnedRule b)
-        => a.IsPinned != b.IsPinned ? a.IsPinned : a.Weight >= b.Weight;
+    /// <summary>a 가 b 이상 순위인가 — 📌 고정(관련 규칙 중) 우선 → 의미 점수(관련도 × 가중치 배율) → 가중치(동점 시 먼저 온 규칙).</summary>
+    private static bool RanksAtLeast(PlutoLearnedRule a, double sa, PlutoLearnedRule b, double sb)
+    {
+        if (a.IsPinned != b.IsPinned) return a.IsPinned;
+        if (Math.Abs(sa - sb) > 1e-9) return sa > sb;
+        return a.Weight >= b.Weight;
+    }
 
     /// <summary>가중치 증감 — [MinWeight, MaxWeight] 고정(NaN → 1.0).</summary>
     private static double Bump(double w, double delta)
@@ -773,6 +969,10 @@ public sealed class PlutoVideoLearningMemoryService
         if (double.IsNaN(r.Weight) || double.IsInfinity(r.Weight)) r.Weight = 1.0;
         r.Weight = Math.Clamp(r.Weight, MinWeight, MaxWeight);
         if (r.LastUsedUtc == default) r.LastUsedUtc = r.UpdatedUtc;
+        // 미래 시각(수기 편집 · 시계 오차 PC 동기화) → 지금 — 미래 시각 규칙은 오래된 규칙 감쇠를 영구히 회피한다.
+        var now = DateTime.UtcNow;
+        if (r.UpdatedUtc > now.AddDays(1)) r.UpdatedUtc = now;
+        if (r.LastUsedUtc > now.AddDays(1)) r.LastUsedUtc = now;
         if (r.Kind == "seed") r.IsPinned = false;
     }
 
@@ -932,6 +1132,309 @@ public sealed class PlutoVideoLearningMemoryService
             }
         }
         return n;
+    }
+
+    // ── 📤 학습 뇌 내보내기 · 📥 병합 가져오기 ──
+
+    /// <summary>내보내기 포맷 식별자 · 버전.</summary>
+    public const string ExportFormat = "pfs.pluto.learning-brain";
+    public const int ExportFormatVersion = 1;
+    /// <summary>가져오기 입력 상한(문자 · 1 MiB) — 200규칙 정상본은 수백 KB 이하.</summary>
+    public const int MaxImportChars = 1024 * 1024;
+    /// <summary>가져오기 파일 상한(바이트 · UI 사전 검사).</summary>
+    public const long MaxImportBytes = 1024L * 1024L;
+    /// <summary>한 번에 검토할 최대 규칙 수(초과 → 거부).</summary>
+    public const int MaxImportRules = 1000;
+    private const int MaxImportKeywordChars = 40;
+    private const int MaxImportAnchorChars = 240;
+    private const int MaxImportNegativeChars = 80;
+    private const int MaxImportNegatives = 16;
+    private const int MaxImportReasonChars = 40;
+    private const int MaxRuleKeywords = 24;
+
+    private static readonly JsonSerializerOptions ImportJsonOpts = new() { PropertyNameCaseInsensitive = true, MaxDepth = 16 };
+
+    /// <summary>
+    /// 📤 학습 뇌 스냅샷 JSON — 학습(비 seed) 성공 레시피 · 회피 규칙 전부(📌 · 가중치 · 적중 · 시각 포함) + 포맷/버전/건수 헤더. 원본 비변경.
+    /// </summary>
+    public string ExportMemoryJson()
+    {
+        var export = new PlutoLearningBrainExport { Format = ExportFormat, Version = ExportFormatVersion, ExportedUtc = DateTime.UtcNow };
+        lock (_gate)
+        {
+            foreach (var r in _doc.Rules)
+            {
+                if (r.Kind != "recipe" && r.Kind != "avoid") continue;
+                export.Rules.Add(Clone(r));
+                if (r.IsPinned) export.PinnedCount++;
+            }
+        }
+        export.RuleCount = export.Rules.Count;
+        return JsonSerializer.Serialize(export, JsonOpts);
+    }
+
+    /// <summary>
+    /// 📤 내보내기 파일 저장(<c>…\PromptFlowStudio\exports\pluto_brain_yyyyMMdd_HHmmss.json</c> · 원자 쓰기 · 기존 파일 비덮어쓰기). 실패 → null.
+    /// </summary>
+    public string? ExportMemoryToFile(string? directory = null)
+    {
+        try
+        {
+            var dir = string.IsNullOrWhiteSpace(directory)
+                ? Path.Combine(Path.GetDirectoryName(FilePath) ?? Path.GetTempPath(), "exports")
+                : directory;
+            Directory.CreateDirectory(dir);
+            var stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture);
+            var path = Path.Combine(dir, "pluto_brain_" + stamp + ".json");
+            for (var i = 2; File.Exists(path) && i < 100; i++) path = Path.Combine(dir, "pluto_brain_" + stamp + "_" + i.ToString(CultureInfo.InvariantCulture) + ".json");
+            if (File.Exists(path)) return null;
+            var tmp = path + ".tmp";
+            File.WriteAllText(tmp, ExportMemoryJson(), new UTF8Encoding(false));
+            File.Move(tmp, path, overwrite: false);
+            return path;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            Program.Log("PlutoVideoLearningMemoryService.ExportFile", ex);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 📥 병합 가져오기 — 스키마/포맷/크기 검증 → 규칙별 정화(제어문자 · 주입 문자 · 길이 · 가중치/시각 범위) → 기존 규칙과 중복 병합
+    /// (높은 가중치 · 📌 OR · 키워드/네거티브 합집합 · 현재 학습 비삭제) → 신규는 남은 용량(<see cref="MaxRules"/>)만큼 가중치순 추가 ·
+    /// 📌 상한(<see cref="MaxPinnedRules"/>) 초과분은 미고정으로 흡수 · 반대 종류 동일 앵커는 충돌로 제외. 실패 시 메모리 무변경.
+    /// </summary>
+    public PlutoBrainImportResult ImportAndMergeMemoryJson(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return PlutoBrainImportResult.Fail("⚠ 가져올 JSON 이 비어 있습니다.");
+        if (json.Length > MaxImportChars)
+            return PlutoBrainImportResult.Fail("⚠ 파일이 너무 큽니다(" + (json.Length / 1024).ToString(CultureInfo.InvariantCulture) + " KB · 최대 "
+                + (MaxImportChars / 1024).ToString(CultureInfo.InvariantCulture) + " KB) — 플루토 학습 뇌 내보내기 파일인지 확인하세요.");
+        List<PlutoLearnedRule?>? incoming;
+        try
+        {
+            using var probe = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 16, CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+            var root = probe.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return PlutoBrainImportResult.Fail("⚠ 학습 뇌 JSON 형식이 아닙니다(최상위가 객체가 아님).");
+            if (TryGetPropertyIgnoreCase(root, "Format", out var fmt))
+            {
+                if (fmt.ValueKind != JsonValueKind.String || !string.Equals(fmt.GetString(), ExportFormat, StringComparison.Ordinal))
+                    return PlutoBrainImportResult.Fail("⚠ 플루토 학습 뇌 내보내기 파일이 아닙니다(포맷 불일치).");
+                if (!TryGetPropertyIgnoreCase(root, "Version", out var ver) || ver.ValueKind != JsonValueKind.Number || !ver.TryGetInt32(out var v) || v < 1 || v > ExportFormatVersion)
+                    return PlutoBrainImportResult.Fail("⚠ 지원하지 않는 내보내기 버전입니다 — 앱을 업데이트한 뒤 다시 시도하세요.");
+            }
+            else if (!TryGetPropertyIgnoreCase(root, "SchemaVersion", out var sv) || sv.ValueKind != JsonValueKind.Number || !sv.TryGetInt32(out var s) || s < 1 || s > SchemaVersion)
+            {
+                return PlutoBrainImportResult.Fail("⚠ 플루토 학습 뇌 JSON 이 아닙니다(Format/SchemaVersion 없음).");
+            }
+            if (!TryGetPropertyIgnoreCase(root, "Rules", out var rulesEl) || rulesEl.ValueKind != JsonValueKind.Array)
+                return PlutoBrainImportResult.Fail("⚠ 규칙 목록(Rules)이 없습니다.");
+            if (rulesEl.GetArrayLength() > MaxImportRules)
+                return PlutoBrainImportResult.Fail("⚠ 규칙이 너무 많습니다(" + rulesEl.GetArrayLength().ToString(CultureInfo.InvariantCulture) + "건 · 최대 "
+                    + MaxImportRules.ToString(CultureInfo.InvariantCulture) + "건).");
+            incoming = rulesEl.Deserialize<List<PlutoLearnedRule?>>(ImportJsonOpts);
+        }
+        catch (Exception ex) when (ex is JsonException or NotSupportedException or InvalidOperationException or ArgumentException)
+        {
+            return PlutoBrainImportResult.Fail("⚠ JSON 형식 오류 — 파일이 손상되었거나 잘렸습니다(" + ex.GetType().Name + ").");
+        }
+        if (incoming is null) return PlutoBrainImportResult.Fail("⚠ 규칙 목록(Rules)이 없습니다.");
+
+        int added = 0, merged = 0, skipped = 0, conflicts = 0, pinsDropped = 0, overCap = 0;
+        var now = DateTime.UtcNow;
+        lock (_gate)
+        {
+            var pins = 0;
+            foreach (var r in _doc.Rules) if (r.IsPinned) pins++;
+            var fresh = new List<PlutoLearnedRule>(incoming.Count);
+            foreach (var raw in incoming)
+            {
+                var r = SanitizeImported(raw, now);
+                if (r is null) { skipped++; continue; }
+                if (ConflictsWithOpposite(r)) { conflicts++; continue; }
+                var dup = FindDuplicate(r) ?? FindDuplicateIn(fresh, r);
+                if (dup is not null)
+                {
+                    var wantPin = r.IsPinned && !dup.IsPinned;
+                    if (wantPin && pins >= MaxPinnedRules) { pinsDropped++; wantPin = false; }
+                    MergeInto(dup, r, wantPin);
+                    if (wantPin && _doc.Rules.Contains(dup)) pins++;
+                    merged++;
+                    continue;
+                }
+                fresh.Add(r);
+            }
+            // 신규 — 📌 → 가중치 내림차순으로 남은 용량만큼(현재 학습은 절대 밀어내지 않음).
+            fresh.Sort(static (a, b) => a.IsPinned != b.IsPinned ? (a.IsPinned ? -1 : 1) : b.Weight.CompareTo(a.Weight));
+            foreach (var r in fresh)
+            {
+                if (_doc.Rules.Count >= MaxRules) { overCap++; continue; }
+                if (Find(r.Id) is not null) r.Id = NewId(r.Kind == "recipe" ? "r" : "a");
+                if (r.IsPinned)
+                {
+                    if (pins >= MaxPinnedRules) { r.IsPinned = false; pinsDropped++; }
+                    else pins++;
+                }
+                _doc.Rules.Add(r);
+                added++;
+            }
+        }
+        if (added + merged > 0) { Save(); RaiseChanged(); }
+        var sb = new StringBuilder(96);
+        sb.Append("📥 학습 뇌 가져오기 — 추가 ").Append(added.ToString(CultureInfo.InvariantCulture)).Append("건, 병합 ").Append(merged.ToString(CultureInfo.InvariantCulture)).Append("건");
+        if (skipped > 0) sb.Append(" · 무효 제외 ").Append(skipped.ToString(CultureInfo.InvariantCulture)).Append("건");
+        if (conflicts > 0) sb.Append(" · 충돌 제외 ").Append(conflicts.ToString(CultureInfo.InvariantCulture)).Append("건");
+        if (overCap > 0) sb.Append(" · 용량(").Append(MaxRules.ToString(CultureInfo.InvariantCulture)).Append("건) 초과 ").Append(overCap.ToString(CultureInfo.InvariantCulture)).Append("건");
+        if (pinsDropped > 0) sb.Append(" · 📌 한도로 미고정 ").Append(pinsDropped.ToString(CultureInfo.InvariantCulture)).Append("건");
+        return new PlutoBrainImportResult(true, added, merged, skipped, conflicts, overCap, pinsDropped, sb.ToString());
+    }
+
+    private static bool TryGetPropertyIgnoreCase(JsonElement obj, string name, out JsonElement value)
+    {
+        foreach (var p in obj.EnumerateObject())
+            if (string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase)) { value = p.Value; return true; }
+        value = default;
+        return false;
+    }
+
+    /// <summary>
+    /// 가져온 규칙 1건 정화 — seed/미지 종류 · 앵커·네거티브 모두 없음 → null. 제어문자/주입 문자 제거 · 길이 상한 · 가중치 NaN/범위 보정 ·
+    /// 미래 시각(감쇠 영구 회피) → now · Id 문자 집합 제한(빈 Id → 신규).
+    /// </summary>
+    internal static PlutoLearnedRule? SanitizeImported(PlutoLearnedRule? raw, DateTime nowUtc)
+    {
+        if (raw is null) return null;
+        var kind = (raw.Kind ?? "").Trim().ToLowerInvariant();
+        if (kind != "recipe" && kind != "avoid") return null;
+        var r = new PlutoLearnedRule { Kind = kind };
+        foreach (var k in raw.Keywords ?? new List<string>())
+        {
+            if (r.Keywords.Count >= MaxRuleKeywords) break;
+            var t = SanitizeLine(k, MaxImportKeywordChars)?.ToLowerInvariant();
+            if (t is not null && !r.Keywords.Contains(t)) r.Keywords.Add(t);
+        }
+        r.PromptAnchor = SanitizeLine(raw.PromptAnchor, MaxImportAnchorChars);
+        foreach (var n in raw.NegativeTerms ?? new List<string>())
+        {
+            if (r.NegativeTerms.Count >= MaxImportNegatives) break;
+            var t = SanitizeLine(n, MaxImportNegativeChars);
+            if (t is not null && !ContainsIgnoreCase(r.NegativeTerms, t)) r.NegativeTerms.Add(t);
+        }
+        if (r.PromptAnchor is null && r.NegativeTerms.Count == 0) return null;
+        if (kind == "avoid")
+        {
+            r.Reason = SanitizeLine(raw.Reason, MaxImportReasonChars);
+            r.CustomNote = SanitizeFeedbackNote(raw.CustomNote);
+        }
+        r.AmbientOnly = raw.AmbientOnly;
+        r.Weight = double.IsNaN(raw.Weight) || double.IsInfinity(raw.Weight) ? 1.0 : Math.Clamp(raw.Weight, MinWeight, MaxWeight);
+        r.Hits = Math.Max(0, raw.Hits);
+        r.UpdatedUtc = ClampTime(raw.UpdatedUtc, nowUtc);
+        r.LastUsedUtc = raw.LastUsedUtc == default ? r.UpdatedUtc : ClampTime(raw.LastUsedUtc, nowUtc);
+        r.IsPinned = raw.IsPinned;
+        var id = SanitizeId(raw.Id);
+        r.Id = id is null || id.StartsWith("seed-", StringComparison.Ordinal) ? NewId(kind == "recipe" ? "r" : "a") : id;
+        return r;
+    }
+
+    private static DateTime ClampTime(DateTime t, DateTime nowUtc)
+    {
+        if (t == default) return nowUtc;
+        var u = t.Kind == DateTimeKind.Local ? t.ToUniversalTime() : DateTime.SpecifyKind(t, DateTimeKind.Utc);
+        return u > nowUtc ? nowUtc : u;
+    }
+
+    private static string? SanitizeId(string? id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return null;
+        var sb = new StringBuilder(Math.Min(id.Length, 48));
+        foreach (var c in id)
+        {
+            if (c is (>= 'a' and <= 'z') or (>= 'A' and <= 'Z') or (>= '0' and <= '9') or '-' or '_') sb.Append(c);
+            if (sb.Length >= 48) break;
+        }
+        return sb.Length == 0 ? null : sb.ToString();
+    }
+
+    /// <summary>1줄 정화(제어문자/개행 → 공백 · 꺾쇠·중괄호·백틱·따옴표·역슬래시 제거 · 공백 축약 · 길이 상한 · 서러게이트 보존). 비면 null.</summary>
+    internal static string? SanitizeLine(string? s, int maxChars)
+    {
+        if (string.IsNullOrWhiteSpace(s) || maxChars <= 0) return null;
+        var sb = new StringBuilder(Math.Min(s.Length, maxChars + 8));
+        var space = false;
+        foreach (var ch in s)
+        {
+            if (char.IsControl(ch) || char.IsWhiteSpace(ch) || ch is '​' or '‌' or '‍' or '⁠' or '﻿') { space = sb.Length > 0; continue; }
+            if (ch is '<' or '>' or '{' or '}' or '`' or '"' or '\\') continue;
+            if (space) { sb.Append(' '); space = false; }
+            sb.Append(ch);
+            if (sb.Length >= maxChars) break;
+        }
+        if (sb.Length > maxChars) sb.Length = maxChars;
+        if (sb.Length > 0 && char.IsHighSurrogate(sb[^1])) sb.Length--;
+        var t = sb.ToString().Trim();
+        return t.Length == 0 ? null : t;
+    }
+
+    /// <summary>같은 규칙인가 — 같은 Id(같은 종류) 또는 같은 종류·사유 + 같은 메모/앵커(대소문자 무시) + 키워드 겹침(둘 다 범용이면 일치).</summary>
+    private static bool SameRule(PlutoLearnedRule a, PlutoLearnedRule b)
+    {
+        if (a.Kind != b.Kind) return false;
+        if (string.Equals(a.Id, b.Id, StringComparison.Ordinal)) return true;
+        if (!string.Equals(a.Reason ?? "", b.Reason ?? "", StringComparison.Ordinal)) return false;
+        var sameText = a.CustomNote is not null || b.CustomNote is not null
+            ? string.Equals(a.CustomNote, b.CustomNote, StringComparison.OrdinalIgnoreCase)
+            : string.Equals(a.PromptAnchor ?? "", b.PromptAnchor ?? "", StringComparison.OrdinalIgnoreCase);
+        if (!sameText) return false;
+        if (a.Keywords.Count == 0 && b.Keywords.Count == 0) return true;
+        return Overlap(a.Keywords, b.Keywords) > 0;
+    }
+
+    private PlutoLearnedRule? FindDuplicate(PlutoLearnedRule r)
+    {
+        foreach (var x in _doc.Rules) if (x.Kind != "seed" && SameRule(x, r)) return x;
+        return null;
+    }
+
+    private static PlutoLearnedRule? FindDuplicateIn(List<PlutoLearnedRule> list, PlutoLearnedRule r)
+    {
+        foreach (var x in list) if (SameRule(x, r)) return x;
+        return null;
+    }
+
+    /// <summary>반대 종류(👍↔👎) 규칙과 같은 앵커 + 키워드 겹침 — 학습이 서로 상쇄되는 모순 규칙.</summary>
+    private bool ConflictsWithOpposite(PlutoLearnedRule r)
+    {
+        if (string.IsNullOrWhiteSpace(r.PromptAnchor)) return false;
+        foreach (var x in _doc.Rules)
+        {
+            if (x.Kind == "seed" || x.Kind == r.Kind) continue;
+            if (string.Equals(x.PromptAnchor, r.PromptAnchor, StringComparison.OrdinalIgnoreCase)
+                && ((x.Keywords.Count == 0 && r.Keywords.Count == 0) || Overlap(x.Keywords, r.Keywords) > 0)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>중복 병합 — 높은 가중치 · 큰 적중 · 최근 시각 · 📌 승격(허용 시) · 키워드/네거티브 합집합(상한) · 비어 있는 앵커만 보충.</summary>
+    private static void MergeInto(PlutoLearnedRule into, PlutoLearnedRule from, bool pin)
+    {
+        into.Weight = Math.Max(into.Weight, from.Weight);
+        into.Hits = Math.Max(into.Hits, from.Hits);
+        if (from.UpdatedUtc > into.UpdatedUtc) into.UpdatedUtc = from.UpdatedUtc;
+        if (from.LastUsedUtc > into.LastUsedUtc) into.LastUsedUtc = from.LastUsedUtc;
+        if (pin) into.IsPinned = true;
+        foreach (var k in from.Keywords)
+        {
+            if (into.Keywords.Count >= MaxRuleKeywords) break;
+            if (!into.Keywords.Contains(k)) into.Keywords.Add(k);
+        }
+        foreach (var n in from.NegativeTerms)
+        {
+            if (into.NegativeTerms.Count >= MaxImportNegatives) break;
+            if (!ContainsIgnoreCase(into.NegativeTerms, n)) into.NegativeTerms.Add(n);
+        }
+        if (string.IsNullOrWhiteSpace(into.PromptAnchor)) into.PromptAnchor = from.PromptAnchor;
     }
 
     private PlutoLearnedRule? Find(string? id)
