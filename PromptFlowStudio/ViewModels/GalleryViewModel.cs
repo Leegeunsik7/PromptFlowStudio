@@ -3,7 +3,16 @@ using PromptFlowStudio.Services.Gallery;
 
 namespace PromptFlowStudio.ViewModels;
 
-public enum GalleryFilter { All, Vertical9x16, Landscape16x9, Favorites, AiRender, Exported, Snapshots }
+public enum GalleryFilter { All, Vertical9x16, Landscape16x9, Favorites, AiRender, Exported, Snapshots, Learned }
+
+/// <summary>🧠 원본 vs 플루토 보정 프롬프트 나란히 비교(인스펙터) — 보정 없음이면 <see cref="IsRefined"/>=false · Raw==Refined.</summary>
+public sealed record GalleryPromptComparison(string RawPrompt, string RefinedPrompt, bool IsRefined, int? AppliedRuleCount, string QcLabel, bool IsLearned)
+{
+    /// <summary>적용 규칙 라벨 — <c>학습 규칙 N개 적용</c> · 기록 없음 <c>규칙 기록 없음</c>.</summary>
+    public string RuleLabel => AppliedRuleCount is int n
+        ? (n == 0 ? "학습 규칙 미적용" : "학습 규칙 " + n.ToString(System.Globalization.CultureInfo.InvariantCulture) + "개 적용")
+        : "규칙 기록 없음";
+}
 
 /// <summary>
 /// [PromptFlowStudio] 갤러리 화면 VM — 카테고리/검색 필터 · 인스펙터 선택 · Workspace 복원 핸드오프.
@@ -151,6 +160,10 @@ public sealed class GalleryViewModel
         if (string.IsNullOrWhiteSpace(mediaPath)) return false;
         SelectedFilter = GalleryFilter.All;
         SearchQuery = "";
+        // 칩 필터도 해제 — 남아 있으면 딥링크 대상이 목록에서 빠져 다음 ApplyFilter 때 선택이 풀림
+        AspectChip = GalleryAspectChip.Any;
+        ResolutionChip = GalleryResolutionChip.Any;
+        CodecChip = GalleryCodecChip.Any;
         ApplyFilter();
         if (_gallery.FindByPath(mediaPath) is not { } item)
         {
@@ -168,8 +181,13 @@ public sealed class GalleryViewModel
         var q = SearchQuery?.Trim() ?? "";
         var chips = new GallerySearchQuery(null, AspectChip, ResolutionChip, CodecChip);
         var all = _gallery.Items;
+        var learned = 0;
         foreach (var it in all)
+        {
+            if (it.IsLearned && !it.IsSample) learned++;
             if (Matches(it, SelectedFilter, q) && GalleryMediaService.MatchesSearch(it, chips)) MediaItems.Add(it);
+        }
+        LearnedCount = learned;
         if (SelectedItem is { } sel && !MediaItems.Contains(sel)) SelectedItem = null;
         Storage = _gallery.ComputeStorage();
         Raise();
@@ -229,6 +247,7 @@ public sealed class GalleryViewModel
         if (filter == GalleryFilter.AiRender && (it.IsSample || it.IsMock || it.IsExported || it.IsStill)) return false;
         if (filter == GalleryFilter.Snapshots && !it.IsStill) return false;
         if (filter == GalleryFilter.Exported && !it.IsExported) return false;
+        if (filter == GalleryFilter.Learned && (!it.IsLearned || it.IsSample)) return false;
         return GalleryMediaService.MatchesText(it, query);   // 키워드 AND · 제목/프롬프트/파일명(티커)
     }
 
@@ -386,8 +405,42 @@ public sealed class GalleryViewModel
         catch (Exception ex) { Program.Log("Gallery.Learn", ex); SetStatus("⚠ 학습 등록 실패: " + ex.Message); return false; }
         if (ruleId is null) { SetStatus("👍 학습할 키워드가 없습니다 — " + item.Title); return false; }
         var marked = _gallery.MarkLearned(item.ItemId);
-        SetStatus(marked ? "🧠 Pluto 학습 등록 완료 — " + item.Title : "🧠 학습 등록 완료(메타 표시 실패 · 파일 잠금)");
+        StatusMessage = marked ? "🧠 Pluto 학습 등록 완료 — " + item.Title : "🧠 학습 등록 완료(메타 표시 실패 · 파일 잠금)";
+        ApplyFilter();   // 👍 학습됨 칩 개수·필터 목록 즉시 동기화(Raise 포함)
         return true;
+    }
+
+    /// <summary>👍 학습됨 칩 개수(샘플 제외 · 필터 재적용마다 갱신 — 삭제/학습 직후 정확).</summary>
+    public int LearnedCount { get; private set; }
+
+    /// <summary>
+    /// 🧠 인스펙터 나란히 비교 — 원본(없으면 사용 프롬프트) vs 플루토 보정 프롬프트 + 적용 규칙 수 · QC 상태.
+    /// 샘플·스냅샷·빈 프롬프트 = null.
+    /// </summary>
+    public static GalleryPromptComparison? BuildPromptComparison(GalleryItem? item)
+    {
+        if (item is null || item.IsSample || item.IsStill || string.IsNullOrWhiteSpace(item.Prompt)) return null;
+        var refined = item.IsRefinedPrompt;
+        return new GalleryPromptComparison(
+            refined ? item.RawPrompt! : item.Prompt,
+            item.Prompt,
+            refined,
+            item.AppliedRuleCount,
+            GalleryMediaService.QcBadge(item.QcStatus) ?? "QC 기록 없음",
+            item.IsLearned);
+    }
+
+    /// <summary>
+    /// 📋 프롬프트 복사 — 클립보드 미가용·실패·예외(WebView2/STA 경합)를 격리하고 결과를 상태 문구로 안내. 성공 true.
+    /// </summary>
+    public bool CopyPromptText(PromptFlowStudio.Services.Platform.IClipboardService? clipboard, string? text, string label)
+    {
+        if (string.IsNullOrWhiteSpace(text)) { SetStatus("📋 복사할 " + label + "가 비어 있습니다"); return false; }
+        bool ok;
+        try { ok = clipboard?.SetText(text) ?? false; }
+        catch (Exception ex) { Program.Log("Gallery.Copy", ex); ok = false; }
+        SetStatus(ok ? "📋 " + label + " 복사됨" : "⚠ " + label + " 복사 실패 — 클립보드를 다른 앱이 사용 중일 수 있습니다");
+        return ok;
     }
 
     private int _cleanupBusy;

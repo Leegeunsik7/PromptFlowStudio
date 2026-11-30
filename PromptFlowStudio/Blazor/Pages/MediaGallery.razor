@@ -49,6 +49,7 @@
                 <button class="ga-tab @(Vm.SelectedFilter == GalleryFilter.AiRender ? "on" : null)" @onclick="() => Vm.SetFilter(GalleryFilter.AiRender)">🎬 AI Render</button>
                 <button class="ga-tab @(Vm.SelectedFilter == GalleryFilter.Snapshots ? "on" : null)" @onclick="() => Vm.SetFilter(GalleryFilter.Snapshots)" title="MediaRoot/_stills 캡처 PNG">🖼️ 스냅샷</button>
                 <button class="ga-tab @(Vm.SelectedFilter == GalleryFilter.Exported ? "on" : null)" @onclick="() => Vm.SetFilter(GalleryFilter.Exported)">📦 내보냄</button>
+                <button class="ga-tab @(Vm.SelectedFilter == GalleryFilter.Learned ? "on" : null)" data-gallery-filter-learned="1" @onclick="() => Vm.SetFilter(GalleryFilter.Learned)" title="Pluto 학습 메모리에 등록된 클립만 보기">👍 학습됨 <span class="ga-tab-n">@(Vm.LearnedCount.ToString(CultureInfo.InvariantCulture))</span></button>
             </div>
             <input class="gl-search" value="@Vm.SearchQuery" @oninput="OnArchiveSearch" placeholder="🔎 프롬프트(영/한)·티커·파일명 검색…" />
             <button class="gl-btn ghost" @onclick="RefreshArchive" title="아카이브 새로고침">⟳</button>
@@ -235,8 +236,26 @@
                         }
                     </div>
                     <div class="ga-it">@si.Title</div>
-                    <div class="ga-k">사용된 프롬프트 <button class="ga-copy" @onclick="() => CopyPrompt(si)" title="프롬프트 복사">📋</button></div>
-                    <textarea class="ga-prompt" readonly value="@si.Prompt"></textarea>
+                    @if (GalleryViewModel.BuildPromptComparison(si) is { IsRefined: true } cmp)
+                    {
+                        @* 🧠 원본 vs 플루토 보정 프롬프트 나란히 비교 + 적용 규칙 수 · QC *@
+                        <div class="ga-diff" data-gallery-prompt-diff="1">
+                            <div class="ga-diff-col">
+                                <div class="ga-k">원본 프롬프트 <button class="ga-copy" data-gallery-copy="raw" @onclick="() => CopyText(cmp.RawPrompt, RawLabel)" title="원본 프롬프트 복사">📋</button></div>
+                                <textarea class="ga-prompt raw" readonly value="@cmp.RawPrompt"></textarea>
+                            </div>
+                            <div class="ga-diff-col">
+                                <div class="ga-k">플루토 보정 프롬프트 <button class="ga-copy" data-gallery-copy="refined" @onclick="() => CopyText(cmp.RefinedPrompt, RefinedLabel)" title="보정 프롬프트 복사">📋</button></div>
+                                <textarea class="ga-prompt" readonly value="@cmp.RefinedPrompt"></textarea>
+                            </div>
+                        </div>
+                        <div class="ga-diff-meta"><span class="ga-mb ref">🧠 @cmp.RuleLabel</span><span class="ga-mb" title="@si.QcDiagnosis">@cmp.QcLabel</span>@if (cmp.IsLearned) { <span class="ga-mb">👍 학습됨</span> }</div>
+                    }
+                    else
+                    {
+                        <div class="ga-k">사용된 프롬프트 <button class="ga-copy" @onclick="() => CopyText(si.Prompt, UsedLabel)" title="프롬프트 복사">📋</button></div>
+                        <textarea class="ga-prompt" readonly value="@si.Prompt"></textarea>
+                    }
                     @if (si.ReferenceImagePath is { } refPath)
                     {
                         <div class="ga-k">I2V 참조 이미지</div>
@@ -253,11 +272,6 @@
                             <span>QC</span><b title="@si.QcDiagnosis">@(PromptFlowStudio.Services.Gallery.GalleryMediaService.QcBadge(si.QcStatus) ?? "기록 없음")</b>
                         }
                     </div>
-                    @if (si.IsRefinedPrompt)
-                    {
-                        <div class="ga-k">보정 전 원문</div>
-                        <textarea class="ga-prompt raw" readonly value="@si.RawPrompt"></textarea>
-                    }
                     <div class="ga-acts">
                         <button class="gl-btn up" @onclick="() => Vm.RestoreToWorkspace(si)">✨ 이 프롬프트로 작업실 복원 →</button>
                         @if (si.IsVideo && !si.IsSample)
@@ -603,6 +617,12 @@
     .ga-learn { margin-left: auto; border: 1px solid var(--line); background: var(--card); border-radius: 7px; padding: 0 5px; font-size: 11px; line-height: 18px; cursor: pointer; }
     .ga-learn.on, .ga-learn:disabled { cursor: default; opacity: .7; }
     .ga-prompt.raw { opacity: .75; min-height: 48px; }
+    .ga-tab-n { font: 700 10px var(--mono); opacity: .75; margin-left: 2px; }
+    .ga-diff { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .ga-diff-col { min-width: 0; display: flex; flex-direction: column; }
+    .ga-diff-col .ga-prompt { flex: 1; min-height: 96px; }
+    .ga-diff-meta { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0 2px; }
+    @@media (max-width: 720px) { .ga-diff { grid-template-columns: 1fr; } }
     .ga-insp { border: 1px solid var(--line); border-radius: 12px; background: var(--card-2); padding: 12px; display: flex; flex-direction: column; gap: 8px; }
     .ga-prev { background: #000; border-radius: 8px; overflow: hidden; display: grid; place-items: center; max-height: 260px; }
     .ga-prev img, .ga-prev video { max-width: 100%; max-height: 260px; display: block; }
@@ -770,7 +790,10 @@
 
     private void CancelCleanup() { Vm.CancelPendingCleanup(); _releaseId = null; }
 
-    private void CopyPrompt(GalleryItem g) => Clipboard.SetText(g.Prompt);
+    private const string RawLabel = "원본 프롬프트";
+    private const string RefinedLabel = "보정 프롬프트";
+    private const string UsedLabel = "프롬프트";
+    private void CopyText(string? text, string label) => Vm.CopyPromptText(Clipboard, text, label);
 
     /// <summary>🖼️ 스냅샷 → Windows 바탕화면(SystemParametersInfo) 즉시 적용.</summary>
     private void ApplyWallpaper(GalleryItem g)

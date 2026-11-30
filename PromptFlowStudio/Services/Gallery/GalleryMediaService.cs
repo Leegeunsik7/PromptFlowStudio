@@ -70,6 +70,8 @@ public sealed class GalleryItem
     public string? QcDiagnosis { get; init; }
     /// <summary>👍 Pluto 학습 등록됨(메타 <c>plutoLearned:true</c>) — 중복 학습 방지.</summary>
     public bool IsLearned { get; internal set; }
+    /// <summary>🧠 렌더 시 적용된 Pluto 학습 규칙 수(메타 <c>metadata["pluto.learnedRules"]</c>) — 기록 없음 null.</summary>
+    public int? AppliedRuleCount { get; init; }
     public bool IsVideo => !IsImagePath(FilePath);
     /// <summary>🖼️ <c>_stills/</c> 폴더 PNG 스냅샷.</summary>
     public bool IsStill { get; init; }
@@ -103,6 +105,8 @@ public sealed class GalleryMediaService
     public const string MetaKeyQcSelfHealed = "QcSelfHealed";
     public const string MetaKeyQcDegraded = "QcDegraded";
     public const string MetaKeyQcDiagnosis = "QcDiagnosis";
+    /// <summary>Pluto 적용 규칙 수 — <c>PlutoStudioGuidance.MetaLearnedRules</c> 와 동일 값.</summary>
+    public const string MetaKeyPlutoLearnedRules = "pluto.learnedRules";
     private const int MaxItems = 500;
     private static readonly string[] MediaExtensions = { ".mp4", ".webm", ".mov", ".png", ".jpg", ".jpeg", ".webp" };
 
@@ -708,6 +712,7 @@ public sealed class GalleryMediaService
             bool isMock = HasTestSrc(title), isFav = false, isExported = false, learned = false;
             string? rawPrompt = null, model = null, engine = null, qcDiag = null;
             var qc = GalleryQcStatus.None;
+            int? ruleCount = null;
 
             var metaPath = MetaPathFor(file);
             if (File.Exists(metaPath))
@@ -739,6 +744,7 @@ public sealed class GalleryMediaService
                         {
                             model ??= Str(md, MetaKeyWanFamily) is { Length: > 0 } wf ? wf : null;
                             rawPrompt ??= Str(md, MetaKeyRawPrompt) is { Length: > 0 } mr ? mr : Str(md, MetaKeyQcRawPrompt) is { Length: > 0 } qr ? qr : null;
+                            if (int.TryParse(Str(md, MetaKeyPlutoLearnedRules), NumberStyles.None, CultureInfo.InvariantCulture, out var rc)) ruleCount = rc;
                             qcDiag = Str(md, MetaKeyQcDegraded) is { Length: > 0 } dg ? dg : null;
                             if (qcDiag is not null) qc = GalleryQcStatus.Degraded;
                             else if (Str(md, MetaKeyQcSelfHealed) == "true") { qc = GalleryQcStatus.SelfHealed; qcDiag = Str(md, MetaKeyQcDiagnosis) is { Length: > 0 } dq ? dq : null; }
@@ -784,6 +790,7 @@ public sealed class GalleryMediaService
                 QcStatus = qc,
                 QcDiagnosis = qcDiag,
                 IsLearned = learned,
+                AppliedRuleCount = ruleCount,
             };
         }
         catch (Exception ex) { Program.Log("GalleryMedia.Item", ex); return null; }

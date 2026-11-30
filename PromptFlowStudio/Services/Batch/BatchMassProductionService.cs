@@ -20,6 +20,10 @@ public sealed class BatchRenderJob
     /// <summary>렌더 진행률 0~100 — <see cref="PromptFlowStudio.Services.Render.RenderQueueService"/> 워커가 갱신.</summary>
     public int ProgressPercent { get; set; }
     public DateTimeOffset? CompletedAt { get; set; }
+    /// <summary>⏱️ 이번 실행의 렌더 시작 시각(UTC · Processing 전이 시 기록 · 재적재 시 초기화) — 경과/남은 시간 표시.</summary>
+    public DateTimeOffset? StartedAtUtc { get; set; }
+    /// <summary>🔁 사용자 재시도 횟수(↺ 재시도 · 🎲 새 시드 · 재생성) — 자동 OOM/QC 재시도(<see cref="RetryCount"/>)와 별개로 누적.</summary>
+    public int UserRetryCount { get; set; }
     /// <summary>렌더 출력 미디어 경로(선택) — 지정 시 완료 시점에 옆에 <c>.meta.json</c> 기록(갤러리 복원용).</summary>
     public string? OutputPath { get; init; }
     /// <summary>실행 엔진 종류(ComfyUI · Cloud · Mock) — 디스패치 시 기록.</summary>

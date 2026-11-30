@@ -142,4 +142,63 @@ public sealed partial class RenderQueueService
         return "⏱️ ETA: ~" + (secs / 60).ToString("00", CultureInfo.InvariantCulture) + ":" + (secs % 60).ToString("00", CultureInfo.InvariantCulture)
             + " (Est. " + kst.ToString("HH:mm:ss", CultureInfo.InvariantCulture) + " KST)";
     }
+
+    /// <summary>진행률 기반 외삽을 신뢰하기 시작하는 최소 진행률(%) — 그 미만은 롤링 평균 폴백 우선.</summary>
+    public const int JobEtaMinProgress = 5;
+
+    /// <summary>⏱️ 진행 중 작업의 경과 시간(시작 기록 없음/비진행 = null · 시계 역행은 0).</summary>
+    public static TimeSpan? JobElapsed(BatchRenderJob? job, DateTimeOffset nowUtc)
+    {
+        if (job is null || job.Status != BatchJobStatus.Processing || job.StartedAtUtc is not { } s) return null;
+        var e = nowUtc - s;
+        return e < TimeSpan.Zero ? TimeSpan.Zero : e;
+    }
+
+    /// <summary>
+    /// ⏱️ 작업별 남은 시간 — 진행률 ≥ <see cref="JobEtaMinProgress"/>% 이면 경과×(100−p)/p 외삽,
+    /// 그 미만은 롤링 평균(<paramref name="baselineSecPerJob"/>×가중치 − 경과) 폴백, 둘 다 불가하면 진행률 &gt; 0 일 때만 외삽. 산출 불가 = null.
+    /// </summary>
+    public static TimeSpan? EstimateJobRemaining(BatchRenderJob? job, DateTimeOffset nowUtc, double? baselineSecPerJob)
+    {
+        if (JobElapsed(job, nowUtc) is not { } elapsed) return null;
+        var p = Math.Clamp(job!.ProgressPercent, 0, 100);
+        if (p >= 100) return TimeSpan.Zero;
+        if (p >= JobEtaMinProgress) return TimeSpan.FromSeconds(elapsed.TotalSeconds * (100 - p) / p);
+        if (baselineSecPerJob is double b && b > 0 && double.IsFinite(b))
+        {
+            var rem = b * JobWeight(job) - elapsed.TotalSeconds;
+            return TimeSpan.FromSeconds(Math.Max(0, rem));
+        }
+        return p > 0 ? TimeSpan.FromSeconds(elapsed.TotalSeconds * (100 - p) / p) : null;
+    }
+
+    /// <summary>경과 라벨 — <c>경과 m:ss</c>(1시간 이상 <c>경과 h:mm:ss</c>).</summary>
+    public static string FormatJobElapsed(TimeSpan elapsed)
+    {
+        var secs = (long)Math.Max(0, Math.Floor(elapsed.TotalSeconds));
+        var h = secs / 3600;
+        var m = secs / 60 % 60;
+        var s = secs % 60;
+        return h > 0
+            ? "경과 " + h.ToString(CultureInfo.InvariantCulture) + ":" + m.ToString("00", CultureInfo.InvariantCulture) + ":" + s.ToString("00", CultureInfo.InvariantCulture)
+            : "경과 " + m.ToString(CultureInfo.InvariantCulture) + ":" + s.ToString("00", CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>남은 시간 라벨 — <c>남은 시간 약 N초</c> / <c>남은 시간 약 M분 S초</c> / 1초 미만 <c>곧 완료</c>(null = 산출 불가).</summary>
+    public static string? FormatJobRemaining(TimeSpan? remaining)
+    {
+        if (remaining is not { } r) return null;
+        var secs = (long)Math.Ceiling(Math.Max(0, r.TotalSeconds));
+        if (secs <= 0) return "곧 완료";
+        if (secs < 60) return "남은 시간 약 " + secs.ToString(CultureInfo.InvariantCulture) + "초";
+        var m = secs / 60;
+        var s = secs % 60;
+        return s == 0
+            ? "남은 시간 약 " + m.ToString(CultureInfo.InvariantCulture) + "분"
+            : "남은 시간 약 " + m.ToString(CultureInfo.InvariantCulture) + "분 " + s.ToString(CultureInfo.InvariantCulture) + "초";
+    }
+
+    /// <summary>🔁 재시도 배지 — 사용자 재시도 0회 = null, 그 외 <c>재시도 N회</c>.</summary>
+    public static string? FormatRetryBadge(int userRetryCount)
+        => userRetryCount <= 0 ? null : "재시도 " + userRetryCount.ToString(CultureInfo.InvariantCulture) + "회";
 }

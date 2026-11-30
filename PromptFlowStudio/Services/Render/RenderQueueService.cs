@@ -180,6 +180,7 @@ public sealed partial class RenderQueueService : IRenderQueueService
             job.Status = BatchJobStatus.Queued;
             job.ProgressPercent = 0;
             job.CompletedAt = null;
+            job.UserRetryCount++;
             ResetRunInfo(job);
         }
         Raise();
@@ -229,6 +230,7 @@ public sealed partial class RenderQueueService : IRenderQueueService
             job.ProgressPercent = 0;
             job.CompletedAt = null;
             job.RetryCount = 0;
+            job.UserRetryCount++;
             ResetRunInfo(job);
             if (stabilize)
             {
@@ -341,6 +343,7 @@ public sealed partial class RenderQueueService : IRenderQueueService
                 job.Status = BatchJobStatus.Processing;
                 job.ProgressPercent = 0;
                 ResetRunInfo(job);
+                job.StartedAtUtc = EtaClock().ToUniversalTime();   // ⏱️ 작업별 경과/남은 시간 기준점
                 jobCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 _activeJob = job;
                 _activeCts = jobCts;
@@ -767,6 +770,7 @@ public sealed partial class RenderQueueService : IRenderQueueService
         job.UserCancelRequested = false;
         job.IsQuarantined = false;
         job.QuarantineReason = null;
+        job.StartedAtUtc = null;
     }
 
     /// <summary>🧯 예외 → 격리 사유 분류(대소문자 무시 부분 일치 · 할당 최소화).</summary>

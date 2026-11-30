@@ -79,6 +79,30 @@ public sealed class RenderQueueViewModel : IDisposable
         EtaLabel = PromptFlowStudio.Services.Render.RenderQueueService.FormatEta(r, a);
     }
 
+    /// <summary>작업별 경과/남은 시간 기준 시계(UTC · 테스트 주입).</summary>
+    public Func<DateTimeOffset> NowUtc { get; set; } = static () => DateTimeOffset.UtcNow;
+
+    /// <summary>⏱️ 진행 중 작업 경과 라벨(<c>경과 m:ss</c>) — 비진행/시작 기록 없음 = null.</summary>
+    public string? ElapsedLabel(BatchRenderJob? job)
+        => RenderQueueService.JobElapsed(job, NowUtc()) is { } e ? RenderQueueService.FormatJobElapsed(e) : null;
+
+    /// <summary>⏱️ 진행 중 작업 남은 시간 라벨(<c>남은 시간 약 N초</c>) — 산출 불가 = null. 서비스 예외 격리.</summary>
+    public string? RemainingLabel(BatchRenderJob? job)
+    {
+        if (job is null || job.Status != BatchJobStatus.Processing) return null;
+        double? baseline;
+        try { baseline = _queue.BaselineSecondsPerJob; }
+        catch (Exception ex) { Program.Log("RenderQueueVm.JobEta", ex); baseline = null; }
+        return RenderQueueService.FormatJobRemaining(RenderQueueService.EstimateJobRemaining(job, NowUtc(), baseline));
+    }
+
+    /// <summary>🔁 재시도 배지(<c>재시도 N회</c>) — 사용자 재시도 없음 = null.</summary>
+    public static string? RetryBadge(BatchRenderJob? job)
+        => job is null ? null : RenderQueueService.FormatRetryBadge(job.UserRetryCount);
+
+    /// <summary>1초 라이브 틱이 필요한지(진행 중 작업 존재 — 경과 타이머 갱신 대상).</summary>
+    public bool NeedsLiveTick => ActiveJob is { Status: BatchJobStatus.Processing };
+
     public void TogglePause() { if (_queue.IsPaused) _queue.ResumeQueue(); else _queue.PauseQueue(); }
     public void ClearCompleted() => _queue.ClearCompleted();
     public void Cancel(Guid jobId) => _queue.CancelJob(jobId);
@@ -164,6 +188,7 @@ public sealed class RenderQueueViewModel : IDisposable
             order.Add(snap[i].JobId);
             order.Add((int)snap[i].Status);
             order.Add(snap[i].Seed);
+            order.Add(snap[i].UserRetryCount);   // ↺ 재시도 배지 갱신
             switch (snap[i].Status)
             {
                 case BatchJobStatus.Pending or BatchJobStatus.Queued: pending++; break;

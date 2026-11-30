@@ -295,6 +295,203 @@ public class GalleryQueueRefinementTests : IDisposable
         Assert.False(File.Exists(poster));
     }
 
+    // ── Step 2.4 — 👍 학습됨 필터 · 원본/보정 나란히 비교 · 큐 경과/ETA · 재시도 배지 ──
+
+    [Fact]
+    public void LearnedFilter_ShowsOnlyLearned_AndCountTracksLearnAndDelete()
+    {
+        WriteClip("l1.mp4", Bytes(4096, 11), new { prompt = Prompt, plutoLearned = true });
+        WriteClip("l2.mp4", Bytes(4096, 12), new { prompt = Prompt + " at dusk", engine = "ComfyUI" });
+        WriteClip("l3.mp4", Bytes(4096, 13), new { prompt = "plain" });
+        var mem = new PlutoVideoLearningMemoryService(Path.Combine(_dir, "_mem", PlutoVideoLearningMemoryService.FileName));
+        var g = new GalleryMediaService();
+        var vm = new GalleryViewModel(g);
+        vm.Refresh(_dir);
+        Assert.Equal(1, vm.LearnedCount);
+
+        vm.SetFilter(GalleryFilter.Learned);
+        Assert.Equal(new[] { "l1" }, vm.MediaItems.Select(i => i.Title).ToArray());
+
+        // 학습 등록 직후 필터 목록 · 칩 개수 즉시 동기화(자율 발견: 재적용 누락)
+        Assert.True(vm.LearnFromItem(g.Items.Single(i => i.Title == "l2"), mem));
+        Assert.Equal(2, vm.LearnedCount);
+        Assert.Equal(2, vm.MediaItems.Count);
+
+        Assert.True(vm.Delete(g.Items.Single(i => i.Title == "l1")));
+        Assert.Equal(1, vm.LearnedCount);
+        Assert.Equal(new[] { "l2" }, vm.MediaItems.Select(i => i.Title).ToArray());
+    }
+
+    [Fact]
+    public void PromptComparison_ExposesRawRefinedRuleCountAndQc()
+    {
+        WriteClip("cmp.mp4", Bytes(4096, 21), new
+        {
+            prompt = Prompt + ", warm golden hour",
+            rawPrompt = "dog on beach",
+            plutoLearned = true,
+            metadata = new Dictionary<string, string> { [GalleryMediaService.MetaKeyPlutoLearnedRules] = "3", [GalleryMediaService.MetaKeyQcSelfHealed] = "true" },
+        });
+        var g = new GalleryMediaService();
+        g.ScanGalleryItems(_dir);
+        var it = g.Items.Single(i => i.Title == "cmp");
+
+        var c = GalleryViewModel.BuildPromptComparison(it);
+        Assert.NotNull(c);
+        Assert.True(c!.IsRefined);
+        Assert.Equal("dog on beach", c.RawPrompt);
+        Assert.Equal(Prompt + ", warm golden hour", c.RefinedPrompt);
+        Assert.Equal(3, c.AppliedRuleCount);
+        Assert.Equal("학습 규칙 3개 적용", c.RuleLabel);
+        Assert.Equal(GalleryMediaService.QcBadge(GalleryQcStatus.SelfHealed), c.QcLabel);
+        Assert.True(c.IsLearned);
+        Assert.Equal(GalleryMediaService.MetaKeyPlutoLearnedRules, PlutoStudioGuidance.MetaLearnedRules);   // 키 동기화 잠금
+    }
+
+    [Fact]
+    public void PromptComparison_UnrefinedFallsBack_AndNullForSamplesOrEmpty()
+    {
+        WriteClip("raw.mp4", Bytes(4096, 22), new { prompt = "as typed" });
+        var g = new GalleryMediaService();
+        g.ScanGalleryItems(_dir);
+        var c = GalleryViewModel.BuildPromptComparison(g.Items.Single(i => i.Title == "raw"));
+        Assert.NotNull(c);
+        Assert.False(c!.IsRefined);
+        Assert.Equal(c.RawPrompt, c.RefinedPrompt);
+        Assert.Null(c.AppliedRuleCount);
+        Assert.Equal("규칙 기록 없음", c.RuleLabel);
+        Assert.Equal("QC 기록 없음", c.QcLabel);
+        Assert.Null(GalleryViewModel.BuildPromptComparison(null));
+        Assert.Null(GalleryViewModel.BuildPromptComparison(new GalleryItem { Title = "s", FilePath = "s.mp4", Prompt = "x", IsSample = true }));
+        Assert.Null(GalleryViewModel.BuildPromptComparison(new GalleryItem { Title = "e", FilePath = "e.mp4", Prompt = "  " }));
+    }
+
+    private sealed class FakeClipboard(Func<string?, bool> impl) : PromptFlowStudio.Services.Platform.IClipboardService
+    {
+        public string? Last;
+        public bool SetText(string? text) { Last = text; return impl(text); }
+    }
+
+    [Fact]
+    public void CopyPromptText_ReportsOutcome_AndIsolatesClipboardExceptions()
+    {
+        var vm = new GalleryViewModel(new GalleryMediaService());
+        var ok = new FakeClipboard(_ => true);
+        Assert.True(vm.CopyPromptText(ok, "raw text", "원본 프롬프트"));
+        Assert.Equal("raw text", ok.Last);
+        Assert.Equal("📋 원본 프롬프트 복사됨", vm.StatusMessage);
+
+        var throws = new FakeClipboard(_ => throw new System.Runtime.InteropServices.ExternalException("clipboard busy"));
+        Assert.False(vm.CopyPromptText(throws, "x", "보정 프롬프트"));   // 예외가 UI 로 전파되지 않음
+        Assert.StartsWith("⚠ 보정 프롬프트 복사 실패", vm.StatusMessage, StringComparison.Ordinal);
+
+        Assert.False(vm.CopyPromptText(null, "x", "프롬프트"));
+        Assert.False(vm.CopyPromptText(ok, "  ", "프롬프트"));
+    }
+
+    [Fact]
+    public void FocusByPath_ClearsChipFilters_SoDeepLinkedItemStaysSelected()
+    {
+        var clip = WriteClip("focus.mp4", Bytes(4096, 31), new { prompt = "x", resolution = "1280x720" });
+        var g = new GalleryMediaService();
+        var vm = new GalleryViewModel(g);
+        vm.Refresh(_dir);
+        vm.SetAspectChip(GalleryAspectChip.V9x16);   // 가로 클립을 걸러내는 칩
+        Assert.DoesNotContain(vm.MediaItems, i => i.Title == "focus");
+
+        Assert.True(vm.FocusByPath(clip));
+        Assert.Equal(GalleryAspectChip.Any, vm.AspectChip);
+        Assert.Contains(vm.MediaItems, i => i.Title == "focus");
+        vm.ApplyFilter();
+        Assert.Equal("focus", vm.SelectedItem?.Title);   // 재적용 후에도 선택 유지
+    }
+
+    [Fact]
+    public void QueueJobEta_ElapsedAndRemaining_FromProgressOrBaseline()
+    {
+        var start = new DateTimeOffset(2026, 11, 30, 0, 0, 0, TimeSpan.Zero);
+        var job = new BatchRenderJob { Prompt = "a", Resolution = "1920x1080", Status = BatchJobStatus.Processing, StartedAtUtc = start, ProgressPercent = 25 };
+        var now = start.AddSeconds(30);
+
+        Assert.Equal(TimeSpan.FromSeconds(30), RenderQueueService.JobElapsed(job, now));
+        Assert.Equal(TimeSpan.FromSeconds(90), RenderQueueService.EstimateJobRemaining(job, now, null));   // 30s × 75/25
+        job.ProgressPercent = 0;
+        Assert.Equal(TimeSpan.FromSeconds(70), RenderQueueService.EstimateJobRemaining(job, now, 100));    // 기준 100s × 1080p 가중 1.0 − 30s
+        Assert.Null(RenderQueueService.EstimateJobRemaining(job, now, null));
+        Assert.Equal(TimeSpan.Zero, RenderQueueService.EstimateJobRemaining(job, start.AddSeconds(500), 100));
+        Assert.Equal(TimeSpan.Zero, RenderQueueService.JobElapsed(job, start.AddSeconds(-5)));            // 시계 역행
+
+        job.Status = BatchJobStatus.Completed;
+        Assert.Null(RenderQueueService.JobElapsed(job, now));
+        Assert.Null(RenderQueueService.JobElapsed(new BatchRenderJob { Status = BatchJobStatus.Processing }, now));
+    }
+
+    [Fact]
+    public void QueueBadgeFormatting_ElapsedRemainingRetry()
+    {
+        Assert.Equal("경과 0:42", RenderQueueService.FormatJobElapsed(TimeSpan.FromSeconds(42.9)));
+        Assert.Equal("경과 2:05", RenderQueueService.FormatJobElapsed(TimeSpan.FromSeconds(125)));
+        Assert.Equal("경과 1:02:03", RenderQueueService.FormatJobElapsed(TimeSpan.FromSeconds(3723)));
+        Assert.Equal("남은 시간 약 42초", RenderQueueService.FormatJobRemaining(TimeSpan.FromSeconds(41.2)));
+        Assert.Equal("남은 시간 약 3분 5초", RenderQueueService.FormatJobRemaining(TimeSpan.FromSeconds(185)));
+        Assert.Equal("남은 시간 약 2분", RenderQueueService.FormatJobRemaining(TimeSpan.FromSeconds(120)));
+        Assert.Equal("곧 완료", RenderQueueService.FormatJobRemaining(TimeSpan.Zero));
+        Assert.Null(RenderQueueService.FormatJobRemaining(null));
+        Assert.Null(RenderQueueService.FormatRetryBadge(0));
+        Assert.Equal("재시도 2회", RenderQueueService.FormatRetryBadge(2));
+    }
+
+    [Fact]
+    public async Task Queue_StampsStartedAt_CountsUserRetries_AndVmExposesLabels()
+    {
+        var clock = new DateTimeOffset(2026, 11, 30, 9, 0, 0, TimeSpan.FromHours(9));
+        using var q = new RenderQueueService(TimeSpan.Zero, autoStart: false) { EtaClock = () => clock };
+        var job = new BatchRenderJob { Prompt = Prompt, Seed = 5 };
+        q.Enqueue(new[] { job });
+        Assert.Null(job.StartedAtUtc);
+
+        await q.ProcessQueueAsync(CancellationToken.None);
+        Assert.Equal(BatchJobStatus.Completed, job.Status);
+        Assert.Equal(clock.ToUniversalTime(), job.StartedAtUtc);
+        Assert.Equal(0, job.UserRetryCount);
+
+        Assert.True(q.RetryFresh(job.JobId, 6, stabilize: true));     // 🎲
+        Assert.Null(job.StartedAtUtc);                                  // 재적재 → 시작 시각 초기화
+        job.Status = BatchJobStatus.Failed;
+        Assert.True(q.RetryJob(job.JobId));                             // ↺
+        Assert.Equal(2, job.UserRetryCount);
+        Assert.Equal("재시도 2회", RenderQueueViewModel.RetryBadge(job));
+
+        using var vm = new RenderQueueViewModel(q, TimeSpan.Zero) { NowUtc = () => clock.ToUniversalTime().AddSeconds(20) };
+        var live = new BatchRenderJob { Prompt = "b", Status = BatchJobStatus.Processing, StartedAtUtc = clock.ToUniversalTime(), ProgressPercent = 50 };
+        Assert.Equal("경과 0:20", vm.ElapsedLabel(live));
+        Assert.Equal("남은 시간 약 20초", vm.RemainingLabel(live));
+        Assert.Null(vm.ElapsedLabel(job));                              // 대기 작업은 타이머 없음
+        Assert.Null(vm.RemainingLabel(job));
+    }
+
+    [Fact]
+    public void Pages_WireLearnedChip_PromptDiff_QueueEta_AndLiveTickDisposal()
+    {
+        var root = RepoRoot();
+        var gal = File.ReadAllText(Path.Combine(root, "PromptFlowStudio", "Blazor", "Pages", "MediaGallery.razor"));
+        Assert.Contains("data-gallery-filter-learned=\"1\"", gal, StringComparison.Ordinal);
+        Assert.Contains("Vm.SetFilter(GalleryFilter.Learned)", gal, StringComparison.Ordinal);
+        Assert.Contains("data-gallery-prompt-diff=\"1\"", gal, StringComparison.Ordinal);
+        Assert.Contains("data-gallery-copy=\"raw\"", gal, StringComparison.Ordinal);
+        Assert.Contains("data-gallery-copy=\"refined\"", gal, StringComparison.Ordinal);
+        Assert.Contains("Vm.CopyPromptText(Clipboard,", gal, StringComparison.Ordinal);
+        Assert.DoesNotContain("=> Clipboard.SetText(", gal, StringComparison.Ordinal);   // 결과 무시 복사 금지
+
+        var queue = File.ReadAllText(Path.Combine(root, "PromptFlowStudio", "Blazor", "Pages", "RenderQueue.razor"));
+        Assert.Contains("data-queue-job-eta=\"1\"", queue, StringComparison.Ordinal);
+        Assert.Contains("data-queue-retry-count=", queue, StringComparison.Ordinal);
+        var dispose = queue.IndexOf("public void Dispose()", StringComparison.Ordinal);
+        Assert.True(dispose > 0);
+        Assert.True(queue.IndexOf("_liveTick?.Dispose();", dispose, StringComparison.Ordinal) > dispose);
+        Assert.Contains("if (_disposed || !Vm.NeedsLiveTick) return;", queue, StringComparison.Ordinal);
+    }
+
     // ── UI 결선 · 불변식 ──
 
     [Fact]

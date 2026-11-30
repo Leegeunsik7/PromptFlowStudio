@@ -24,6 +24,8 @@ public interface IRenderQueueService : IDisposable
     TimeSpan? EstimatedRemainingTime => null;
     /// <summary>⏱️ 예상 완료 시각(산출 불가 = null).</summary>
     DateTimeOffset? EstimatedCompletionTime => null;
+    /// <summary>⏱️ 롤링 평균 기준 초/작업(1080p60 환산 · 표본 없음 = null) — 작업별 남은 시간 폴백.</summary>
+    double? BaselineSecondsPerJob => null;
 
     /// <summary>큐/작업 상태 변경 알림 — 워커 스레드에서 발생할 수 있음.</summary>
     event Action? OnChange;
