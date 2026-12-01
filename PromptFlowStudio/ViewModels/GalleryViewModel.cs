@@ -273,6 +273,37 @@ public sealed class GalleryViewModel
         RestoreRequested?.Invoke();
     }
 
+    /// <summary>
+    /// 🧬 이 스타일로 새로 만들기 — 클립의 프롬프트 · 화면비 · 모델 계열 · 학습 스타일 단서를 읽기 전용으로 추출해 작업실로 1회 핸드오프.
+    ///   <paramref name="keepSeed"/>=false 면 시드 랜덤. 샘플·스냅샷·프롬프트 없음은 false(원본 클립/메타 불변).
+    /// </summary>
+    public bool CloneStyleToWorkspace(GalleryItem item, bool keepSeed = false)
+    {
+        if (item is null) return false;
+        if (item.IsSample || item.IsStill) { SetStatus("🧬 스타일 복제는 실제 렌더 클립만 가능합니다"); return false; }
+        return CloneStyleCore(item.FilePath, item, keepSeed);
+    }
+
+    /// <summary>🧬 경로 기반(최근 미디어 그리드 · 라이트박스) — 스캔 항목이 있으면 보충 정보로 사용, 없으면 사이드카/파일명만.</summary>
+    public bool CloneStyleFromPath(string? mediaPath, bool keepSeed = false)
+    {
+        if (string.IsNullOrWhiteSpace(mediaPath)) return false;
+        return CloneStyleCore(mediaPath, _gallery.FindByPath(mediaPath), keepSeed);
+    }
+
+    private bool CloneStyleCore(string mediaPath, GalleryItem? item, bool keepSeed)
+    {
+        WorkspaceRehydration.StyleClonePayload? payload;
+        try { payload = WorkspaceRehydration.LoadStyleClone(mediaPath, item, keepSeed, _gallery.ClockMs()); }
+        catch (Exception ex) { Program.Log("Gallery.CloneStyle", ex); payload = null; }
+        if (payload is null) { SetStatus("🧬 프롬프트 메타가 없어 스타일을 복제할 수 없습니다 — " + Path.GetFileName(mediaPath)); return false; }
+        _gallery.QueueStyleClone(payload);
+        StatusMessage = "🧬 스타일 복제 → 작업실 — " + payload.SourceTitle;
+        Raise();
+        RestoreRequested?.Invoke();
+        return true;
+    }
+
     /// <summary>⭐ 즐겨찾기 토글 — 메타 저장 후 필터 재적용(즐겨찾기 탭에서 해제 시 즉시 제외).</summary>
     public bool ToggleFavorite(GalleryItem item)
     {

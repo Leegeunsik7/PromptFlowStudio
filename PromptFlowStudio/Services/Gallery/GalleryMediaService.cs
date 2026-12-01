@@ -308,8 +308,8 @@ public sealed class GalleryMediaService
     public GalleryRestoreContext PackageRestoreContext(GalleryItem item)
     {
         ArgumentNullException.ThrowIfNull(item);
-        var (w, h) = ParseResolution(item.Resolution) ?? (1280, 720);
-        var size = w.ToString(CultureInfo.InvariantCulture) + "*" + h.ToString(CultureInfo.InvariantCulture);
+        // 작업실 사이즈 셀렉터는 3종(가로/세로/정사각)만 받는다 — 1920x1080 · 832x480 등은 비율 기준으로 정규화(그대로 넘기면 Workspace 가 무시해 화면비가 유실됨)
+        var size = WorkspaceRehydration.ResolveWorkspaceSize(item.Resolution, null);
         var reference = string.IsNullOrWhiteSpace(item.ReferenceImagePath) ? null : item.ReferenceImagePath;
         return new GalleryRestoreContext(item.ItemId, item.Title, item.Prompt ?? "", item.Seed, item.Resolution, size, reference);
     }
@@ -333,8 +333,54 @@ public sealed class GalleryMediaService
         return null;
     }
 
-    public void QueueRestore(GalleryRestoreContext ctx) => Volatile.Write(ref _pendingRestore, ctx ?? throw new ArgumentNullException(nameof(ctx)));
-    public GalleryRestoreContext? TakePendingRestore() => Interlocked.Exchange(ref _pendingRestore, null);
+    /// <summary>
+    /// 복원/스타일 복제 번들 유효 시간 — 작업실로 바로 이동하지 못한 번들이 한참 뒤 /workspace 재방문 시 사용자 편집을 덮어쓰지 않도록 만료.
+    /// </summary>
+    public static readonly TimeSpan PendingHandoffTtl = TimeSpan.FromMinutes(3);
+    /// <summary>번들 만료 판정용 단조 시계(ms) — 테스트 주입 가능.</summary>
+    public Func<long> ClockMs { get; set; } = static () => Environment.TickCount64;
+    private long _pendingRestoreAtMs;
+    private WorkspaceRehydration.StyleClonePayload? _pendingStyleClone;
+
+    /// <summary>복원 번들 큐잉 — 마지막 의도 우선: 대기 중인 🧬 스타일 복제 번들은 폐기.</summary>
+    public void QueueRestore(GalleryRestoreContext ctx)
+    {
+        ArgumentNullException.ThrowIfNull(ctx);
+        Volatile.Write(ref _pendingStyleClone, null);
+        Volatile.Write(ref _pendingRestoreAtMs, ClockMs());
+        Volatile.Write(ref _pendingRestore, ctx);
+    }
+
+    /// <summary>복원 번들 1회 소비 — 만료(<see cref="PendingHandoffTtl"/>)된 번들은 버리고 null.</summary>
+    public GalleryRestoreContext? TakePendingRestore()
+    {
+        var ctx = Interlocked.Exchange(ref _pendingRestore, null);
+        if (ctx is null) return null;
+        return IsFresh(Volatile.Read(ref _pendingRestoreAtMs)) ? ctx : null;
+    }
+
+    public bool HasPendingStyleClone => Volatile.Read(ref _pendingStyleClone) is not null;
+
+    /// <summary>🧬 스타일 복제 번들 큐잉 — 마지막 의도 우선: 대기 중인 ✨ 복원 번들은 폐기. 큐잉 시각은 서비스 시계로 재기록.</summary>
+    public void QueueStyleClone(WorkspaceRehydration.StyleClonePayload payload)
+    {
+        ArgumentNullException.ThrowIfNull(payload);
+        Volatile.Write(ref _pendingRestore, null);
+        Volatile.Write(ref _pendingStyleClone, payload with { QueuedAtMs = ClockMs() });
+    }
+
+    /// <summary>🧬 스타일 복제 번들 1회 소비 — 만료 번들은 버리고 null(재방문 시 덮어쓰기 방지).</summary>
+    public WorkspaceRehydration.StyleClonePayload? TakePendingStyleClone()
+    {
+        var p = Interlocked.Exchange(ref _pendingStyleClone, null);
+        return p is not null && IsFresh(p.QueuedAtMs) ? p : null;
+    }
+
+    private bool IsFresh(long queuedAtMs)
+    {
+        var age = ClockMs() - queuedAtMs;
+        return age >= 0 && age <= (long)PendingHandoffTtl.TotalMilliseconds;
+    }
 
     public static string MetaPathFor(string mediaPath) => Path.ChangeExtension(mediaPath, null) + MetaSuffix;
     public const string PosterSuffix = ".poster.jpg";

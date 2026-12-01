@@ -669,6 +669,33 @@
             </div>
             @if (_tickerMsg is not null) { <div class="ws-hint">@_tickerMsg</div> }
             <div class="ws-hist">
+                @* 🎬 퀵스타트 장르 칩 + 🕘 최근 성공 프롬프트 — 되돌리기 버튼과 같은 1줄(세로 증가 0 · 넘치면 가로 스크롤) *@
+                <div class="ws-starter" role="group" aria-label="퀵스타트 장르" data-ws-starter="1">
+                    @for (var ci = 0; ci < PromptFlowStudio.Services.Gallery.WorkspaceStarterKit.Chips.Length; ci++)
+                    {
+                        var sc = PromptFlowStudio.Services.Gallery.WorkspaceStarterKit.Chips[ci];
+                        <button class="ws-starter-chip @(PromptFlowStudio.Services.Gallery.WorkspaceStarterKit.IsActive(_prompt, sc) ? "on" : null)" @key="sc.Id"
+                                disabled="@State.IsBusy" @onclick="() => ApplyStarterChip(sc)" title="@sc.StyleTail">@sc.Label</button>
+                    }
+                </div>
+                <div class="ws-recent-ok">
+                        <button class="ws-hist-btn" data-ws-recent-success="1" @onclick="ToggleRecentSuccess" disabled="@State.IsBusy"
+                                title="👍 학습 등록 · QC 통과 클립의 프롬프트를 바로 불러옵니다">🕘 최근 성공 프롬프트</button>
+                        @if (_recentOkOpen)
+                        {
+                            <div class="ws-hist-menu ws-recent-menu" role="menu">
+                                @if (_recentOk.Count == 0)
+                                {
+                                    <div class="ws-hist-item" role="note">아직 성공 기록이 없어요 — 갤러리에서 👍 학습 등록해 보세요</div>
+                                }
+                                @for (var ri = 0; ri < _recentOk.Count; ri++)
+                                {
+                                    var rp = _recentOk[ri];
+                                    <button class="ws-hist-item" role="menuitem" @key="rp.Prompt" @onclick="() => ApplyRecentSuccess(rp)" title="@rp.Prompt">@(rp.IsLearned ? "🧠 " : "✅ ")@rp.Display<small>@rp.SourceTitle</small></button>
+                                }
+                            </div>
+                        }
+                </div>
                 <button class="ws-hist-btn" @onclick="ToggleHistory" disabled="@(State.IsBusy || History.Count == 0)" title="프롬프트 타임머신 — AI 강화·번역·3-Way·아기 무드 직전 상태로 되돌리기">🕒 되돌리기 @(History.Count)</button>
                 @if (_histOpen)
                 {
@@ -683,6 +710,17 @@
                     </div>
                 }
             </div>
+            @if (_clone is { } cl)
+            {
+                @* 🧬 갤러리 스타일 복제 — 1줄 주제 교체(스타일 꼬리 · 화면비 · 모델 · 시드 정책 유지) *@
+                <div class="ws-clone" role="group" aria-label="스타일 복제 주제 교체" data-ws-style-clone="1">
+                    <span class="ws-clone-cap" title="@(cl.LearnedStyleCue is { } cue ? "학습 스타일: " + cue : cl.StyleTail)">🧬 @cl.SourceTitle · @cl.AspectRatio@(cl.Seed > 0 ? " · 🌱 시드 유지" : " · 🎲 랜덤 시드")</span>
+                    <input class="ws-clone-in" @bind="_cloneSubject" @bind:event="oninput" maxlength="200" disabled="@State.IsBusy"
+                           placeholder="새 주제 1줄 (예: 바닷가를 달리는 강아지)" @onkeydown="OnCloneSubjectKey" />
+                    <button class="ws-pf-btn" @onclick="ApplyCloneSubject" disabled="@(State.IsBusy || string.IsNullOrWhiteSpace(_cloneSubject))">↻ 주제 교체</button>
+                    <button class="ws-pf-btn" @onclick="() => _clone = null" title="닫기">✕</button>
+                </div>
+            }
             <textarea class="ws-ta" @bind="_prompt" @bind:event="oninput" @bind:after="OnPromptTyped"
                       placeholder="@(_imagePath is null ? "예) 노을 지는 해변을 천천히 걷는 골든리트리버, 시네마틱, 부드러운 카메라 팬" : "예) 카메라가 천천히 줌인, 머리카락이 바람에 날림 (i2v는 움직임 위주로 · 프롬프트 선택)")"
                       maxlength="800" disabled="@State.IsBusy"></textarea>
@@ -1586,7 +1624,17 @@
 
     .ws-ta { width: 100%; min-height: 108px; resize: vertical; border-radius: 12px; border: 1px solid var(--line); background: var(--card-2);
         color: var(--text-primary); padding: 10px 12px; font-size: 13.5px; line-height: 1.55; font-family: inherit; }
-    .ws-hist { position: relative; display: flex; justify-content: flex-end; margin-bottom: 4px; }
+    .ws-hist { position: relative; display: flex; justify-content: flex-end; align-items: center; gap: 6px; margin-bottom: 4px; }
+    .ws-starter { display: flex; align-items: center; gap: 4px; flex: 1 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; white-space: nowrap; }
+    .ws-starter::-webkit-scrollbar { display: none; }
+    .ws-starter-chip { flex: 0 0 auto; font-size: 11.5px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); background: var(--card-2); color: var(--text-secondary); cursor: pointer; }
+    .ws-starter-chip.on { border-color: var(--accent, #7c5cff); color: var(--text-primary); }
+    .ws-starter-chip:disabled { opacity: .45; cursor: default; }
+    .ws-recent-ok { position: relative; flex: 0 0 auto; }
+    .ws-recent-menu { min-width: 320px; }
+    .ws-clone { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; font-size: 12px; min-width: 0; }
+    .ws-clone-cap { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); }
+    .ws-clone-in { flex: 1 1 160px; min-width: 0; padding: 3px 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--card-2); color: var(--text-primary); font-size: 12px; }
     .ws-hist-btn { font-size: 12px; padding: 3px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--card-2); color: var(--text-primary); cursor: pointer; }
     .ws-hist-btn:disabled { opacity: .45; cursor: default; }
     .ws-hist-menu { position: absolute; top: 100%; right: 0; z-index: 30; min-width: 260px; max-height: 320px; overflow-y: auto; display: flex; flex-direction: column;
@@ -7035,6 +7083,7 @@
         _vm.UserInput = _prompt;
         AbsorbWirelessCameraFrame();   // 무선 카메라(/wireless-camera)에서 전달된 I2V 첫 프레임 흡수
         AbsorbGalleryRestore();        // 갤러리(/gallery) ✨ 작업실 복원 — 프롬프트·시드·해상도·I2V 참조 이미지 주입
+        AbsorbStyleClone();            // 갤러리(/gallery) 🧬 이 스타일로 새로 만들기 — 1회 소비 · 만료 번들 폐기
         _guardOn = TradingGuard.IsThrottling;
         RefreshSession();
         _ = GuardTickLoopAsync(_guardCts.Token);   // 🛡️ 10초 주기 장중 판정 — 09:00 개장/15:30 마감 인디케이터 자동 전환
@@ -7229,7 +7278,106 @@
 
     private void OnHistoryChanged() => RefreshUi();
 
-    private void ToggleHistory() { EnsureHistorySubscribed(); _histOpen = !_histOpen; }
+    private void ToggleHistory() { EnsureHistorySubscribed(); _histOpen = !_histOpen; if (_histOpen) _recentOkOpen = false; }
+
+    // ── 🎬 퀵스타트 장르 칩 · 🕘 최근 성공 프롬프트 · 🧬 스타일 복제 ──
+    private bool _recentOkOpen;
+    private IReadOnlyList<PromptFlowStudio.Services.Gallery.WorkspaceRecentPrompt> _recentOk = Array.Empty<PromptFlowStudio.Services.Gallery.WorkspaceRecentPrompt>();
+    private PromptFlowStudio.Services.Gallery.WorkspaceRehydration.StyleClonePayload? _clone;
+    private string? _cloneSubject;
+
+    /// <summary>프롬프트 교체 공통 — 되돌리기 스냅샷 선기록 · 낡은 확장 미리보기 폐기 · 파트 프롬프트 초기화는 호출측 결정.</summary>
+    private void ReplacePrompt(string next, string snapLabel)
+    {
+        if (string.Equals(next, _prompt, StringComparison.Ordinal)) return;
+        if (!string.IsNullOrWhiteSpace(_prompt)) Snap(snapLabel);   // 🕒 덮어쓰기 전 상태를 타임머신에 보존(되돌리기 가능)
+        _prompt = next;
+        _vm.UserInput = _prompt;
+        _magic = null;   // ✨ 원문이 바뀌었으니 낡은 확장 미리보기 폐기
+    }
+
+    private static bool HasRealItem(IReadOnlyList<PromptFlowStudio.Services.Gallery.GalleryItem> items)
+    {
+        for (var i = 0; i < items.Count; i++) if (!items[i].IsSample) return true;
+        return false;
+    }
+
+    private void ApplyStarterChip(PromptFlowStudio.Services.Gallery.WorkspaceStarterChip chip)
+    {
+        if (State.IsBusy || chip is null) return;
+        try
+        {
+            var wasEmpty = string.IsNullOrWhiteSpace(_prompt);
+            ReplacePrompt(PromptFlowStudio.Services.Gallery.WorkspaceStarterKit.ApplyChip(_prompt, chip), "장르 칩 " + chip.Label);
+            // 빈 입력에서 시작할 때만 권장 화면비 적용 — 사용자가 이미 고른 사이즈는 존중
+            if (wasEmpty && !string.Equals(_size, chip.WorkspaceSize, StringComparison.Ordinal)) { _size = chip.WorkspaceSize; _vm.SetOutputSize(_size); }
+        }
+        catch (Exception ex) { Program.Log("Workspace.StarterChip", ex); }
+    }
+
+    private void ToggleRecentSuccess()
+    {
+        _recentOkOpen = !_recentOkOpen;
+        if (!_recentOkOpen) return;
+        _histOpen = false;
+        try
+        {
+            var items = GalleryMedia.Items;
+            if (!HasRealItem(items)) items = GalleryMedia.ScanGalleryItems(Media.MediaRoot);   // 갤러리 미방문 세션(빈 목록/샘플뿐) — 출력 폴더 1회 스캔
+            _recentOk = PromptFlowStudio.Services.Gallery.WorkspaceStarterKit.RecentSuccessfulPrompts(items);
+        }
+        catch (Exception ex) { Program.Log("Workspace.RecentSuccess", ex); _recentOk = Array.Empty<PromptFlowStudio.Services.Gallery.WorkspaceRecentPrompt>(); }
+    }
+
+    private void ApplyRecentSuccess(PromptFlowStudio.Services.Gallery.WorkspaceRecentPrompt rp)
+    {
+        _recentOkOpen = false;
+        if (State.IsBusy || rp is null) return;
+        ReplacePrompt(rp.Prompt, "최근 성공 프롬프트");
+        _camToast = "🕘 최근 성공 프롬프트를 불러왔습니다 — " + rp.SourceTitle;
+    }
+
+    /// <summary>
+    /// 🧬 갤러리 스타일 복제 번들 1회 소비 — 프롬프트 · 화면비 · 듀레이션 · 모델 계열 · 시드 정책 주입.
+    ///   렌더 중이면 소비하지 않고 보류(만료 TTL 이 재방문 덮어쓰기를 막음) · 시드 0 = 랜덤(기존 핀 해제).
+    /// </summary>
+    private void AbsorbStyleClone()
+    {
+        if (State.IsBusy) { if (GalleryMedia.HasPendingStyleClone) _camToast = "⏳ 렌더 중이라 스타일 복제를 보류했습니다 — 렌더 후 갤러리에서 다시 시도하세요"; return; }
+        if (GalleryMedia.TakePendingStyleClone() is not { } c) return;
+        try
+        {
+            ReplacePrompt(c.Prompt, "스타일 복제 전");
+            Array.Clear(_subPrompts);
+            _durationMode = c.DurationMode;
+            _durationMsg = null;
+            if (!string.Equals(_size, c.WorkspaceSize, StringComparison.Ordinal)) { _size = c.WorkspaceSize; _vm.SetOutputSize(_size); }
+            if (c.Seed > 0) { _canvas.SeedPinned = true; _canvas.Seed = c.Seed; }
+            else _canvas.SeedPinned = false;   // 🎲 랜덤 — 이전 세션의 핀 고정 시드가 남아 '새로 만들기'가 같은 결과를 내지 않도록
+            if (PromptFlowStudio.Services.Gallery.WorkspaceRehydration.ParseModelFamily(c.ModelFamily) is { } fam && fam != Cfg.ModelFamily)
+                PickWanFamily(fam);
+            _clone = c;
+            _cloneSubject = null;
+            _camToast = "🧬 스타일 복제 완료 · " + c.AspectRatio + (c.HasMetadata ? "" : " · ℹ️ 메타 없음(프롬프트·해상도만 복제)") + " — 주제만 바꿔 생성하세요";
+        }
+        catch (Exception ex) { Program.Log("Workspace.StyleClone", ex); }
+    }
+
+    private void ApplyCloneSubject()
+    {
+        if (State.IsBusy || _clone is not { } c || string.IsNullOrWhiteSpace(_cloneSubject)) return;
+        // 사용자가 꼬리를 손봤다면 현재 프롬프트의 꼬리를 존중(원본 꼬리로 되돌리지 않음)
+        var tail = PromptFlowStudio.Services.Gallery.WorkspaceRehydration.SplitSubject(_prompt).Tail;
+        if (tail.Length == 0) tail = c.StyleTail;
+        ReplacePrompt(PromptFlowStudio.Services.Gallery.WorkspaceRehydration.ComposeWithSubject(_cloneSubject, tail, _prompt), "주제 교체");
+        _clone = c with { Subject = _cloneSubject!.Trim(), StyleTail = tail };
+        _cloneSubject = null;
+    }
+
+    private void OnCloneSubjectKey(KeyboardEventArgs e)
+    {
+        if (e.Key == "Enter") ApplyCloneSubject();
+    }
 
     private static bool ContainsHangul(string s)
     {

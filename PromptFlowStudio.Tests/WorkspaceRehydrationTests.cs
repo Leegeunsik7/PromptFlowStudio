@@ -6,7 +6,7 @@ using Xunit;
 
 namespace PromptFlowStudio.Tests;
 
-public class WorkspaceRehydrationTests
+public partial class WorkspaceRehydrationTests
 {
     [Fact]
     [Trait("Category", "FastUnit")]

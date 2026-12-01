@@ -224,4 +224,120 @@ public static class WorkspaceRehydration
 
     private static string Str(JsonElement r, string name)
         => r.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? (v.GetString() ?? "").Trim() : "";
+
+    // ── 🧬 이 스타일로 새로 만들기(Clone Style) ──
+
+    /// <summary>
+    /// 🧬 스타일 복제 페이로드 1건 — 원본 클립 메타에서 읽기만 한다(원본 · 사이드카 불변).
+    ///   <see cref="Seed"/> = 0 이면 랜덤(작업실 시드 핀 해제) · <see cref="Subject"/>/<see cref="StyleTail"/> 은 1줄 주제 교체용 분할.
+    /// </summary>
+    public sealed record StyleClonePayload(
+        string SourcePath, string SourceTitle, string Prompt, string Subject, string StyleTail,
+        string AspectRatio, string WorkspaceSize, VideoDurationMode DurationMode, string CameraMotion,
+        string? ModelFamily, string? LearnedStyleCue, long Seed, bool HasMetadata, long QueuedAtMs);
+
+    /// <summary>미디어 경로(+ 갤러리 스캔 항목)로 스타일 복제 페이로드 생성 — 사이드카 읽기 실패/부재는 항목·파일명 폴백 · 프롬프트가 전혀 없으면 null.</summary>
+    public static StyleClonePayload? LoadStyleClone(string? mediaPath, GalleryItem? item, bool keepSeed, long nowMs)
+    {
+        var path = mediaPath is { Length: > 0 } p ? p : item?.FilePath ?? "";
+        string? json = null;
+        if (path.Length > 0)
+        {
+            try
+            {
+                var meta = GalleryMediaService.MetaPathFor(path);
+                if (File.Exists(meta)) json = File.ReadAllText(meta);
+            }
+            catch (Exception ex) { Program.Log("WorkspaceRehydration.StyleClone", ex); }
+        }
+        return BuildStyleClone(path, json, item, keepSeed, nowMs);
+    }
+
+    /// <summary>
+    /// 순수 함수 — 사이드카 JSON(손상/배열/빈 프롬프트 허용) 우선, 부족한 필드는 갤러리 항목(<paramref name="item"/>)으로 보충.
+    ///   프롬프트 = 실제 렌더에 쓰인 사용 프롬프트(보정본) · 학습 스타일 단서 = 원문 대비 보정본에서 추가된 절.
+    /// </summary>
+    public static StyleClonePayload? BuildStyleClone(string mediaPath, string? json, GalleryItem? item, bool keepSeed, long nowMs)
+    {
+        var snap = FromJson(mediaPath ?? "", json);
+        var prompt = snap.Prompt.Length > 0 ? snap.Prompt : (item?.Prompt ?? "").Trim();
+        if (prompt.Length == 0) return null;
+
+        string raw = "", family = "";
+        if (snap.HasMetadata)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(json!);
+                var r = doc.RootElement;
+                raw = Str(r, "rawPrompt");
+                family = Str(r, "modelFamily");
+                if (family.Length == 0) family = Str(r, "model");
+                if (r.TryGetProperty("metadata", out var m) && m.ValueKind == JsonValueKind.Object)
+                {
+                    if (raw.Length == 0) raw = Str(m, GalleryMediaService.MetaKeyRawPrompt);
+                    if (family.Length == 0) family = Str(m, GalleryMediaService.MetaKeyWanFamily);
+                }
+            }
+            catch (JsonException) { }
+        }
+        if (raw.Length == 0) raw = (item?.RawPrompt ?? "").Trim();
+        if (family.Length == 0) family = (item?.ModelFamily ?? "").Trim();
+
+        // 메타 없는 레거시 클립 — 갤러리 스캔 해상도(PNG 헤더/파일명 추정)가 파일명 기본값보다 정확
+        var size = snap.WorkspaceSize;
+        var aspect = snap.AspectRatio;
+        if (!snap.HasMetadata && item is not null)
+        {
+            size = ResolveWorkspaceSize(item.Resolution, null);
+            aspect = AspectOfSize(size);
+        }
+
+        long seed = 0;
+        if (keepSeed) seed = snap.Seed > 0 ? snap.Seed : item?.Seed ?? 0;
+        if (seed < 0) seed = 0;
+
+        string? cue = null;
+        if (raw.Length > 0 && !string.Equals(raw, prompt, StringComparison.Ordinal))
+        {
+            try { cue = PromptFlowStudio.Services.AI.PlutoVideoLearningMemoryService.ExtractRecipeHint(raw, prompt); }
+            catch (Exception ex) { Program.Log("WorkspaceRehydration.StyleCue", ex); }
+        }
+
+        var (subject, tail) = SplitSubject(prompt);
+        var title = item?.Title is { Length: > 0 } t ? t : Path.GetFileNameWithoutExtension(mediaPath ?? "") ?? "";
+        return new StyleClonePayload(mediaPath ?? "", title, prompt, subject, tail, aspect, size, snap.DurationMode, snap.CameraMotion,
+            family.Length > 0 ? family : null, cue is { Length: > 0 } ? cue : null, seed, snap.HasMetadata, nowMs);
+    }
+
+    /// <summary>첫 절(쉼표 전) = 주제 · 나머지 = 스타일 꼬리. 쉼표가 없으면 전체가 주제.</summary>
+    public static (string Subject, string Tail) SplitSubject(string? prompt)
+    {
+        var p = (prompt ?? "").Trim();
+        var i = p.IndexOfAny(SubjectSeparators);
+        if (i < 0) return (p, "");
+        return (p[..i].Trim(), p[(i + 1)..].Trim());
+    }
+
+    private static readonly char[] SubjectSeparators = { ',', '，' };
+
+    /// <summary>1줄 주제 교체 — 새 주제 + 기존 스타일 꼬리. 새 주제가 비면 꼬리만 유지되지 않도록 원 프롬프트 그대로.</summary>
+    public static string ComposeWithSubject(string? newSubject, string? styleTail, string? fallbackPrompt = null)
+    {
+        var s = (newSubject ?? "").Trim().TrimEnd(',', '，').Trim();
+        var t = (styleTail ?? "").Trim();
+        if (s.Length == 0) return (fallbackPrompt ?? "").Trim();
+        return t.Length == 0 ? s : s + ", " + t;
+    }
+
+    /// <summary>메타 모델 계열 문자열(<c>Wan26</c> · <c>wan2.1-t2v-turbo</c> 등) → 열거형. 미상 null.</summary>
+    public static PromptFlowStudio.Services.Wan.WanModelFamily? ParseModelFamily(string? family)
+    {
+        var f = (family ?? "").Trim();
+        if (f.Length == 0) return null;
+        if (Enum.TryParse<PromptFlowStudio.Services.Wan.WanModelFamily>(f, true, out var e) && Enum.IsDefined(e)) return e;
+        if (f.Contains("2.6", StringComparison.Ordinal) || f.Contains("26", StringComparison.Ordinal)) return PromptFlowStudio.Services.Wan.WanModelFamily.Wan26;
+        if (f.Contains("2.1", StringComparison.Ordinal) || f.Contains("21", StringComparison.Ordinal)) return PromptFlowStudio.Services.Wan.WanModelFamily.Wan21;
+        return null;
+    }
 }
