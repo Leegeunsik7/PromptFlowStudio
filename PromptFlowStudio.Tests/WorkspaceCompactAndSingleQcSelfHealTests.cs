@@ -8,7 +8,7 @@ namespace PromptFlowStudio.Tests;
 
 /// <summary>🩺 5초 단일 생성 렌더 후 QC · 1회 자가 치유 · 컴팩트 워크스페이스 마커 · 자율 발견 UX 갭 수정 · Pluto 9/6/2.</summary>
 [Trait("Category", "FastUnit")]
-public class WorkspaceCompactAndSingleQcSelfHealTests : IDisposable
+public partial class WorkspaceCompactAndSingleQcSelfHealTests : IDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "pfs_ws_qc5_" + Guid.NewGuid().ToString("N"));
 

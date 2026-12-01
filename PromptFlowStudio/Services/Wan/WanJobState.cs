@@ -2,6 +2,7 @@ using System;
 using System.Threading;
 using System.Threading.Tasks;
 using PromptFlowStudio.Services.Media;
+using PromptFlowStudio.Services.Render;
 
 namespace PromptFlowStudio.Services.Wan;
 
@@ -70,9 +71,18 @@ public sealed class WanJobState : IProgress<WanProgress>, IProgress<double>
     public async Task StartAsync(WanVideoRequest request, PromptFlowStudio.Services.Gallery.SingleRenderMeta? renderMeta)
     {
         if (IsBusy) return;
-        ClearQc();   // 🩺 새 작업 — 이전 작업의 QC 배지가 즉시 실패(키 없음) 경로에서도 남지 않도록 먼저 정리
+        ClearQc();
+        ClearFallback();   // 🩺 새 작업 — 이전 작업의 QC 배지가 즉시 실패(키 없음) 경로에서도 남지 않도록 먼저 정리
         RenderMeta = renderMeta;
-        if (!_wan.Enabled) { Fail("Wan API 키가 구성되지 않았습니다 — 관리자 설정 › 영상(Wan) 에서 키를 등록하세요."); return; }
+        // 🛡️ 엔진 우회 상태 — current=null 은 1차(Wan) · tried 는 루프 방지(엔진당 1회 · 홉 상한)
+        IVideoGenerationEngine? current = null;
+        var tried = new System.Collections.Generic.List<string>(4) { PrimaryEngineKey };
+        if (!_wan.Enabled)
+        {
+            // 키 미구성 1차 — 자격 증명이 있는 보조 엔진이 있으면 우회, 없으면 기존 안내 그대로 실패
+            if (TrySelectFallback(EngineFailureKind.Unavailable, tried) is { } fb0) current = fb0;
+            else { Fail("Wan API 키가 구성되지 않았습니다 — 관리자 설정 › 영상(Wan) 에서 키를 등록하세요."); return; }
+        }
 
         _cts?.Dispose();
         _cts = new CancellationTokenSource();
@@ -86,12 +96,31 @@ public sealed class WanJobState : IProgress<WanProgress>, IProgress<double>
         try
         {
             var attempt = request;
-            for (var pass = 0; ; pass++)
+            var pass = 0;
+            var qcFallbackUsed = false;
+            while (true)
             {
                 // ── 1) 원격 생성(제출→폴링) · 진행은 IProgress<WanProgress>(this) 로 흡수 ──
-                var gen = await GenerateWithBackoffAsync(attempt, ct).ConfigureAwait(false);
+                var engineKey = current?.Key ?? PrimaryEngineKey;
+                ActiveEngineKey = engineKey;
+                var genWatch = System.Diagnostics.Stopwatch.StartNew();
+                var gen = await GenerateWithBackoffAsync(current, attempt, ct).ConfigureAwait(false);
+                genWatch.Stop();
                 if (gen.Status == WanTaskStatus.Canceled) { SetPhase(WanJobPhase.Canceled, "작업이 취소되었습니다."); return; }
-                if (!gen.Ok || gen.VideoUrl is null) { Fail(gen.Message); return; }
+                if (!gen.Ok || gen.VideoUrl is null)
+                {
+                    if (ct.IsCancellationRequested) { SetPhase(WanJobPhase.Canceled, "작업이 취소되었습니다."); return; }
+                    var kind = EngineFallbackRouter.Classify(gen.Message);
+                    RecordFailure(engineKey, kind);
+                    if (EngineFallbackRouter.ShouldFallback(kind) && TrySelectFallback(kind, tried) is { } fb)
+                    {
+                        current = fb;
+                        Percent = 0;
+                        SetPhase(WanJobPhase.Submitting, FallbackNotice!);
+                        continue;   // 같은 요청으로 보조 엔진 재시도(QC 패스 카운트 불변)
+                    }
+                    Fail(gen.Message); return;
+                }
 
                 TaskId = gen.TaskId;
                 RemoteUrl = gen.VideoUrl;   // 원격(24h) 보관 — 다운로드 실패 시 폴백
@@ -120,15 +149,28 @@ public sealed class WanJobState : IProgress<WanProgress>, IProgress<double>
                         QcDiagnosis = report.SummaryKo;
                         if (pass == 0)
                         {
+                            RecordSuccess(engineKey, genWatch.Elapsed, qcWarning: true);
                             QcSelfHealed = true;
                             attempt = BuildQcRetryRequest(request);
                             Program.Log("WanJob.QcSelfHeal", new InvalidOperationException(report.SummaryKo));
                             Percent = 0;
+                            pass++;
                             SetPhase(WanJobPhase.Submitting, PromptFlowStudio.Services.Render.RenderQueueService.QcRetryNotice + " (" + report.SummaryKo + ")");
+                            continue;
+                        }
+                        // 🛡️ 안정화 재시도 후에도 결함 = QC 반복 결함 → 보조 엔진 1회 우회(작업당 1회 · 결함 클립은 노출하지 않음)
+                        RecordFailure(engineKey, EngineFailureKind.RepeatQc);
+                        if (!qcFallbackUsed && TrySelectFallback(EngineFailureKind.RepeatQc, tried) is { } qfb)
+                        {
+                            qcFallbackUsed = true;
+                            current = qfb;
+                            Percent = 0;
+                            SetPhase(WanJobPhase.Submitting, FallbackNotice!);
                             continue;
                         }
                         QcDegraded = true;
                     }
+                    else RecordSuccess(engineKey, genWatch.Elapsed);
                     LocalPath = dl.LocalPath;
                     VideoUrl  = dl.PlaybackUrl;   // 로컬 가상호스트 URL(디스크 직접 스트리밍)
                     IsLocal   = true;
@@ -140,6 +182,7 @@ public sealed class WanJobState : IProgress<WanProgress>, IProgress<double>
                 else
                 {
                     // Graceful fallback — 다운로드 실패해도 작업은 완료(원격 URL로 재생 · 원격은 QC 생략)
+                    RecordSuccess(engineKey, genWatch.Elapsed);
                     LocalPath = null;
                     VideoUrl  = dl.PlaybackUrl;   // = 원격 URL(폴백)
                     IsLocal   = false;
@@ -182,6 +225,63 @@ public sealed class WanJobState : IProgress<WanProgress>, IProgress<double>
     private void ClearQc()
     {
         QcSelfHealed = false; QcDegraded = false; QcDiagnosis = null; QcChecked = false;
+    }
+
+    // ── 🛡️ 스마트 멀티 엔진 우회(할당량 · 서비스 불가 · QC 반복 결함) ──
+    /// <summary>엔진 헬스 기록 · 우회 대상 선정기(null = 우회/기록 없음 — 기존 단일 엔진 동작).</summary>
+    public EngineFallbackRouter? FallbackRouter { get; set; }
+    /// <summary>우회 후보 엔진 목록(보통 <see cref="VideoEngineSelector.All"/>) · null = 우회 없음.</summary>
+    public Func<System.Collections.Generic.IReadOnlyList<IVideoGenerationEngine>>? FallbackCandidates { get; set; }
+    /// <summary>true 반환 시 우회 금지(Mock 렌더 모드 — 실제 엔진과 섞지 않음).</summary>
+    public Func<bool>? SuppressFallback { get; set; }
+
+    /// <summary>1차 엔진 키(Wan 서비스의 <see cref="IVideoGenerationEngine.Key"/> · 미구현 시 "Wan").</summary>
+    public string PrimaryEngineKey => _wan is IVideoGenerationEngine e && !string.IsNullOrWhiteSpace(e.Key) ? e.Key : "Wan";
+    /// <summary>현재/마지막 작업을 실제로 실행한 엔진 키.</summary>
+    public string? ActiveEngineKey { get; private set; }
+    /// <summary>이번 작업에서 보조 엔진으로 자동 전환됐는지(🛡️ 배지).</summary>
+    public bool FallbackActivated { get; private set; }
+    /// <summary>전환된 보조 엔진 표시 이름.</summary>
+    public string? FallbackEngineName { get; private set; }
+    /// <summary>전환 안내 문구(<see cref="EngineFallbackRouter.FallbackBadge"/> + 대상 + 사유).</summary>
+    public string? FallbackNotice { get; private set; }
+
+    private void ClearFallback()
+    {
+        FallbackActivated = false; FallbackEngineName = null; FallbackNotice = null; ActiveEngineKey = null;
+    }
+
+    /// <summary>보조 엔진 선정 + 상태 기록 — 라우터/후보 미설정 · 토글 OFF · Mock 모드 · 후보 없음(미구성/이미 시도/홉 상한) = null.</summary>
+    private IVideoGenerationEngine? TrySelectFallback(EngineFailureKind reason, System.Collections.Generic.List<string> tried)
+    {
+        var router = FallbackRouter;
+        var candidates = FallbackCandidates;
+        if (router is null || candidates is null) return null;
+        try
+        {
+            if (SuppressFallback?.Invoke() == true) return null;
+            var pick = router.SelectFallback(candidates(), tried[^1], tried);
+            if (pick is null) return null;
+            tried.Add(pick.Key);
+            FallbackActivated = true;
+            FallbackEngineName = string.IsNullOrWhiteSpace(pick.DisplayName) ? pick.Key : pick.DisplayName;
+            FallbackNotice = EngineFallbackRouter.BuildFallbackNotice(FallbackEngineName, reason);
+            Program.Log("WanJob.EngineFallback", new InvalidOperationException(FallbackNotice));
+            return pick;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("WanJob.EngineFallback", ex); return null; }
+    }
+
+    private void RecordSuccess(string key, TimeSpan latency, bool qcWarning = false)
+    {
+        try { FallbackRouter?.RecordSuccess(key, latency, qcWarning); }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("WanJob.EngineHealth", ex); }
+    }
+
+    private void RecordFailure(string key, EngineFailureKind kind)
+    {
+        try { FallbackRouter?.RecordFailure(key, kind); }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("WanJob.EngineHealth", ex); }
     }
 
     /// <summary>🧠 자기학습 메모리 — 설정 시 QC 결함을 회피 규칙으로 기록(null = 기록 생략).</summary>
@@ -248,13 +348,13 @@ public sealed class WanJobState : IProgress<WanProgress>, IProgress<double>
     /// 원격 생성 — 429/502/503/504·타임아웃·순단이면 재제출. 단, 서버 태스크가 이미 발번되어 아직 진행 중일 수 있는 경우
     /// (TaskId 있음 + 서버 종료 상태 아님)는 중복 과금 방지를 위해 재제출하지 않는다.
     /// </summary>
-    private async Task<WanGenerationResult> GenerateWithBackoffAsync(WanVideoRequest request, CancellationToken ct)
+    private async Task<WanGenerationResult> GenerateWithBackoffAsync(IVideoGenerationEngine? engine, WanVideoRequest request, CancellationToken ct)
     {
         var delays = TransientRetryDelays ?? PromptFlowStudio.Services.Render.TransientRetryPolicy.DefaultDelays;
         for (var i = 0; ; i++)
         {
             WanGenerationResult gen;
-            try { gen = await _wan.GenerateAsync(request, this, ct).ConfigureAwait(false); }
+            try { gen = engine is null ? await _wan.GenerateAsync(request, this, ct).ConfigureAwait(false) : await engine.GenerateAsync(request, this, ct).ConfigureAwait(false); }
             catch (Exception ex) when (i < delays.Count && PromptFlowStudio.Services.Render.TransientRetryPolicy.IsTransient(ex, ct))
             {
                 await TransientWaitAsync(WanJobPhase.Submitting, i, delays, ct).ConfigureAwait(false);
@@ -310,6 +410,7 @@ public sealed class WanJobState : IProgress<WanProgress>, IProgress<double>
         Phase = WanJobPhase.Idle; Percent = 0; StatusText = "대기 중";
         VideoUrl = null; LocalPath = null; RemoteUrl = null; IsLocal = false;
         Error = null; TaskId = null; Elapsed = TimeSpan.Zero;
+        ClearFallback();
         ClearQc();   // 🩺 초기 화면 복귀 시 이전 클립의 'QC 자가 치유됨/경고' 배지 잔존 방지
         RenderMeta = null;
         RaiseChange();

@@ -11,7 +11,7 @@ namespace PromptFlowStudio.Tests;
 /// ♻️ 렌더 큐 크래시 복구 체크포인트 · ⏳ 일시 장애 유한 백오프 · 🧯 부분 산출물/구독자 예외 격리 회귀 잠금.
 /// </summary>
 [Trait("Category", "FastUnit")]
-public class RenderQueueResilienceTests : IDisposable
+public partial class RenderQueueResilienceTests : IDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "pfs_rqres_" + Guid.NewGuid().ToString("N"));
     private static readonly IReadOnlyList<TimeSpan> NoDelay = new[] { TimeSpan.Zero, TimeSpan.Zero };

@@ -341,6 +341,21 @@ public sealed class GalleryMediaService
     public Func<long> ClockMs { get; set; } = static () => Environment.TickCount64;
     private long _pendingRestoreAtMs;
     private WorkspaceRehydration.StyleClonePayload? _pendingStyleClone;
+    private WorkspaceRehydration.StyleClonePayload? _recentStyleClone;
+
+    /// <summary>
+    /// 🧬 최근 복제 스타일 보관 시간 — 작업실 1회 소비 번들과 별개로 4컷 성장 일기(스토리보드)가 [🧬 스타일 가져오기]로 읽는 비소비 사본.
+    /// </summary>
+    public static readonly TimeSpan RecentStyleCloneTtl = TimeSpan.FromMinutes(30);
+
+    /// <summary>최근 복제 스타일(비소비 · 만료 시 null) — 작업실이 번들을 소비한 뒤에도 스토리보드가 같은 스타일을 적용할 수 있다.</summary>
+    public WorkspaceRehydration.StyleClonePayload? PeekRecentStyleClone()
+    {
+        var p = Volatile.Read(ref _recentStyleClone);
+        if (p is null) return null;
+        var age = ClockMs() - p.QueuedAtMs;
+        return age >= 0 && age <= (long)RecentStyleCloneTtl.TotalMilliseconds ? p : null;
+    }
 
     /// <summary>복원 번들 큐잉 — 마지막 의도 우선: 대기 중인 🧬 스타일 복제 번들은 폐기.</summary>
     public void QueueRestore(GalleryRestoreContext ctx)
@@ -366,7 +381,9 @@ public sealed class GalleryMediaService
     {
         ArgumentNullException.ThrowIfNull(payload);
         Volatile.Write(ref _pendingRestore, null);
-        Volatile.Write(ref _pendingStyleClone, payload with { QueuedAtMs = ClockMs() });
+        var stamped = payload with { QueuedAtMs = ClockMs() };
+        Volatile.Write(ref _pendingStyleClone, stamped);
+        Volatile.Write(ref _recentStyleClone, stamped);   // 🧬 스토리보드용 비소비 사본
     }
 
     /// <summary>🧬 스타일 복제 번들 1회 소비 — 만료 번들은 버리고 null(재방문 시 덮어쓰기 방지).</summary>

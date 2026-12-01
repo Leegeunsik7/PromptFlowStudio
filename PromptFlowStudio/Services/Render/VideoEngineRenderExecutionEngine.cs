@@ -291,8 +291,10 @@ public sealed class VideoEngineRenderExecutionEngine : IRenderExecutionEngine, I
     {
         ArgumentNullException.ThrowIfNull(job);
         await EnsureFastProbeAsync(ct).ConfigureAwait(false);   // ⚡ 첫 클릭 400ms 프로브 → 오프라인이면 즉시 Cloud
-        var engine = ResolveActive(out var autoCloud);
+        var engine = ResolveForJob(job, out var autoCloud);
         var kind = KindOf(engine);
+        if (engine is not null && !string.IsNullOrWhiteSpace(engine.Key))
+            job.Metadata = MultiDurationPlanner.WithMeta(job.Metadata, MetaEngineKey, engine.Key);   // 🛡️ 헬스 기록 · 우회 루프 방지 기준 키
         if (engine is not { Enabled: true })
             return IsExplicitCloud()
                 ? new RenderExecutionResult(false, RenderEngineKind.Cloud, null, CloudErrorPrefix + CloudNotConfiguredMessage)
@@ -641,6 +643,28 @@ public sealed class VideoEngineRenderExecutionEngine : IRenderExecutionEngine, I
     /// 해당 엔진이 없으면 선택기 활성 폴백.
     /// </summary>
     private IVideoGenerationEngine? TryGetActive() => ResolveActive(out _);
+
+    /// <summary>🛡️ 이 작업을 실제 실행한 엔진 키(<see cref="IVideoGenerationEngine.Key"/>) — 엔진 헬스 기록 · 우회 대상 제외 기준.</summary>
+    public const string MetaEngineKey = "engine.key";
+    /// <summary>🛡️ 자동 우회로 지정된 보조 엔진 키 — 설정 시 렌더 모드/선택기보다 우선(미구성·미등록이면 무시하고 기본 해석).</summary>
+    public const string MetaEngineOverride = "engine.override";
+
+    /// <summary>작업 단위 엔진 해석 — <see cref="MetaEngineOverride"/> 가 구성된(Enabled) 등록 엔진을 가리키면 그 엔진, 아니면 <see cref="ResolveActive"/>.</summary>
+    internal IVideoGenerationEngine? ResolveForJob(BatchRenderJob job, out bool autoCloud)
+    {
+        autoCloud = false;
+        if (_selector is not null && MultiDurationPlanner.MetaOf(job, MetaEngineOverride) is { Length: > 0 } key)
+        {
+            var all = _selector.All;
+            for (var i = 0; i < all.Count; i++)
+            {
+                var e = all[i];
+                try { if (string.Equals(e.Key, key, StringComparison.OrdinalIgnoreCase) && e.Enabled) return e; }
+                catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("RenderExec.Override", ex); }
+            }
+        }
+        return ResolveActive(out autoCloud);
+    }
 
     /// <summary>
     /// 활성 엔진 해석 — ComfyUI 모드에서 로컬 엔진이 미구성(<c>Enabled=false</c>)이거나 헬스 체크상 오프라인이고

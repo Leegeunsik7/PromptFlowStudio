@@ -164,6 +164,7 @@ public sealed class MainForm : Form
         services.AddSingleton(sp => new PromptFlowStudio.Services.ProcessBridge.StockSuiteIpcBridge(() => sp.GetService<PromptFlowStudio.Services.Ui.UserPreferenceService>()?.StockSuiteAssetPath));   // 🔌 StockSuite 양방향 Named Pipe IPC(미연결 → hotreload.trigger 파일 폴백)
         services.AddSingleton<PromptFlowStudio.Services.Render.ICutRenderCheckpointService, PromptFlowStudio.Services.Render.CutRenderCheckpointService>();   // ♻️ 컷 체크포인트(SHA-256 · 24h · 30개 상한)
         services.AddSingleton<PromptFlowStudio.Services.Render.ProviderCircuitBreaker>();   // ⚡ Step 15 프로바이더 회로 차단기 공유 싱글턴(렌더 엔진 · Workspace 배지가 같은 인스턴스 상태를 읽고 탐침/해제)
+        services.AddSingleton(_ => new PromptFlowStudio.Services.Render.EngineFallbackRouter());   // 🛡️ Step 5.2 스마트 멀티 엔진 우회 + 엔진 헬스(engine_health.json · 렌더 큐 · 5초 생성 · 작업실 필 공유)
         services.AddSingleton<PromptFlowStudio.Services.Render.IRenderExecutionEngine>(sp => { var app = sp.GetRequiredService<PromptFlowStudio.Services.Configuration.AppSettingsManager>(); return new PromptFlowStudio.Services.Render.VideoEngineRenderExecutionEngine(sp.GetService<VideoEngineSelector>(), sp.GetRequiredService<PromptFlowStudio.Services.Render.FFmpegVideoStitchService>(), null, sp.GetRequiredService<PromptFlowStudio.Services.Render.ICutRenderCheckpointService>()) { CircuitBreaker = sp.GetRequiredService<PromptFlowStudio.Services.Render.ProviderCircuitBreaker>(), Journal = sp.GetRequiredService<PromptFlowStudio.Services.Render.TaskJournalService>(),Ambient = new PromptFlowStudio.Services.Render.AmbientLoopService(sp.GetRequiredService<PromptFlowStudio.Services.Engines.IProcessRunner>()), ForceSimulation = () => app.IsMockMode, ComfyBaseUrl = () => app.EffectiveComfyUiUrl, RenderMode = () => app.RenderMode, MockFfmpeg = () => PromptFlowStudio.Services.Render.FfmpegLocator.Locate().Path, BlockSilentMock = true, ComfyOnline = () => sp.GetService<PromptFlowStudio.Services.Render.EngineHealthCheckService>()?.Latest is { IsChecked: true } eh ? eh.ComfyOnline : (bool?)null, ComfyCheckedAt = () => sp.GetService<PromptFlowStudio.Services.Render.EngineHealthCheckService>()?.Latest is { IsChecked: true } eh2 ? eh2.CheckedAt : (DateTimeOffset?)null }; });   // 렌더 큐 → 활성 비디오 엔진(ComfyUI/클라우드) 어댑터 · 미구성 시 시뮬레이션 폴백
         services.AddSingleton<PromptFlowStudio.Services.Render.IRenderQueueService, PromptFlowStudio.Services.Render.RenderQueueService>();   // 전역 렌더 큐 + 백그라운드 렌더 워커(실물 엔진 어댑터 주입)
         services.AddSingleton<PromptFlowStudio.ViewModels.RenderQueueViewModel>();             // 렌더링 큐 화면 요약 통계 · 작업 목록
@@ -1102,7 +1103,16 @@ public sealed class MainForm : Form
             try { PromptFlowStudio.Services.ProcessBridge.KrxHolidayCalendar.LoadClosures(); }   // 📅 krx_closures.json(수능·임시공휴일·조기폐장) 반영
             catch (Exception ex) { Program.Log("MainForm.KrxClosures", ex); }
             tradingGuard.Attach();                                                                                      // 🛡️ ProcessRunner 우선순위/게이트 훅
-            if (_services.GetService<PromptFlowStudio.Services.Render.IRenderQueueService>() is PromptFlowStudio.Services.Render.RenderQueueService rq) rq.TradingGuard = tradingGuard;
+            if (_services.GetService<PromptFlowStudio.Services.Render.IRenderQueueService>() is PromptFlowStudio.Services.Render.RenderQueueService rq)
+            {
+                rq.TradingGuard = tradingGuard;
+                // 🛡️ 렌더 큐 스마트 엔진 우회 — 구성된 등록 엔진만 후보 · Mock 렌더 모드에선 우회 금지
+                rq.FallbackRouter = _services.GetService<PromptFlowStudio.Services.Render.EngineFallbackRouter>();
+                var engineSel = _services.GetService<VideoEngineSelector>();
+                if (engineSel is not null) rq.FallbackCandidates = () => engineSel.All;
+                var appCfg = _services.GetRequiredService<PromptFlowStudio.Services.Configuration.AppSettingsManager>();
+                rq.SuppressFallback = () => appCfg.IsMockMode;
+            }
             var chartGen = _services.GetRequiredService<PromptFlowStudio.Services.Chart.ChartStillGeneratorService>();
             _services.GetRequiredService<PromptFlowStudio.Services.ProcessBridge.StockSuiteIpcBridge>().OnQuotePushed += chartGen.PushQuotes;   // 📈 IPC 실시세 → 차트 캐시
             // 🩺 핫리로드 헬스 워치독 — StockSuite 가동 중일 때만 5초 ack 감시 → 미응답/오류 시 이전 배경 자동 롤백

@@ -953,6 +953,16 @@
                     <input type="checkbox" @bind="_autoAnchorOn" disabled="@(State.IsBusy || _anchorBusy)" /> 🎯 자동 첫 프레임 시드 고정
                 </label>
                 <span class="ws-eng ws-eng-@(_renderMode.ToLowerInvariant())" title="[환경설정] 기본 렌더 모드 — 변경 즉시 반영">● 렌더 엔진: @(_renderMode)</span>
+                @if (EngineHealthLabel() is { } ehl)
+                {
+                    <span class="ws-eng-health" role="status" data-engine-health="@(ehl)" title="@(EngineHealthTitle())">📈 @(ehl)</span>
+                }
+                @if (_engineRouter is not null)
+                {
+                    <label class="ws-pf-tog" title="1차 엔진이 할당량 소진 · 서비스 불가 · QC 반복 결함으로 실패하면 API 키가 구성된 보조 엔진 중 가장 건강한 엔진으로 자동 재시도합니다(Mock 모드에서는 섞지 않음)." data-engine-fallback-toggle="@(_engineRouter.AutoFallbackEnabled ? "on" : "off")">
+                        <input type="checkbox" checked="@_engineRouter.AutoFallbackEnabled" @onchange="OnEngineFallbackToggle" disabled="@State.IsBusy" /> @(PromptFlowStudio.Services.Render.EngineFallbackRouter.ToggleLabel)
+                    </label>
+                }
             </div>
             @if (_preflight is { } pf)
             {
@@ -1161,6 +1171,10 @@
                             <input type="checkbox" @bind="_safeZone" />
                             <span>🛡️ 숏츠 UI 가이드</span>
                         </label>
+                    }
+                    @if (State.FallbackActivated)
+                    {
+                        <span class="ws-src warn" role="status" data-engine-fallback="1" title="@(State.FallbackNotice ?? "")">@(PromptFlowStudio.Services.Render.EngineFallbackRouter.FallbackBadge)</span>
                     }
                     @if (State.QcSelfHealed || State.QcDegraded)
                     {
@@ -1681,6 +1695,7 @@
     .ws-eng-cloud { color: #38bdf8; border-color: rgba(56,189,248,.45); background: rgba(56,189,248,.1); }
     .ws-eng-comfyui { color: #a78bfa; border-color: rgba(167,139,250,.45); background: rgba(167,139,250,.1); }
     .ws-eng-mock { color: #fbbf24; border-color: rgba(251,191,36,.45); background: rgba(251,191,36,.1); }
+    .ws-eng-health { font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 999px; white-space: nowrap; flex-shrink: 0; color: #86efac; border: 1px solid rgba(134,239,172,.35); background: rgba(134,239,172,.08); font-variant-numeric: tabular-nums; }
     .ws-btn { font-size: 13.5px; font-weight: 800; padding: 11px 18px; border-radius: 12px; border: none; color: #fff; cursor: pointer;
         background: linear-gradient(135deg, var(--flow-violet), var(--accent)); box-shadow: 0 8px 22px color-mix(in srgb, var(--flow-violet) 28%, transparent); text-decoration: none; }
     .ws-btn:disabled { opacity: .45; cursor: not-allowed; box-shadow: none; }
@@ -4979,7 +4994,8 @@
                 _miniUrl = _canvasQueueUrl = _canvasQueuePath = null;
                 _miniError = MiniMissingOutputMessage();
             }
-            _miniNotice = JoinNotice(MiniJobMeta(PromptFlowStudio.Services.Render.VideoEngineRenderExecutionEngine.MetaEngineNotice),
+            _miniNotice = JoinNotice(JoinNotice(MiniJobMeta(PromptFlowStudio.Services.Render.VideoEngineRenderExecutionEngine.MetaEngineNotice),
+                MiniJobMeta(PromptFlowStudio.Services.Render.RenderQueueService.MetaEngineFallbackNotice)),   // 🛡️ 보조 엔진 자동 전환 안내
                 MiniJobMeta(PromptFlowStudio.Services.Render.VideoEngineRenderExecutionEngine.MetaAmbientNotice));
             // ♻️ 체크포인트 컷 재사용 배지(1컷 이상 캐시 적중 시)
             try { _miniCheckpoint = PromptFlowStudio.Services.Render.VideoEngineRenderExecutionEngine.SummarizeCheckpointReuse(RenderQueue.Snapshot(), _miniIds); }
@@ -7040,6 +7056,16 @@
         State.LearningMemory ??= PlutoLearn;
         State.Stitcher ??= EcoSp.GetService(typeof(PromptFlowStudio.Services.Render.FFmpegVideoStitchService)) as PromptFlowStudio.Services.Render.FFmpegVideoStitchService;
         if (State.SkipQc is null) { var qcApp = AppSettings; State.SkipQc = () => qcApp.IsMockMode; }
+        // 🛡️ 5초 단일 생성 스마트 엔진 우회 — 싱글턴 상태라 지역 복사만 람다로(컴포넌트 this 캡처 금지)
+        _engineRouter = EcoSp.GetService(typeof(PromptFlowStudio.Services.Render.EngineFallbackRouter)) as PromptFlowStudio.Services.Render.EngineFallbackRouter;
+        _engineSelector = EcoSp.GetService(typeof(VideoEngineSelector)) as VideoEngineSelector;
+        if (_engineRouter is not null)
+        {
+            State.FallbackRouter ??= _engineRouter;
+            if (State.FallbackCandidates is null && _engineSelector is { } fbSel) State.FallbackCandidates = () => fbSel.All;
+            if (State.SuppressFallback is null) { var fbApp = AppSettings; State.SuppressFallback = () => fbApp.IsMockMode; }
+            _engineRouter.OnChange += OnEngineHealthChanged;
+        }
         AppSettings.OnSettingsChanged += OnAppSettingsChanged;
         State.OnChange += OnStateChanged;
         RenderQueue.OnChange += OnRenderQueueChanged;
@@ -7232,6 +7258,7 @@
         AppSettings.OnSettingsChanged -= OnAppSettingsChanged;
         State.OnChange -= OnStateChanged;
         RenderQueue.OnChange -= OnRenderQueueChanged;
+        if (_engineRouter is not null) _engineRouter.OnChange -= OnEngineHealthChanged;
         if (RenderQueue is PromptFlowStudio.Services.Render.RenderQueueService rqs) rqs.OnDurationStitched -= OnDurationStitched;
         StockMon.OnChanged -= OnStockMonChanged;
         PlutoCoreMgr.OnChanged -= OnPlutoCoreChanged;
@@ -7512,6 +7539,52 @@
         try { await JS.InvokeVoidAsync("promptflow.setEcoMode", enabled); }
         catch (Exception ex) when (ex is JSException or JSDisconnectedException or InvalidOperationException or TaskCanceledException or ObjectDisposedException) { /* 브릿지 미적재 — 무시 */ }
     }
+
+    // ── 🛡️ 엔진 헬스 필 · 자동 우회 토글 ──
+    private PromptFlowStudio.Services.Render.EngineFallbackRouter? _engineRouter;
+    private VideoEngineSelector? _engineSelector;
+
+    /// <summary>현재 렌더 모드가 가리키는 엔진 키 — Cloud = 첫 비-ComfyUI 엔진(Wan) · 그 외 = ComfyUI(선택기 미등록 시 모드명).</summary>
+    private string EngineHealthKey()
+    {
+        var cloud = string.Equals(_renderMode, PromptFlowStudio.Services.Render.RenderEngineKind.Cloud, StringComparison.Ordinal);
+        if (_engineSelector is { } sel)
+        {
+            var all = sel.All;
+            for (var i = 0; i < all.Count; i++)
+                if ((all[i] is ComfyUiVideoEngine) != cloud) return all[i].Key;
+        }
+        return cloud ? State.PrimaryEngineKey : _renderMode;
+    }
+
+    /// <summary>엔진 필 문구(<c>성공 96% · 평균 18s</c>) — 기록 없음/Mock 모드 = null(필 숨김).</summary>
+    private string? EngineHealthLabel()
+    {
+        if (_engineRouter is null || string.Equals(_renderMode, PromptFlowStudio.Services.Render.RenderEngineKind.Mock, StringComparison.Ordinal)) return null;
+        try { return _engineRouter.SummaryLabel(EngineHealthKey()); }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("Workspace.EngineHealth", ex); return null; }
+    }
+
+    /// <summary>필 툴팁 — 등록 엔진 전체의 성공률 · 평균 지연 비교(최고 성능 엔진 즉시 확인).</summary>
+    private string EngineHealthTitle()
+    {
+        var sb = new System.Text.StringBuilder("엔진별 최근 성공률 · 평균 지연");
+        if (_engineRouter is { } r && _engineSelector is { } sel)
+        {
+            var all = sel.All;
+            for (var i = 0; i < all.Count; i++)
+                sb.Append('\n').Append(all[i].DisplayName).Append(": ").Append(r.SummaryLabel(all[i].Key) ?? "기록 없음").Append(all[i].Enabled ? "" : " (미구성)");
+        }
+        return sb.ToString();
+    }
+
+    private void OnEngineFallbackToggle(ChangeEventArgs e)
+    {
+        if (_engineRouter is null) return;
+        _engineRouter.AutoFallbackEnabled = e.Value is bool b ? b : string.Equals(e.Value?.ToString(), "true", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void OnEngineHealthChanged() => PostUi(StateHasChanged);
 
     private void OnStateChanged()
     {

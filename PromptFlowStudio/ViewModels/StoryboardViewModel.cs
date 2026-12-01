@@ -106,6 +106,110 @@ public sealed class StoryboardViewModel : INotifyPropertyChanged, IDisposable
         return true;
     }
 
+    // ── 🧬 스타일 가져오기(갤러리 Clone Style → 4컷 전 컷 일괄 적용) ──
+
+    /// <summary>스타일 접미 상한 — Wan 프롬프트 800자 상한 안에서 컷 본문 · 연속성 앵커 자리를 남긴다.</summary>
+    public const int MaxStyleSuffixChars = 240;
+
+    /// <summary>현재 적용된 복제 스타일(없으면 null).</summary>
+    public PromptFlowStudio.Services.Gallery.WorkspaceRehydration.StyleClonePayload? AppliedStyle { get; private set; }
+
+    /// <summary>
+    /// 🧬 복제 스타일 1클릭 적용 — 스타일 꼬리 + 학습 레시피 단서를 전 컷 원문에 멱등 부착(재적용 · 다른 스타일 교체 시 누적 없음),
+    /// 시드 유지 복제면 MasterSeed 고정. 덱이 비어 있으면 원본 주제로 <paramref name="cutCount"/>컷을 먼저 전개. 적용 컷 수 반환(0 = 거부 · 상태 불변).
+    /// </summary>
+    public int ApplyStyleClone(PromptFlowStudio.Services.Gallery.WorkspaceRehydration.StyleClonePayload? style, int cutCount = 4)
+    {
+        if (style is null || string.IsNullOrWhiteSpace(style.Prompt)) return 0;
+        var suffix = StyleSuffixOf(style);
+        if (Cuts.Count == 0)
+        {
+            var concept = style.Subject.Length > 0 ? style.Subject : style.Prompt;
+            if (!ExpandFromWorkspace(concept, style.Seed > 0 ? style.Seed : null, cutCount)) return 0;
+        }
+        else if (style.Seed > 0) MasterSeed = style.Seed;
+
+        var previous = AppliedStyle is { } prev ? StyleSuffixOf(prev) : null;
+        var n = 0;
+        for (var i = 0; i < Cuts.Count; i++)
+        {
+            var cut = Cuts[i];
+            var baseText = StripStyleSuffix(cut.RawPrompt, previous);   // 이전 스타일 제거 후 새 스타일 — 교체 시 누적 방지
+            var next = ApplyStyleSuffix(baseText, suffix);
+            if (!string.Equals(next, cut.RawPrompt, StringComparison.Ordinal)) cut.RawPrompt = next;   // 씬 동기화는 OnCutPropertyChanged
+            n++;
+        }
+        AppliedStyle = style;
+        OnPropertyChanged(nameof(AppliedStyle));
+        return n;
+    }
+
+    /// <summary>적용 스타일 해제 — 전 컷 원문에서 스타일 접미를 걷어낸다(사용자 본문은 보존).</summary>
+    public bool ClearAppliedStyle()
+    {
+        if (AppliedStyle is not { } style) return false;
+        var suffix = StyleSuffixOf(style);
+        for (var i = 0; i < Cuts.Count; i++)
+        {
+            var stripped = StripStyleSuffix(Cuts[i].RawPrompt, suffix);
+            if (!string.Equals(stripped, Cuts[i].RawPrompt, StringComparison.Ordinal)) Cuts[i].RawPrompt = stripped;
+        }
+        AppliedStyle = null;
+        OnPropertyChanged(nameof(AppliedStyle));
+        return true;
+    }
+
+    /// <summary>스타일 접미 = 스타일 꼬리(주제 제외 절) + 학습 레시피 단서(꼬리에 이미 있으면 생략) · <see cref="MaxStyleSuffixChars"/> 절 단위 절단.</summary>
+    public static string StyleSuffixOf(PromptFlowStudio.Services.Gallery.WorkspaceRehydration.StyleClonePayload style)
+    {
+        ArgumentNullException.ThrowIfNull(style);
+        var tail = (style.StyleTail ?? "").Trim().Trim(',', ' ');
+        var cue = (style.LearnedStyleCue ?? "").Trim().Trim(',', ' ');
+        var s = tail;
+        if (cue.Length > 0 && !tail.Contains(cue, StringComparison.OrdinalIgnoreCase)) s = s.Length == 0 ? cue : s + ", " + cue;
+        if (s.Length <= MaxStyleSuffixChars) return s;
+        var cut = s.LastIndexOf(", ", MaxStyleSuffixChars, StringComparison.Ordinal);
+        return (cut > 0 ? s[..cut] : s[..MaxStyleSuffixChars]).TrimEnd(',', ' ');
+    }
+
+    /// <summary>멱등 부착 — 이미 포함(대소문자 무시)이면 그대로 · 빈 접미는 원문 그대로 · 빈 원문은 접미만.</summary>
+    public static string ApplyStyleSuffix(string? prompt, string? suffix)
+    {
+        var p = (prompt ?? "").Trim();
+        var s = (suffix ?? "").Trim();
+        if (s.Length == 0) return p;
+        if (p.Length == 0) return s;
+        if (p.Contains(s, StringComparison.OrdinalIgnoreCase)) return p;
+        return p.TrimEnd(',', '.', ' ') + ", " + s;
+    }
+
+    /// <summary>끝에 붙은 스타일 접미 제거(<c>", " + suffix</c> 꼬리만 · 본문 중간 일치는 건드리지 않음).</summary>
+    public static string StripStyleSuffix(string? prompt, string? suffix)
+    {
+        var p = (prompt ?? "").Trim();
+        var s = (suffix ?? "").Trim();
+        if (s.Length == 0 || p.Length == 0) return p;
+        if (string.Equals(p, s, StringComparison.OrdinalIgnoreCase)) return "";
+        var tail = ", " + s;
+        return p.EndsWith(tail, StringComparison.OrdinalIgnoreCase) ? p[..^tail.Length].TrimEnd() : p;
+    }
+
+    /// <summary>
+    /// 복제 화면비 → 스토리보드 내보내기 해상도 — 방향이 같으면 현재 화질 유지, 다르면 FHD 프리셋(9:16 → 1080x1920 · 16:9 → 1920x1080).
+    /// 1:1 등 프리셋 없는 비율은 현재 값 유지.
+    /// </summary>
+    public static string StyleResolutionFor(string? aspectRatio, string? currentResolution)
+    {
+        var current = string.IsNullOrWhiteSpace(currentResolution) ? RenderCostEstimatorService.DefaultResolution : currentResolution.Trim();
+        var (w, h) = StoryboardProject.ParseResolution(current);
+        return (aspectRatio ?? "").Trim() switch
+        {
+            "9:16" => h > w ? current : "1080x1920",
+            "16:9" => w > h ? current : "1920x1080",
+            _ => current,
+        };
+    }
+
     /// <summary>
     /// ✨ 제미나이 4컷 자동 디렉팅 적용 — 컷별 프롬프트 · 카메라 · 듀레이션 일괄 세팅(기존 컷 교체).
     /// 시드는 MasterSeed(없으면 스토리 기반 결정적 시드)로 고정 후 컷별 전파. 빈 샷 목록이면 false(상태 불변).

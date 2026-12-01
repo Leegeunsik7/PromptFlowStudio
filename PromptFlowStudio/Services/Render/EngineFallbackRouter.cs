@@ -1,0 +1,395 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using PromptFlowStudio.Services.Wan;
+
+namespace PromptFlowStudio.Services.Render;
+
+/// <summary>엔진 실패 분류 — <see cref="EngineFallbackRouter.ShouldFallback"/> 가 Quota · Unavailable · RepeatQc 만 우회 대상으로 본다.</summary>
+public enum EngineFailureKind : byte { None, Quota, Unavailable, RepeatQc, Auth, Other }
+
+/// <summary>엔진 1개의 롤링 헬스 스냅샷(UI 필 · 우회 대상 선정용).</summary>
+public sealed record EngineRollingHealth(string Key, int Samples, int Successes, int QcWarnings, int Failures,
+    double SuccessRate, double AvgLatencySec, EngineFailureKind LastFailure, long LastFailureAtMs);
+
+/// <summary>
+/// [PromptFlowStudio] 🛡️ 스마트 멀티 엔진 우회 라우터 — 엔진별 롤링 헬스(성공 · QC 경고 · 지연 · 할당량/불가 실패)를
+///   <c>%LocalAppData%\PromptFlowStudio\engine_health.json</c> 에 영속하고, 1차 엔진이 할당량 소진 · 서비스 불가 · QC 반복 결함으로
+///   실패하면 '구성된(자격 증명 있음 · Enabled)' 보조 엔진 중 가장 건강한 엔진을 고른다.
+///   ▸ Mock 격리: 키에 Mock/Sim 이 들어간 엔진은 명시 허용(<c>allowMock</c>) 없이는 우회 대상에서 제외.
+///   ▸ 루프 방지: 이미 시도한 엔진(<c>tried</c>)과 실패 엔진 자신은 제외 · 작업당 최대 <see cref="MaxFallbackHops"/>회.
+///   ▸ 영속은 원자적(tmp → Move 덮어쓰기)·유계(엔진 <see cref="MaxEngines"/>개 × 샘플 <see cref="WindowSize"/>개) · 손상 파일은 빈 상태로 복구.
+///   ⚠ 렌더 1건당 수 회 호출되는 비핫패스 — 그래도 LINQ 없이 고정 크기 링으로 유지.
+/// </summary>
+public sealed class EngineFallbackRouter
+{
+    public const string FileName = "engine_health.json";
+    /// <summary>엔진당 롤링 샘플 상한.</summary>
+    public const int WindowSize = 40;
+    /// <summary>추적 엔진 수 상한(초과 키는 무시 — 파일 무한 증가 방지).</summary>
+    public const int MaxEngines = 16;
+    /// <summary>엔진 키 길이 상한.</summary>
+    public const int MaxKeyLength = 64;
+    /// <summary>작업 1건당 최대 우회 홉 수(엔진 간 핑퐁 차단).</summary>
+    public const int MaxFallbackHops = 2;
+    /// <summary>최근 할당량/불가 실패 엔진의 감점 유지 시간.</summary>
+    public static readonly TimeSpan FailureCooldown = TimeSpan.FromMinutes(10);
+    /// <summary>지연 샘플 상한(비정상 값 클램프).</summary>
+    public const int MaxLatencyMs = 3_600_000;
+
+    public const string ToggleLabel = "🛡️ 엔진 자동 우회 보호";
+    public const string FallbackBadge = "🛡️ 보조 엔진으로 자동 전환됨";
+
+    private const byte OutcomeSuccess = 0, OutcomeQcWarn = 1, OutcomeQuota = 2, OutcomeUnavailable = 3, OutcomeRepeatQc = 4, OutcomeOther = 5, OutcomeAuth = 6;
+
+    private readonly object _gate = new();
+    private readonly string _path;
+    private readonly Func<long> _clockMs;
+    private readonly Dictionary<string, EngineStats> _stats = new(StringComparer.OrdinalIgnoreCase);
+    private bool _autoFallback = true;
+
+    /// <param name="path">영속 경로(null = 사용자 라이브 경로) · 테스트는 임시 경로 주입.</param>
+    /// <param name="clockMs">유닉스 ms 시계 주입(테스트).</param>
+    public EngineFallbackRouter(string? path = null, Func<long>? clockMs = null)
+    {
+        _path = string.IsNullOrWhiteSpace(path) ? DefaultPath : path;
+        _clockMs = clockMs ?? (() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        Load();
+    }
+
+    /// <summary>사용자 라이브 경로(%LocalAppData%\PromptFlowStudio\engine_health.json).</summary>
+    public static string DefaultPath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PromptFlowStudio", FileName);
+
+    public string FilePath => _path;
+
+    /// <summary>헬스 · 토글 변경 방송(UI 필 갱신). 구독자 예외는 격리.</summary>
+    public event Action? OnChange;
+
+    /// <summary>🛡️ 엔진 자동 우회 보호(기본 ON · 영속).</summary>
+    public bool AutoFallbackEnabled
+    {
+        get { lock (_gate) return _autoFallback; }
+        set
+        {
+            lock (_gate)
+            {
+                if (_autoFallback == value) return;
+                _autoFallback = value;
+                SaveLocked();
+            }
+            Raise();
+        }
+    }
+
+    // ── 기록 ──
+
+    /// <summary>정상 완료 1건(<paramref name="qcWarning"/>=true 면 렌더는 됐으나 QC 결함 — 성공률에서 제외).</summary>
+    public void RecordSuccess(string? engineKey, TimeSpan latency, bool qcWarning = false)
+        => Record(engineKey, qcWarning ? OutcomeQcWarn : OutcomeSuccess, latency);
+
+    /// <summary>실패 1건 — 분류별 집계 + 할당량/불가는 감점 쿨다운 기점 기록.</summary>
+    public void RecordFailure(string? engineKey, EngineFailureKind kind)
+        => Record(engineKey, kind switch
+        {
+            EngineFailureKind.Quota => OutcomeQuota,
+            EngineFailureKind.Unavailable => OutcomeUnavailable,
+            EngineFailureKind.RepeatQc => OutcomeRepeatQc,
+            EngineFailureKind.Auth => OutcomeAuth,
+            _ => OutcomeOther,
+        }, TimeSpan.Zero);
+
+    private void Record(string? engineKey, byte outcome, TimeSpan latency)
+    {
+        var key = NormalizeKey(engineKey);
+        if (key is null) return;
+        lock (_gate)
+        {
+            if (!_stats.TryGetValue(key, out var s))
+            {
+                if (_stats.Count >= MaxEngines) return;
+                s = new EngineStats();
+                _stats[key] = s;
+            }
+            var ms = (int)Math.Clamp(latency.TotalMilliseconds, 0, MaxLatencyMs);
+            s.Push(outcome, ms);
+            if (outcome is OutcomeQuota or OutcomeUnavailable or OutcomeRepeatQc or OutcomeAuth)
+            {
+                s.LastFailure = outcome;
+                s.LastFailureAtMs = _clockMs();
+            }
+            SaveLocked();
+        }
+        Raise();
+    }
+
+    // ── 조회 ──
+
+    /// <summary>엔진 헬스 스냅샷(샘플 없음 = null).</summary>
+    public EngineRollingHealth? Snapshot(string? engineKey)
+    {
+        var key = NormalizeKey(engineKey);
+        if (key is null) return null;
+        lock (_gate)
+        {
+            if (!_stats.TryGetValue(key, out var s) || s.Count == 0) return null;
+            int ok = 0, warn = 0, fail = 0; long latSum = 0; int latN = 0;
+            for (var i = 0; i < s.Count; i++)
+            {
+                var o = s.Outcomes[i];
+                if (o == OutcomeSuccess) ok++;
+                else if (o == OutcomeQcWarn) warn++;
+                else fail++;
+                if (o is OutcomeSuccess or OutcomeQcWarn && s.LatencyMs[i] > 0) { latSum += s.LatencyMs[i]; latN++; }
+            }
+            return new EngineRollingHealth(key, s.Count, ok, warn, fail, (double)ok / s.Count,
+                latN == 0 ? 0 : latSum / 1000.0 / latN, ToKind(s.LastFailure), s.LastFailureAtMs);
+        }
+    }
+
+    /// <summary>UI 필 문구 — <c>성공 96% · 평균 18s</c> · 샘플 없으면 null.</summary>
+    public string? SummaryLabel(string? engineKey)
+        => Snapshot(engineKey) is { } h ? FormatSummary(h) : null;
+
+    /// <summary>순수 포맷터(테스트 고정) — 평균 지연이 없으면 성공률만.</summary>
+    public static string FormatSummary(EngineRollingHealth h)
+    {
+        ArgumentNullException.ThrowIfNull(h);
+        var pct = ((int)Math.Round(h.SuccessRate * 100, MidpointRounding.AwayFromZero)).ToString(CultureInfo.InvariantCulture);
+        return h.AvgLatencySec > 0
+            ? "성공 " + pct + "% · 평균 " + ((int)Math.Round(h.AvgLatencySec, MidpointRounding.AwayFromZero)).ToString(CultureInfo.InvariantCulture) + "s"
+            : "성공 " + pct + "%";
+    }
+
+    /// <summary>
+    /// 우회 점수 — 샘플 없음 0.5(중립) · 성공률 기반 · 쿨다운 내 할당량/불가/반복 QC 실패는 −1 감점(최후 후보) · 지연은 동점 분리(초당 0.001).
+    /// </summary>
+    public double Score(string? engineKey)
+    {
+        var h = Snapshot(engineKey);
+        if (h is null) return 0.5;
+        var score = h.SuccessRate - h.AvgLatencySec * 0.001;
+        if (h.LastFailure is EngineFailureKind.Quota or EngineFailureKind.Unavailable or EngineFailureKind.RepeatQc or EngineFailureKind.Auth)
+        {
+            var age = _clockMs() - h.LastFailureAtMs;
+            if (age >= 0 && age < (long)FailureCooldown.TotalMilliseconds) score -= 1.0;
+        }
+        return score;
+    }
+
+    // ── 우회 대상 선정 ──
+
+    /// <summary>
+    /// 보조 엔진 선정 — 실패 엔진 · 이미 시도한 엔진 · 미구성(<c>Enabled=false</c> = API 키/실행파일 없음) · Mock(명시 허용 없으면)은 제외,
+    /// 남은 후보 중 <see cref="Score"/> 최고(동점은 등록 순서). 토글 OFF · 홉 상한 도달 · 후보 없음 = null.
+    /// </summary>
+    public IVideoGenerationEngine? SelectFallback(IReadOnlyList<IVideoGenerationEngine>? engines, string? failedKey,
+        IReadOnlyCollection<string>? tried = null, bool allowMock = false)
+    {
+        if (engines is null || engines.Count == 0 || !AutoFallbackEnabled) return null;
+        if (tried is not null && tried.Count > MaxFallbackHops) return null;   // 1차 + 최대 홉 소진
+        IVideoGenerationEngine? best = null;
+        var bestScore = double.NegativeInfinity;
+        for (var i = 0; i < engines.Count; i++)
+        {
+            var e = engines[i];
+            if (e is null) continue;
+            string key; bool enabled;
+            try { key = e.Key; enabled = e.Enabled; }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("EngineRouter.Probe", ex); continue; }
+            if (string.IsNullOrWhiteSpace(key) || !enabled) continue;
+            if (failedKey is not null && string.Equals(key, failedKey, StringComparison.OrdinalIgnoreCase)) continue;
+            if (!allowMock && IsMockKey(key)) continue;
+            if (Contains(tried, key)) continue;
+            var sc = Score(key);
+            if (sc > bestScore) { best = e; bestScore = sc; }
+        }
+        return best;
+    }
+
+    /// <summary>우회 대상 실패 분류인지(할당량 · 서비스 불가 · QC 반복 결함). 인증 오류는 사용자 조치가 필요하므로 숨기지 않는다.</summary>
+    public static bool ShouldFallback(EngineFailureKind kind)
+        => kind is EngineFailureKind.Quota or EngineFailureKind.Unavailable or EngineFailureKind.RepeatQc;
+
+    /// <summary>Mock/시뮬레이션 엔진 키 판정.</summary>
+    public static bool IsMockKey(string? key)
+        => !string.IsNullOrEmpty(key) && (key.Contains("Mock", StringComparison.OrdinalIgnoreCase) || key.Contains("Simul", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// 실패 메시지 분류 — 할당량(Arrearage/quota/할당량/FreeTier/429 소진) · 불가(503/502/오프라인/회로 차단/시간 초과/미구성) · 인증(401/InvalidApiKey) · 기타.
+    /// 할당량을 인증보다 먼저 본다(DashScope 할당량 응답에 'API 키' 문구가 섞일 수 있음).
+    /// </summary>
+    public static EngineFailureKind Classify(string? message)
+    {
+        if (string.IsNullOrWhiteSpace(message)) return EngineFailureKind.Other;
+        var m = message;
+        if (Has(m, "Arrearage") || Has(m, "quota") || m.Contains("할당량", StringComparison.Ordinal) || Has(m, "FreeTier")
+            || TransientRetryPolicy.HasStatusToken(m, "429") || Has(m, "Too Many Requests") || Has(m, "throttl") || Has(m, "rate limit")
+            || m.Contains("속도 제한", StringComparison.Ordinal) || m.Contains("소진", StringComparison.Ordinal))
+            return EngineFailureKind.Quota;
+        if (Has(m, "InvalidApiKey") || TransientRetryPolicy.HasStatusToken(m, "401") || Has(m, "Unauthorized") || Has(m, "AccessDenied")
+            || m.Contains("인증 실패", StringComparison.Ordinal))
+            return EngineFailureKind.Auth;
+        if (TransientRetryPolicy.HasStatusToken(m, "503") || TransientRetryPolicy.HasStatusToken(m, "502") || TransientRetryPolicy.HasStatusToken(m, "504")
+            || Has(m, "Unavailable") || Has(m, "Bad Gateway") || Has(m, "offline") || m.Contains("오프라인", StringComparison.Ordinal)
+            || m.StartsWith(ProviderCircuitBreaker.OpenMessagePrefix, StringComparison.Ordinal) || m.Contains("회로 차단", StringComparison.Ordinal)
+            || Has(m, "timed out") || Has(m, "timeout") || m.Contains("시간 초과", StringComparison.Ordinal)
+            || m.Contains("구성되지 않았", StringComparison.Ordinal) || m.Contains("미구성", StringComparison.Ordinal)
+            || m.Contains("연결할 수 없", StringComparison.Ordinal) || Has(m, "connection refused"))
+            return EngineFailureKind.Unavailable;
+        return EngineFailureKind.Other;
+    }
+
+    /// <summary>우회 안내 문구(배지 + 대상 표시 이름 + 사유).</summary>
+    public static string BuildFallbackNotice(string? displayName, EngineFailureKind reason)
+        => FallbackBadge + " → " + (string.IsNullOrWhiteSpace(displayName) ? "보조 엔진" : displayName.Trim()) + " (" + ReasonKo(reason) + ")";
+
+    public static string ReasonKo(EngineFailureKind k) => k switch
+    {
+        EngineFailureKind.Quota => "1차 엔진 할당량/속도 제한",
+        EngineFailureKind.Unavailable => "1차 엔진 서비스 불가",
+        EngineFailureKind.RepeatQc => "1차 엔진 QC 반복 결함",
+        EngineFailureKind.Auth => "1차 엔진 인증 실패",
+        _ => "1차 엔진 실패",
+    };
+
+    /// <summary>시도 엔진 목록 직렬화(메타 저장용 · 쉼표 구분) ↔ 역직렬화.</summary>
+    public static string JoinTried(IReadOnlyCollection<string> tried) => string.Join(",", tried);
+
+    public static List<string> ParseTried(string? csv)
+    {
+        var list = new List<string>();
+        if (string.IsNullOrWhiteSpace(csv)) return list;
+        foreach (var part in csv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            if (part.Length <= MaxKeyLength && !Contains(list, part)) list.Add(part);
+        return list;
+    }
+
+    // ── 내부 ──
+
+    private static bool Has(string s, string token) => s.Contains(token, StringComparison.OrdinalIgnoreCase);
+
+    private static bool Contains(IReadOnlyCollection<string>? set, string key)
+    {
+        if (set is null) return false;
+        foreach (var s in set) if (string.Equals(s, key, StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
+
+    private static string? NormalizeKey(string? key)
+    {
+        var k = (key ?? "").Trim();
+        if (k.Length == 0) return null;
+        return k.Length > MaxKeyLength ? k[..MaxKeyLength] : k;
+    }
+
+    private static EngineFailureKind ToKind(byte o) => o switch
+    {
+        OutcomeQuota => EngineFailureKind.Quota,
+        OutcomeUnavailable => EngineFailureKind.Unavailable,
+        OutcomeRepeatQc => EngineFailureKind.RepeatQc,
+        OutcomeAuth => EngineFailureKind.Auth,
+        OutcomeOther => EngineFailureKind.Other,
+        _ => EngineFailureKind.None,
+    };
+
+    private void Raise()
+    {
+        try { OnChange?.Invoke(); }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("EngineRouter.OnChange", ex); }
+    }
+
+    private void Load()
+    {
+        try
+        {
+            if (!File.Exists(_path)) return;
+            var dto = JsonSerializer.Deserialize<HealthFile>(File.ReadAllText(_path));
+            if (dto is null) return;
+            _autoFallback = dto.AutoFallback;
+            if (dto.Engines is null) return;
+            foreach (var kv in dto.Engines)
+            {
+                if (_stats.Count >= MaxEngines) break;
+                var key = NormalizeKey(kv.Key);
+                if (key is null || kv.Value is null || _stats.ContainsKey(key)) continue;
+                var s = new EngineStats { LastFailure = kv.Value.LastFailure <= OutcomeAuth ? kv.Value.LastFailure : OutcomeOther, LastFailureAtMs = kv.Value.LastFailureAtMs };
+                var o = kv.Value.Outcomes ?? Array.Empty<byte>();
+                var l = kv.Value.LatencyMs ?? Array.Empty<int>();
+                var start = Math.Max(0, o.Length - WindowSize);   // 유계 — 오래된 샘플부터 버림
+                for (var i = start; i < o.Length; i++)
+                    s.Push(o[i] <= OutcomeAuth ? o[i] : OutcomeOther, i < l.Length ? Math.Clamp(l[i], 0, MaxLatencyMs) : 0);
+                _stats[key] = s;
+            }
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            Program.Log("EngineRouter.Load", ex);   // 손상 — 빈 상태로 시작(다음 기록이 원자적으로 덮어씀)
+            _stats.Clear();
+            _autoFallback = true;
+        }
+    }
+
+    private void SaveLocked()
+    {
+        try
+        {
+            var dto = new HealthFile { AutoFallback = _autoFallback, Engines = new Dictionary<string, EngineDto>(_stats.Count, StringComparer.Ordinal) };
+            foreach (var kv in _stats)
+            {
+                var s = kv.Value;
+                var o = new byte[s.Count]; var l = new int[s.Count];
+                for (var i = 0; i < s.Count; i++) { o[i] = s.Outcomes[i]; l[i] = s.LatencyMs[i]; }
+                dto.Engines[kv.Key] = new EngineDto { Outcomes = o, LatencyMs = l, LastFailure = s.LastFailure, LastFailureAtMs = s.LastFailureAtMs };
+            }
+            var dir = Path.GetDirectoryName(_path);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            var tmp = _path + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(dto));
+            File.Move(tmp, _path, overwrite: true);   // 원자적 교체 — 쓰는 중 종료돼도 기존 파일 보존
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            Program.Log("EngineRouter.Save", ex);
+        }
+    }
+
+    /// <summary>시간순(오래된 → 최신) 고정 크기 링 — 꽉 차면 앞쪽을 밀어낸다(최대 40개라 시프트 비용 무시 가능).</summary>
+    private sealed class EngineStats
+    {
+        public readonly byte[] Outcomes = new byte[WindowSize];
+        public readonly int[] LatencyMs = new int[WindowSize];
+        public int Count;
+        public byte LastFailure = OutcomeSuccess;
+        public long LastFailureAtMs;
+
+        public void Push(byte outcome, int latencyMs)
+        {
+            if (Count == WindowSize)
+            {
+                Array.Copy(Outcomes, 1, Outcomes, 0, WindowSize - 1);
+                Array.Copy(LatencyMs, 1, LatencyMs, 0, WindowSize - 1);
+                Count--;
+            }
+            Outcomes[Count] = outcome;
+            LatencyMs[Count] = latencyMs;
+            Count++;
+        }
+    }
+
+    private sealed class HealthFile
+    {
+        [JsonPropertyName("autoFallback")] public bool AutoFallback { get; set; } = true;
+        [JsonPropertyName("engines")] public Dictionary<string, EngineDto>? Engines { get; set; }
+    }
+
+    private sealed class EngineDto
+    {
+        [JsonPropertyName("o")] public byte[]? Outcomes { get; set; }
+        [JsonPropertyName("ms")] public int[]? LatencyMs { get; set; }
+        [JsonPropertyName("lastFailure")] public byte LastFailure { get; set; }
+        [JsonPropertyName("lastFailureAtMs")] public long LastFailureAtMs { get; set; }
+    }
+}

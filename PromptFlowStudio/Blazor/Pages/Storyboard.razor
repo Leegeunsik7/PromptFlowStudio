@@ -40,6 +40,7 @@
 @inject PromptFlowStudio.Services.Ui.StudioNavigationService StudioNav
 @inject PromptFlowStudio.Services.Ui.StoryboardToShortsFactoryBridge ShotBridge
 @inject PromptFlowStudio.ViewModels.StoryboardViewModel Vm
+@inject PromptFlowStudio.Services.Gallery.GalleryMediaService GalleryMedia
 @inject PromptFlowStudio.Services.Render.IRenderQueueService RenderQueue
 @inject PromptFlowStudio.Services.Render.FFmpegVideoStitchService Stitcher
 @inject PromptFlowStudio.Services.Render.StoryboardStitchService SbStitch
@@ -84,6 +85,17 @@
         <div class="sb-gemdir">
             <input class="sb-gemdir-in" @bind="_directorStory" @bind:event="oninput" placeholder="한 줄 스토리 — 예) 우리 아기 첫 걸음마 하던 날" disabled="@(_directing || Jobs.IsRunning)" />
             <button class="sb-tbtn wiz" @onclick="OnGeminiDirect" disabled="@(_directing || Jobs.IsRunning || string.IsNullOrWhiteSpace(_directorStory))" title="스토리를 4개 컷(전경 · 클로즈업 · 액션 · 앰비언트 엔딩)의 프롬프트 · 추천 카메라 앵글 · 듀레이션으로 자동 분할합니다">@(_directing ? "⏳ 디렉팅 중..." : "✨ 제미나이 4컷 자동 디렉팅")</button>
+        </div>
+
+        @* 🧬 스타일 가져오기 — 갤러리 Clone Style(스타일 꼬리 · 학습 레시피 · 화면비)을 4컷 전 컷에 1클릭 적용(멱등 · 교체 시 누적 없음) *@
+        <div class="sb-style-clone" data-storyboard-style-clone="@(Vm.AppliedStyle is null ? "off" : "on")">
+            <button class="sb-tbtn" data-storyboard-import-style="1" @onclick="ImportClonedStyle" disabled="@(Jobs.IsRunning || Jobs.IsMerging)"
+                    title="갤러리에서 🧬 복제한 스타일(스타일 꼬리 · 학습 레시피 단서 · 화면비)을 4컷 전체에 한 번에 적용합니다 — 컷이 비어 있으면 원본 주제로 4컷을 먼저 구성">🧬 스타일 가져오기</button>
+            @if (Vm.AppliedStyle is { } appliedStyle)
+            {
+                <span class="sb-style-chip" title="@(PromptFlowStudio.ViewModels.StoryboardViewModel.StyleSuffixOf(appliedStyle))">🧬 @(appliedStyle.SourceTitle) · @(appliedStyle.AspectRatio)</span>
+                <button class="sb-tbtn" @onclick="ClearClonedStyle" disabled="@(Jobs.IsRunning || Jobs.IsMerging)" title="적용한 스타일 접미를 전 컷에서 걷어냅니다(컷 본문 보존)">✕ 스타일 해제</button>
+            }
         </div>
 
         <div class="sb-milestone" aria-label="아기 성장 다이어리 4컷 프리셋">
@@ -1409,6 +1421,8 @@
     .sb-qa.reject { color: #dc2626; background: color-mix(in srgb, #ef4444 15%, transparent); }
     .sb-gemdir { display: flex; gap: 8px; align-items: center; margin: 0 0 10px; }
     .sb-milestone { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 0 0 10px; }
+    .sb-style-clone { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 0 0 8px; }
+    .sb-style-chip { font-size: 12px; font-weight: 700; padding: 3px 10px; border-radius: 999px; color: #c4b5fd; border: 1px solid rgba(196,181,253,.4); background: rgba(196,181,253,.08); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .sb-ms-chip { font: 700 12px inherit; padding: 6px 12px; border-radius: 999px; border: 1px solid var(--line); background: var(--card-2); color: var(--text-primary); cursor: pointer; }
     .sb-ms-chip.on { border-color: #ff9ec7; background: rgba(255,158,199,.18); }
     .sb-ms-sel, .sb-ms-feat { font: 600 12px inherit; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--card-2); color: var(--text-primary); }
@@ -3324,6 +3338,36 @@
     private PromptFlowStudio.Services.Render.BabyBgmKind _shortsBgm = PromptFlowStudio.Services.Render.BabyBgmKind.Lullaby;
     private bool _shortsBusy;
     private CancellationTokenSource? _shortsCts;
+
+    /// <summary>🧬 갤러리 최근 복제 스타일 → 4컷 전 컷 적용 + 화면비 → 내보내기 해상도(방향 같으면 현재 화질 유지).</summary>
+    private void ImportClonedStyle()
+    {
+        if (Jobs.IsRunning || Jobs.IsMerging) { ShowToast("생성/병합 중에는 사용할 수 없습니다."); return; }
+        var style = GalleryMedia.PeekRecentStyleClone();
+        if (style is null) { ShowToast("🧬 가져올 스타일이 없습니다 — 갤러리에서 클립의 🧬 버튼으로 먼저 복제하세요(30분 보관)"); return; }
+        try
+        {
+            if (ReferenceEquals(Vm.Project, _project)) Vm.PullFromProject();   // 🍼 4컷 프리셋이 씬에 직접 쓴 최신 문구를 덱에 먼저 반영
+            var n = Vm.ApplyStyleClone(style, 4);
+            if (n == 0) { ShowToast("스타일 적용 실패 — 복제 스타일에 프롬프트가 없습니다"); return; }
+            var res = PromptFlowStudio.ViewModels.StoryboardViewModel.StyleResolutionFor(style.AspectRatio, _project.ExportResolution);
+            _project.ExportResolution = res;
+            if (ReferenceEquals(Vm.Project, _project)) Vm.FlushToProject();
+            ShowToast("🧬 '" + style.SourceTitle + "' 스타일을 " + n.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷에 적용 · " + style.AspectRatio + " → " + res);
+        }
+        catch (Exception ex) { Program.Log("Storyboard.ImportStyle", ex); ShowToast("스타일 적용 실패"); }
+    }
+
+    private void ClearClonedStyle()
+    {
+        if (Jobs.IsRunning || Jobs.IsMerging) return;
+        try
+        {
+            if (Vm.ClearAppliedStyle() && ReferenceEquals(Vm.Project, _project)) Vm.FlushToProject();
+            ShowToast("🧬 스타일을 해제했습니다 — 컷 본문은 그대로입니다");
+        }
+        catch (Exception ex) { Program.Log("Storyboard.ClearStyle", ex); }
+    }
 
     private void ApplyMilestone(PromptFlowStudio.Services.Storyboard.BabyMilestonePresetKind kind)
     {

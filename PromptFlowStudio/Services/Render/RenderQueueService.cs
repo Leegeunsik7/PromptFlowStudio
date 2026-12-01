@@ -187,6 +187,12 @@ public sealed partial class RenderQueueService : IRenderQueueService
             job.CompletedAt = null;
             job.UserRetryCount++;
             ResetRunInfo(job);
+            if (job.Metadata is { } m && m.ContainsKey(MetaEngineFallbackTried))
+            {
+                var meta = new Dictionary<string, string>(m, StringComparer.Ordinal);
+                ClearEngineFallbackMeta(meta);   // 🛡️ 수동 재시도 — 이전 우회 시도 목록이 남아 모든 엔진이 '시도함'으로 막히지 않도록
+                job.Metadata = meta;
+            }
         }
         Raise();
         PersistCheckpoint();
@@ -227,6 +233,7 @@ public sealed partial class RenderQueueService : IRenderQueueService
             meta.Remove(MetaQcDegraded);
             meta.Remove(MetaQcDiagnosis);
             meta.Remove(MetaQcRawPrompt);
+            ClearEngineFallbackMeta(meta);   // 🛡️ 사용자 재생성 — 1차 엔진부터 다시(필요 시 자동 우회 재개)
             var prev = int.TryParse(MultiDurationPlanner.MetaOf(job, MultiCutContinuity.MetaRegenCount), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var n) ? n : 0;
             meta[MultiCutContinuity.MetaRegenCount] = (prev + 1).ToString(System.Globalization.CultureInfo.InvariantCulture);
             if (editedPrompt is not null) meta[MultiCutContinuity.MetaRawPrompt] = editedPrompt;   // 다음 수정 입력 초깃값
@@ -376,6 +383,7 @@ public sealed partial class RenderQueueService : IRenderQueueService
                     job.CompletedAt = DateTimeOffset.Now;
                 }
                 RecordThroughputSample((long)(DateTimeOffset.Now - startedAt).TotalMilliseconds, JobWeight(job));   // ⏱️ ETA 롤링 평균
+                RecordEngineSuccess(job, DateTimeOffset.Now - startedAt);   // 🛡️ 엔진 성공률 · 평균 지연
                 WriteRenderMeta(job, startedAt);
                 await ChainDurationCutAsync(job, ct).ConfigureAwait(false);
             }
@@ -391,6 +399,7 @@ public sealed partial class RenderQueueService : IRenderQueueService
             {
                 if (TryOomDownscaleRetry(job, ex.Message))
                     Program.Log("RenderQueue.OomRetry", new InvalidOperationException(OomRetryNotice + " → " + job.Resolution, ex));
+                else if (TryEngineFallback(job, ex.Message)) { }   // 🛡️ 할당량/서비스 불가 → 구성된 보조 엔진으로 Queued 복귀(격리 대신 · 실패 헬스는 내부 기록)
                 else
                 {
                     // 🧯 결함 격리: 이 작업만 Failed+Quarantined 로 격리하고 루프는 다음 대기 작업으로 계속(전체 큐 중단 없음).
@@ -717,6 +726,7 @@ public sealed partial class RenderQueueService : IRenderQueueService
             var healedBefore = MultiDurationPlanner.MetaOf(job, MetaQcSelfHealed) == "true";
             if (healedBefore)
             {
+                if (TryQcFallbackLocked(job)) return true;   // 🛡️ QC 반복 결함 → 보조 엔진 1회 재렌더(Queued 복귀)
                 job.Metadata = MultiDurationPlanner.WithMeta(job.Metadata, MetaQcDegraded, report.SummaryKo);
                 job.ErrorMessage = "⚠ 자동 재시도 후에도 QC 경고: " + report.SummaryKo;
                 return false;
