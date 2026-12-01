@@ -75,6 +75,7 @@ public sealed partial class RenderQueueService
             if (_checkpointPath is not null || _disposed) return 0;
             _checkpointPath = Path.GetFullPath(path);
         }
+        SweepStaleCheckpointTemp(_checkpointPath);
         var restored = RestoreCheckpoint(_checkpointPath);
         if (restored > 0) Raise();
         PersistCheckpoint();   // 정규화(중단 표시 반영) 즉시 기록 — 재크래시 시에도 중단 이력 유지
@@ -190,6 +191,23 @@ public sealed partial class RenderQueueService
     private bool IsRecoverableUnsafe(BatchRenderJob job)
         => _recovered.Contains(job.JobId)
            && (job.Status == BatchJobStatus.Pending || (job.Status == BatchJobStatus.Failed && job.WasInterrupted));
+
+    /// <summary>직전 세션이 tmp 기록 ~ Move 사이에 죽어 남긴 <c>.tmp</c> 고아 회수(본 파일은 보존 · 실패 격리).</summary>
+    internal static bool SweepStaleCheckpointTemp(string path)
+    {
+        var tmp = path + ".tmp";
+        try
+        {
+            if (!File.Exists(tmp)) return false;
+            File.Delete(tmp);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            Program.Log("RenderQueue.CheckpointTmpSweep", ex);
+            return false;
+        }
+    }
 
     /// <summary>구조 전이 직후 호출 — 비활성이면 무동작. 실패는 격리(큐 동작 무영향).</summary>
     private void PersistCheckpoint()

@@ -948,7 +948,11 @@ public sealed partial class RenderQueueService : IRenderQueueService
         {
             if (_disposed) return;
             _disposed = true;
+            // 🛑 정상 종료: 처리 중 작업을 즉시 Queued 로 복귀(워커 취소 경로와 동일 의미) — 비동기 워커가 기록하기 전에
+            //    프로세스가 끝나도 재기동 시 '이전 세션에서 중단됨'(Failed) 오판 없이 Pending 으로 복원된다.
+            if (_activeJob is { Status: BatchJobStatus.Processing } active) { active.Status = BatchJobStatus.Queued; active.ProgressPercent = 0; }
         }
+        PersistCheckpoint();   // 동기 플러시(실패 격리) — 취소 전 최종 스냅샷 확정
         try { _shutdown.Cancel(); } catch (ObjectDisposedException) { }
         _shutdown.Dispose();
         OnChange = null;

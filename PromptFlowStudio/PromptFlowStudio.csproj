@@ -49,6 +49,12 @@
     <EmbeddedResource Remove="tools/**" />
   </ItemGroup>
 
+  <!-- 개발 전용 산출물(graphify 지식 그래프) — Content/None 글롭이 *.json 을 집어 퍼블리시·인스톨러로 새던 누수 차단. -->
+  <ItemGroup>
+    <Content Remove="graphify-out/**" />
+    <None Remove="graphify-out/**" />
+  </ItemGroup>
+
   <ItemGroup>
     <PackageReference Include="Microsoft.AspNetCore.Components.WebView.WindowsForms" Version="8.0.10" />
     <PackageReference Include="Microsoft.Extensions.Configuration.Json" Version="8.0.1" />

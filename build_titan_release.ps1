@@ -84,6 +84,13 @@ if ($LASTEXITCODE -ne 0) { Fail "dotnet publish 종료 코드 $LASTEXITCODE" 20 
 
 $exe = Join-Path $OutputDir 'PromptFlowStudio.exe'
 if (-not (Test-Path -LiteralPath $exe)) { Fail "퍼블리시 산출물에 PromptFlowStudio.exe 가 없습니다." 21 }
+# 런타임 필수 자산(BlazorWebView 물리 wwwroot · 공유 RCL _pfs · 설정) 누락 / 개발 전용 산출물 누수 차단 — 서명·인스톨러 전에 실패.
+foreach ($req in @('wwwroot\index.html', 'wwwroot\_pfs\hud-theme.css', 'appsettings.json')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $OutputDir $req))) { Fail "퍼블리시 산출물에 런타임 자산이 없습니다: $req" 23 }
+}
+foreach ($dev in @('graphify-out', '.claude', 'obj')) {
+    if (Test-Path -LiteralPath (Join-Path $OutputDir $dev)) { Fail "개발 전용 산출물이 퍼블리시에 포함되었습니다: $dev" 24 }
+}
 
 # Authenticode(선택) — scripts\sign_authenticode.ps1 위임. 인증서 미제공이면 0(건너뜀), -RequireAuthenticode 면 실패.
 $authenticodeSigned = $false
