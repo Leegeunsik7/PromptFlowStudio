@@ -1,17 +1,17 @@
 # STATUS (2026-12-01)
 
-## 최근 작업 — Phase 4 · Step 4.2: 🧠 플루토 학습 뇌 한/영 의미 점수 · 📤/📥 JSON 백업 병합 · 감사 보강
-- 의미 점수: `GetLearnedGuidanceForPrompt` 순위 = 📌 고정(관련 규칙 중) → 관련도 × 가중치 배율(1~2) — 관련도 = 키워드 일치(한글 조사 · 영문 복수형) + 공유 도메인 개념(night · portrait · animal · action · landscape, 한/영 동의어)
-- Tokenize: 한글↔영문 경계 분리(`neon밤거리`) · 1음절 개념어(밤 · 숲 · 산 · 춤) 유지 · `산책`≠`산`
-- `ExportMemoryJson`/`ExportMemoryToFile`(exports\pluto_brain_*.json 원자 · 비덮어쓰기) · `ImportAndMergeMemoryJson` → `추가 N건, 병합 N건`
-- 병합: Id/내용 중복 → 높은 가중치 · 📌 OR · 키워드/네거티브 합집합 · 현재 학습 비삭제 · 200건/📌50건 한도(초과분 제외/미고정 흡수)
-- Settings `?tab=learning`: 📤 학습 뇌 내보내기(파일 + 클립보드) · 📥 학습 뇌 가져오기(병합)(붙여넣기 · 📂 파일)
-- 감사 수정: 1 MiB/1000건 초과 거부 · 제어문자/주입 문자 정화 · 미래 시각 클램프(로드 포함 — 감쇠 영구 회피 차단) · seed Id 탈취 재발번 · 반대 종류 동일 앵커 충돌 제외 · 파일 크기 사전 검사 + 읽기~병합 단일 바쁨 게이트
+## 최근 작업 — Phase 4 · Step 4.3: ☑️ 미디어 앨범 일괄 선택 액션 · 💽 디스크 점유 요약 · 감사 보강
+- `☑️ 일괄 선택` + `전체 선택/해제` · 1개 이상 선택 시 sticky 일괄 액션 바(`data-gallery-batch-bar`)
+- 👍 `LearnChecked`: Mock/스냅샷/샘플/이미 학습 건너뜀 · 동일 레시피 1회 기록(멱등) · 항목별 예외 격리 · 결과 `추가/건너뜀/실패`
+- 📦 `ExportItemsToZip(Async)`: `MediaRoot\exports\album_batch_시각.zip` · `.part` 원자 이동 · 엔트리 `이름 (2).mp4` 중복 해소 · 기존 ZIP 비덮어쓰기
+- 🗑️ 일괄 삭제(Checked/Mock/Search) 전 호버·인스펙터·라이트박스 `<video>` 전부 언마운트(`ReleaseAllPlayersAsync`)
+- 💽 헤더 `총 N개 · 1.42 GB`(미디어+.meta.json+.poster.jpg 실측 · 스레드풀 · 목록 구성 변경 시에만 재계산)
+- 감사 수정: 필터/검색/칩 변경 시 숨겨진 체크 자동 해제 · 사이드카 잠금 시 유령 카드 방지(영상 삭제 후 사이드카 실패 비치명 + 재시도) · 빈/취소 ZIP 미생성(.part 정리)
 
 ## 검증
 - Desktop/Tests Release `-m:2 -p:BuildInParallel=false -warnaserror` 0W/0E
-- 대상 xUnit 163/163(지정 4클래스 · `PlutoVideoLearningMemoryTests` 46건, MaxCpuCount=2) · 전체 스위트 미실행
-- Pluto 9/6/2 불변 · DI 변경 없음 · 모바일 빌드 미실행
+- 대상 xUnit 192/192(지정 4클래스 + SuiteRefineQuoteResolutionSelectTests, MaxCpuCount=2) · 전체 스위트 미실행
+- Pluto 9/6/2 불변 · DI 변경 없음 · 모바일 빌드 미실행(공유 파일 수정 — BCL만 사용)
 
 ## 다음
-- 실기: 설정 → 학습 뇌 내보내기 → 다른 PC 가져오기 확인
+- 실기: 재생 중 클립 포함 일괄 삭제 · 4K 다수 ZIP 내보내기 진행/취소 확인

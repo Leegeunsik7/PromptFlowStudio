@@ -268,18 +268,23 @@ public sealed class GalleryMediaService
         try
         {
             if (File.Exists(target.FilePath)) DeleteWithLockRetry(target.FilePath);
-            var meta = MetaPathFor(target.FilePath);
-            if (File.Exists(meta)) File.Delete(meta);
-            // 🧹 포스터(.poster.jpg)는 스캔에서 숨겨지므로 함께 지우지 않으면 고아 파일로 누적
-            var poster = PosterPathFor(target.FilePath);
-            if (File.Exists(poster)) { try { File.Delete(poster); } catch (IOException ex) { Program.Log("GalleryMedia.DeletePoster", ex); } }
-            return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
             Program.Log("GalleryMedia.Delete", ex);
             return false;
         }
+        // 미디어가 지워진 뒤의 사이드카 실패는 비치명 — false 를 돌려주면 영상 없는 유령 카드가 목록에 남음(정리 도구가 고아로 회수)
+        TryDeleteSidecar(MetaPathFor(target.FilePath), "GalleryMedia.DeleteMeta");
+        // 🧹 포스터(.poster.jpg)는 스캔에서 숨겨지므로 함께 지우지 않으면 고아 파일로 누적
+        TryDeleteSidecar(PosterPathFor(target.FilePath), "GalleryMedia.DeletePoster");
+        return true;
+    }
+
+    private static void TryDeleteSidecar(string path, string tag)
+    {
+        try { if (File.Exists(path)) DeleteWithLockRetry(path); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { Program.Log(tag, ex); }
     }
 
     /// <summary>
@@ -1111,6 +1116,148 @@ public sealed class GalleryMediaService
         return (copied, targetDirectory);
     }
 
+    // ── 📦 선택 항목 ZIP 내보내기 · 💽 디스크 점유 요약 ──
+    public const string BatchZipPrefix = "album_batch_";
+    public const string PartSuffix = ".part";
+
+    /// <summary>기본 일괄 ZIP 경로 — <c>{mediaRoot}\exports\album_batch_yyyyMMdd_HHmmss.zip</c>.</summary>
+    public static string DefaultBatchZipPath(string mediaRoot, DateTime now)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(mediaRoot);
+        return Path.Combine(mediaRoot, "exports", BatchZipPrefix + now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture) + ".zip");
+    }
+
+    /// <summary>ZIP 엔트리 이름 충돌 회피 — 같은 파일명(다른 하위 폴더)은 <c>이름 (2).mp4</c> 로 구분(대소문자 무시).</summary>
+    public static string UniqueEntryName(string fileName, HashSet<string> used)
+    {
+        ArgumentNullException.ThrowIfNull(used);
+        if (used.Add(fileName)) return fileName;
+        var stem = Path.GetFileNameWithoutExtension(fileName);
+        var ext = Path.GetExtension(fileName);
+        for (var n = 2; ; n++)
+        {
+            var candidate = stem + " (" + n.ToString(CultureInfo.InvariantCulture) + ")" + ext;
+            if (used.Add(candidate)) return candidate;
+        }
+    }
+
+    /// <summary>
+    /// 📦 선택 미디어 + 사이드카 <c>.meta.json</c> 을 ZIP 으로 원자 저장 — <c>.part</c> 임시 파일에 쓴 뒤 이동.
+    /// 샘플·부재 파일 제외([부분 구제] 읽기 실패 건 건너뜀) · 담을 항목 0개면 빈 ZIP 미생성 · 실패/취소 시 <c>.part</c> 삭제.
+    /// 대상 경로가 이미 있으면 <c>(2)</c> 접미사로 비켜 감(기존 ZIP 보존).
+    /// </summary>
+    public static GalleryZipExportResult ExportItemsToZip(IReadOnlyList<GalleryItem> items, string zipPath, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        ArgumentException.ThrowIfNullOrWhiteSpace(zipPath);
+        var dir = Path.GetDirectoryName(Path.GetFullPath(zipPath))!;
+        Directory.CreateDirectory(dir);
+        var part = zipPath + PartSuffix;
+        int added = 0, skipped = 0;
+        try
+        {
+            using (var fs = new FileStream(part, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var zip = new System.IO.Compression.ZipArchive(fs, System.IO.Compression.ZipArchiveMode.Create))
+            {
+                var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (var i = 0; i < items.Count; i++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var it = items[i];
+                    if (it is null || it.IsSample || !File.Exists(it.FilePath)) { skipped++; continue; }
+                    var entryName = UniqueEntryName(Path.GetFileName(it.FilePath), used);
+                    if (!TryAddEntry(zip, it.FilePath, entryName)) { skipped++; continue; }
+                    var meta = MetaPathFor(it.FilePath);
+                    if (File.Exists(meta))
+                        TryAddEntry(zip, meta, UniqueEntryName(Path.GetFileNameWithoutExtension(entryName) + MetaSuffix, used));
+                    added++;
+                }
+            }
+            if (added == 0)
+            {
+                TryDeletePart(part);
+                return new(0, skipped, null, "📦 ZIP 에 담을 수 있는 선택 항목이 없습니다");
+            }
+            var final = zipPath;
+            for (var n = 2; File.Exists(final); n++)
+                final = Path.Combine(dir, Path.GetFileNameWithoutExtension(zipPath) + " (" + n.ToString(CultureInfo.InvariantCulture) + ").zip");
+            File.Move(part, final);
+            return new(added, skipped, final, "📦 " + added.ToString(CultureInfo.InvariantCulture) + "개 ZIP 저장 → " + final
+                + (skipped > 0 ? " · " + skipped.ToString(CultureInfo.InvariantCulture) + "개 건너뜀" : ""));
+        }
+        catch
+        {
+            TryDeletePart(part);   // 취소/실패 — 손상된 반쪽 ZIP 을 남기지 않음
+            throw;
+        }
+    }
+
+    /// <summary>⏳ 스레드풀 ZIP 내보내기(대용량 4K 압축 시 UI 차단 방지).</summary>
+    public static Task<GalleryZipExportResult> ExportItemsToZipAsync(IReadOnlyList<GalleryItem> items, string zipPath, CancellationToken ct = default)
+        => Task.Run(() => ExportItemsToZip(items, zipPath, ct), ct);
+
+    private static bool TryAddEntry(System.IO.Compression.ZipArchive zip, string source, string entryName)
+    {
+        try
+        {
+            // 재생 중(WebView2) 파일도 읽을 수 있게 공유 열기 — 열기 실패 시 엔트리 미생성(빈 엔트리 방지)
+            using var src = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var entry = zip.CreateEntry(entryName, IsVideoPath(source) ? System.IO.Compression.CompressionLevel.NoCompression : System.IO.Compression.CompressionLevel.Optimal);
+            using var dst = entry.Open();
+            src.CopyTo(dst);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Program.Log("GalleryMedia.ZipEntry", ex);
+            return false;
+        }
+    }
+
+    private static bool IsVideoPath(string path)
+    {
+        var ext = Path.GetExtension(path);
+        return ext.Equals(".mp4", StringComparison.OrdinalIgnoreCase) || ext.Equals(".webm", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".mov", StringComparison.OrdinalIgnoreCase) || ext.Equals(".mkv", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static void TryDeletePart(string part)
+    {
+        try { if (File.Exists(part)) File.Delete(part); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Program.Log("GalleryMedia.ZipPart", ex); }
+    }
+
+    /// <summary>💽 미디어 폴더 디스크 점유 — 미디어 + 사이드카(.meta.json · .poster.jpg) 실측(샘플·부재 파일 제외).</summary>
+    public static GalleryDiskFootprint ComputeDiskFootprint(IReadOnlyList<GalleryItem> items)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        var count = 0;
+        long bytes = 0;
+        for (var i = 0; i < items.Count; i++)
+        {
+            var it = items[i];
+            if (it is null || it.IsSample || it.FilePath.Length == 0) continue;
+            var media = LengthOrZero(it.FilePath);
+            if (media < 0) continue;   // 디스크에서 사라짐
+            count++;
+            bytes += media + Math.Max(0, LengthOrZero(MetaPathFor(it.FilePath))) + Math.Max(0, LengthOrZero(PosterPathFor(it.FilePath)));
+        }
+        return new GalleryDiskFootprint(count, bytes);
+    }
+
+    /// <summary>⏳ 스레드풀 실측(렌더 스레드 비차단).</summary>
+    public Task<GalleryDiskFootprint> ComputeDiskFootprintAsync(CancellationToken ct = default)
+    {
+        var snapshot = Items;
+        return Task.Run(() => ComputeDiskFootprint(snapshot), ct);
+    }
+
+    private static long LengthOrZero(string path)
+    {
+        try { var fi = new FileInfo(path); return fi.Exists ? fi.Length : -1; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return -1; }
+    }
+
     /// <summary>기본 내보내기 폴더 — 내 비디오\PromptFlowStudio Exports\search_{시각}(스캔 루트 밖 · 중복 색인 방지).</summary>
     public static string DefaultExportDirectory(DateTime now)
     {
@@ -1130,6 +1277,29 @@ public enum GalleryCodecChip { Any = 0, Mp4, WebM }
 /// <summary>복합 검색 질의.</summary>
 public sealed record GallerySearchQuery(string? Text, GalleryAspectChip Aspect = GalleryAspectChip.Any,
     GalleryResolutionChip Resolution = GalleryResolutionChip.Any, GalleryCodecChip Codec = GalleryCodecChip.Any);
+
+/// <summary>📦 일괄 ZIP 결과 — ZipPath null = 생성 안 함(항목 0개).</summary>
+public sealed record GalleryZipExportResult(int Added, int Skipped, string? ZipPath, string Message)
+{
+    public bool Ok => ZipPath is not null;
+}
+
+/// <summary>💽 디스크 점유 요약(미디어 + 사이드카).</summary>
+public readonly record struct GalleryDiskFootprint(int Count, long Bytes)
+{
+    /// <summary><c>총 N개 · 1.42 GB</c>(InvariantCulture · 소수 둘째 자리).</summary>
+    public string Label => "총 " + Count.ToString(CultureInfo.InvariantCulture) + "개 · " + FormatSize(Bytes);
+
+    public static string FormatSize(long bytes)
+    {
+        if (bytes <= 0) return "0 B";
+        string[] u = { "B", "KB", "MB", "GB", "TB" };
+        double b = bytes;
+        var i = 0;
+        while (b >= 1024 && i < u.Length - 1) { b /= 1024; i++; }
+        return b.ToString(i == 0 ? "0" : "0.##", CultureInfo.InvariantCulture) + " " + u[i];
+    }
+}
 
 /// <summary>스토리지 점유율 스냅샷(FreeBytes 음수 = 조회 불가).</summary>
 public sealed record GalleryStorageBreakdown(int Count, long TotalBytes, long Uhd4KBytes, long Fhd1080Mp4Bytes, long WebMBytes, long OtherBytes, long FreeBytes)

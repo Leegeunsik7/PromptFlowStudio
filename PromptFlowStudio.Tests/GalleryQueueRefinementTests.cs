@@ -519,6 +519,183 @@ public class GalleryQueueRefinementTests : IDisposable
         Assert.Contains("GalleryMediaService.MetaKeyRawPrompt, rawForGallery", ws, StringComparison.Ordinal);
     }
 
+    // ── ☑️ 일괄 선택 액션(학습 · ZIP · 삭제) · 💽 디스크 요약 ──
+
+    private (GalleryMediaService G, GalleryViewModel Vm) Album()
+    {
+        var g = new GalleryMediaService();
+        var vm = new GalleryViewModel(g);
+        vm.Refresh(_dir);
+        vm.ToggleSelectMode();
+        return (g, vm);
+    }
+
+    [Fact]
+    public void BatchLearn_RecordsEligibleOnly_SkipsMockAndLearned_AndIsIdempotent()
+    {
+        WriteClip("ok1.mp4", Bytes(4096, 11), new { prompt = Prompt, engine = "ComfyUI" });
+        WriteClip("ok2.mp4", Bytes(4096, 12), new { prompt = "red sports car drifting on wet neon street at night", engine = "ComfyUI" });
+        WriteClip("mk.mp4", Bytes(4096, 13), new { prompt = Prompt, engine = "Mock" });
+        WriteClip("old.mp4", Bytes(4096, 14), new { prompt = "snowy mountain sunrise timelapse", engine = "ComfyUI", plutoLearned = true });
+        var mem = new PlutoVideoLearningMemoryService(Path.Combine(_dir, "_mem", PlutoVideoLearningMemoryService.FileName));
+        var (g, vm) = Album();
+        vm.SelectAll();
+        Assert.Equal(4, vm.CheckedCount);
+        var before = mem.LearnedRuleCount;
+
+        var r = vm.LearnChecked(mem);
+        Assert.Equal(2, r.Added);
+        Assert.Equal(2, r.Skipped);
+        Assert.Equal(0, r.Failed);
+        Assert.True(mem.LearnedRuleCount > before);
+        Assert.True(g.Items.Single(i => i.Title == "ok1").IsLearned);
+        Assert.False(g.Items.Single(i => i.Title == "mk").IsLearned);
+        Assert.Contains("2개 학습 등록", vm.StatusMessage, StringComparison.Ordinal);
+
+        var after = mem.LearnedRuleCount;
+        var again = vm.LearnChecked(mem);   // 재실행 — 추가 기록 없음
+        Assert.Equal(0, again.Added);
+        Assert.Equal(after, mem.LearnedRuleCount);
+    }
+
+    [Fact]
+    public void BatchLearn_SameRecipeTwice_RecordsOnce_ButMarksBoth()
+    {
+        WriteClip("dup1.mp4", Bytes(4096, 21), new { prompt = Prompt, engine = "ComfyUI" });
+        WriteClip("dup2.mp4", Bytes(4096, 22), new { prompt = Prompt, engine = "ComfyUI" });
+        var mem = new PlutoVideoLearningMemoryService(Path.Combine(_dir, "_mem", PlutoVideoLearningMemoryService.FileName));
+        var (g, vm) = Album();
+        vm.SelectAll();
+        var r = vm.LearnChecked(mem);
+        Assert.Equal(1, r.Added);
+        Assert.Equal(1, r.Skipped);
+        Assert.All(g.Items, i => Assert.True(i.IsLearned));
+    }
+
+    [Fact]
+    public void BatchZip_DisambiguatesDuplicateNames_BundlesMeta_AndWritesAtomically()
+    {
+        Directory.CreateDirectory(Path.Combine(_dir, "s1"));
+        Directory.CreateDirectory(Path.Combine(_dir, "s2"));
+        WriteClip(Path.Combine("s1", "clip.mp4"), Bytes(4096, 31), new { prompt = "a" });
+        WriteClip(Path.Combine("s2", "clip.mp4"), Bytes(4096, 32), new { prompt = "b" });
+        var (g, _) = Album();
+        var zipPath = GalleryMediaService.DefaultBatchZipPath(_dir, new DateTime(2026, 12, 1, 9, 30, 0));
+        Assert.EndsWith(Path.Combine("exports", "album_batch_20261201_093000.zip"), zipPath, StringComparison.Ordinal);
+
+        var r = GalleryMediaService.ExportItemsToZip(g.Items, zipPath);
+        Assert.True(r.Ok);
+        Assert.Equal(2, r.Added);
+        Assert.False(File.Exists(zipPath + GalleryMediaService.PartSuffix));
+        using (var zip = System.IO.Compression.ZipFile.OpenRead(r.ZipPath!))
+        {
+            var names = zip.Entries.Select(e => e.FullName).OrderBy(n => n, StringComparer.Ordinal).ToArray();
+            Assert.Equal(new[] { "clip (2).meta.json", "clip (2).mp4", "clip.meta.json", "clip.mp4" }, names);
+            Assert.Equal(4096, zip.GetEntry("clip (2).mp4")!.Length);
+        }
+
+        var second = GalleryMediaService.ExportItemsToZip(g.Items, zipPath);   // 같은 시각 재실행 — 기존 ZIP 보존
+        Assert.NotEqual(r.ZipPath, second.ZipPath);
+        Assert.True(File.Exists(r.ZipPath));
+    }
+
+    [Fact]
+    public async Task BatchZip_NothingEligibleOrCanceled_LeavesNoZipAndNoPart()
+    {
+        var p = WriteClip("gone.mp4", Bytes(4096, 41), new { prompt = "x" });
+        var (g, vm) = Album();
+        vm.SelectAll();
+        File.Delete(p);   // 선택 후 외부 삭제
+        var zipPath = Path.Combine(_dir, "exports", "t.zip");
+        var r = GalleryMediaService.ExportItemsToZip(g.Items, zipPath);
+        Assert.False(r.Ok);
+        Assert.False(File.Exists(zipPath));
+        Assert.False(File.Exists(zipPath + GalleryMediaService.PartSuffix));
+
+        WriteClip("live.mp4", Bytes(4096, 42), new { prompt = "y" });
+        var (g2, _) = Album();
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => GalleryMediaService.ExportItemsToZipAsync(g2.Items, zipPath, cts.Token));
+        Assert.False(File.Exists(zipPath));
+        Assert.False(File.Exists(zipPath + GalleryMediaService.PartSuffix));
+
+        var none = await new GalleryViewModel(new GalleryMediaService()).ExportCheckedZipAsync(_dir);   // 선택 없음
+        Assert.False(none.Ok);
+    }
+
+    [Fact]
+    public async Task BatchDelete_RemovesSidecars_AndFilterChangeDropsHiddenSelections()
+    {
+        var a = WriteClip("alpha.mp4", Bytes(4096, 51), new { prompt = "alpha shot" });
+        var b = WriteClip("beta.mp4", Bytes(4096, 52), new { prompt = "beta shot" });
+        File.WriteAllBytes(GalleryMediaService.PosterPathFor(a), Bytes(64, 1));
+        var (g, vm) = Album();
+        vm.SelectAll();
+        Assert.Equal(2, vm.CheckedCount);
+
+        vm.SearchQuery = "alpha";
+        vm.ApplyFilter();   // beta 가 화면에서 사라짐 → 선택에서도 제외
+        Assert.Equal(1, vm.CheckedCount);
+        Assert.Single(vm.CheckedItems());
+
+        var r = await vm.DeleteCheckedAsync();
+        Assert.Equal(1, r.Deleted);
+        Assert.False(File.Exists(a));
+        Assert.False(File.Exists(GalleryMediaService.MetaPathFor(a)));
+        Assert.False(File.Exists(GalleryMediaService.PosterPathFor(a)));
+        Assert.True(File.Exists(b));   // 보이지 않던 항목은 보존
+        Assert.True(File.Exists(GalleryMediaService.MetaPathFor(b)));
+        Assert.Single(g.Items);
+    }
+
+    [Fact]
+    public void Delete_LockedSidecar_StillRemovesItem_NoGhostCard()
+    {
+        var a = WriteClip("locked.mp4", Bytes(4096, 61), new { prompt = "locked meta" });
+        var (g, vm) = Album();
+        var item = g.Items.Single();
+        using (new FileStream(GalleryMediaService.MetaPathFor(a), FileMode.Open, FileAccess.Read, FileShare.None))
+            Assert.True(vm.Delete(item));
+        Assert.False(File.Exists(a));
+        Assert.Empty(g.Items);
+    }
+
+    [Fact]
+    public async Task DiskFootprint_CountsMediaPlusSidecars_AndFormatsInvariant()
+    {
+        var a = WriteClip("d1.mp4", Bytes(4096, 71), new { prompt = "d" });
+        File.WriteAllBytes(GalleryMediaService.PosterPathFor(a), Bytes(100, 1));
+        WriteClip("d2.mp4", Bytes(2048, 72));
+        var (_, vm) = Album();
+        var fp = await vm.ComputeDiskFootprintAsync();
+        Assert.Equal(2, fp.Count);
+        Assert.Equal(4096 + 2048 + 100 + new FileInfo(GalleryMediaService.MetaPathFor(a)).Length, fp.Bytes);
+        Assert.StartsWith("총 2개 · ", fp.Label, StringComparison.Ordinal);
+        Assert.Equal("1.42 GB", GalleryDiskFootprint.FormatSize((long)(1.42 * 1024 * 1024 * 1024)));
+        Assert.Equal("0 B", GalleryDiskFootprint.FormatSize(0));
+        var v = vm.ItemsVersion;
+        vm.SetFilter(GalleryFilter.Favorites);   // 필터만 변경 — 재실측 세대 유지
+        Assert.Equal(v, vm.ItemsVersion);
+    }
+
+    [Fact]
+    public void Page_WiresBatchBar_DiskSummary_AndReleasesPlayersBeforeBatchDelete()
+    {
+        var gal = File.ReadAllText(Path.Combine(RepoRoot(), "PromptFlowStudio", "Blazor", "Pages", "MediaGallery.razor"));
+        Assert.Contains("☑️ 일괄 선택", gal, StringComparison.Ordinal);
+        Assert.Contains("data-gallery-batch-bar=\"1\"", gal, StringComparison.Ordinal);
+        Assert.Contains("👍 선택 항목 일괄 학습", gal, StringComparison.Ordinal);
+        Assert.Contains("📦 선택 항목 ZIP 내보내기", gal, StringComparison.Ordinal);
+        Assert.Contains("🗑️ 선택 항목 일괄 삭제", gal, StringComparison.Ordinal);
+        Assert.Contains("data-gallery-disk-summary=\"1\"", gal, StringComparison.Ordinal);
+        Assert.Contains("_releaseAll", gal, StringComparison.Ordinal);
+        var confirm = gal.IndexOf("private async Task ConfirmBulk()", StringComparison.Ordinal);
+        var release = gal.IndexOf("await ReleaseAllPlayersAsync();", confirm, StringComparison.Ordinal);
+        var delete = gal.IndexOf("Vm.DeleteCheckedAsync(", confirm, StringComparison.Ordinal);
+        Assert.True(confirm > 0 && release > confirm && release < delete);   // 재생 핸들 해제 → 삭제 순서
+    }
+
     [Fact]
     public void PlutoInvariants_Unchanged()
     {

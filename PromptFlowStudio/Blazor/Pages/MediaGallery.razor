@@ -55,17 +55,13 @@
             <button class="gl-btn ghost" @onclick="RefreshArchive" title="아카이브 새로고침">⟳</button>
             <button class="gl-btn bad" @onclick="DeleteMockAll" disabled="@(Vm.MockCount == 0)" title="🧪 Mock 태그 영상 + 메타데이터를 디스크에서 영구 삭제">🧹 더미/Mock 파일 일괄 삭제 (@(Vm.MockCount))</button>
             <button class="gl-btn bad" @onclick="PlanCleanup" disabled="@(Vm.IsCleanupBusy || Vm.PendingCleanup is not null)" data-gallery-cleanup="1" title="내용이 같은 중복 영상 · 0바이트/깨진 렌더 · 미디어 없는 고아 메타/포스터를 찾아 확인 후 정리(즐겨찾기·내보냄·학습 등록은 항상 보존)">@(Vm.IsCleanupBusy ? "⏳ 정리 중…" : "🗑️ 중복/실패 파일 일괄 정리")</button>
-            <button class="gl-btn @(Vm.IsSelectModeActive ? "up" : "ghost")" @onclick="Vm.ToggleSelectMode" aria-pressed="@(Vm.IsSelectModeActive ? "true" : "false")" title="카드 체크박스로 골라 번들 내보내기 · 일괄 삭제">☑️ Select Mode</button>
+            <button class="gl-btn @(Vm.IsSelectModeActive ? "up" : "ghost")" @onclick="Vm.ToggleSelectMode" data-gallery-select-mode="1" aria-pressed="@(Vm.IsSelectModeActive ? "true" : "false")" title="카드 체크박스로 여러 항목을 골라 일괄 학습 · ZIP 내보내기 · 일괄 삭제">☑️ 일괄 선택</button>
             @if (Vm.IsSelectModeActive)
             {
-                <button class="gl-btn ghost" @onclick="Vm.SelectAll" title="현재 목록 전부 선택">Select All</button>
-                <button class="gl-btn ghost" @onclick="Vm.DeselectAll" disabled="@(Vm.CheckedCount == 0)" title="선택 해제">Deselect All</button>
-                @if (Vm.CheckedCount > 0)
-                {
-                    <button class="gl-btn up" @onclick="ExportSelectedBundle" disabled="@_bundleBusy" title="체크한 항목만 .pfsbundle(ZIP · 프리셋 포함)로 패키징 — MediaRoot/_bundles">📦 Export Selected (@(Vm.CheckedCount))</button>
-                    <button class="gl-btn bad" @onclick="DeleteCheckedAll" title="체크된 항목을 디스크에서 영구 삭제(확인 필요)">🗑️ Delete Selected (@(Vm.CheckedCount))</button>
-                }
+                <button class="gl-btn ghost" @onclick="Vm.SelectAll" data-gallery-select-all="1" title="현재 목록(필터 적용) 전부 선택">전체 선택</button>
+                <button class="gl-btn ghost" @onclick="Vm.DeselectAll" disabled="@(Vm.CheckedCount == 0)" title="선택 해제">해제</button>
             }
+            <span class="ga-disk" data-gallery-disk-summary="1" title="미디어 + 사이드카(.meta.json · .poster.jpg) 실측 디스크 점유">💽 @_diskLabel</span>
             <span class="ga-cnt">@Vm.MediaItems.Count / @Vm.TotalCount</span>
         </div>
         @* 🔎 다각도 칩 필터 — 같은 칩 재클릭 = 해제 *@
@@ -108,6 +104,17 @@
                 <span><i class="etc"></i>기타 @MediaLibraryService.FormatBytes(stg.OtherBytes)</span>
             </div>
         </div>
+        @if (Vm.IsSelectModeActive && Vm.CheckedCount > 0)
+        {
+            @* ☑️ 플로팅 일괄 액션 바 — 1개 이상 선택 시 노출(숨겨진 항목은 필터 변경 시 자동 해제) *@
+            <div class="ga-batchbar" data-gallery-batch-bar="1" role="toolbar" aria-label="선택 항목 일괄 작업">
+                <span class="ga-batchbar-n">☑️ @(Vm.CheckedCount.ToString(CultureInfo.InvariantCulture))개 선택</span>
+                <button class="gl-btn up" @onclick="LearnCheckedAll" disabled="@_bundleBusy" data-gallery-batch-learn="1" title="실제 AI 렌더만 Pluto 학습 메모리에 등록(Mock · 스냅샷 · 이미 학습됨은 건너뜀)">👍 선택 항목 일괄 학습</button>
+                <button class="gl-btn up" @onclick="ExportCheckedZip" disabled="@_bundleBusy" data-gallery-batch-zip="1" title="선택 영상 + .meta.json → MediaRoot\exports\album_batch_시각.zip">📦 선택 항목 ZIP 내보내기</button>
+                <button class="gl-btn ghost" @onclick="ExportSelectedBundle" disabled="@_bundleBusy" title="체크한 항목만 .pfsbundle(ZIP · 프리셋 포함)로 패키징 — MediaRoot/_bundles">🎁 .pfsbundle</button>
+                <button class="gl-btn bad" @onclick="DeleteCheckedAll" disabled="@_bundleBusy" data-gallery-batch-delete="1" title="선택 영상 + .meta.json + .poster.jpg 영구 삭제(확인 필요)">🗑️ 선택 항목 일괄 삭제</button>
+            </div>
+        }
         @if (_confirmBulk is { } cb)
         {
             <div class="ga-confirm">
@@ -132,7 +139,7 @@
                     <div class="ga-card @(ReferenceEquals(g, Vm.SelectedItem) ? "sel" : null)" @key="g.ItemId" @onclick="() => Vm.SelectMedia(g)">
                         <div class="ga-thumb" @onmouseenter="() => HoverOn(g)" @onmouseleave="() => HoverOff(g)">
                             @* 초경량 Hover-to-Play — 기본은 정적 포스터(VRAM 0) · 호버 시에만 <video> 마운트(2초 무음 루프) · 이탈 시 언마운트 *@
-                            @if (g.IsVideo && !g.IsSample && _hoverId == g.ItemId && _releaseId != g.ItemId)
+                            @if (g.IsVideo && !g.IsSample && _hoverId == g.ItemId && _releaseId != g.ItemId && !_releaseAll)
                             {
                                 <video src="@Media.ToPlaybackUrl(g.FilePath)" autoplay muted loop playsinline preload="auto"
                                        ontimeupdate="if(this.currentTime>=2)this.currentTime=0"></video>
@@ -226,7 +233,7 @@
                 @if (Vm.SelectedItem is { } si)
                 {
                     <div class="ga-prev">
-                        @if (si.IsVideo && !si.IsSample && _releaseId != si.ItemId)
+                        @if (si.IsVideo && !si.IsSample && _releaseId != si.ItemId && !_releaseAll)
                         {
                             <video src="@Media.ToPlaybackUrl(si.FilePath)" controls loop muted></video>
                         }
@@ -598,6 +605,10 @@
     .ga-tab { border: 1px solid var(--line); background: var(--card-2); color: var(--text-secondary); border-radius: 20px; padding: 6px 12px; font-weight: 700; font-size: 12px; cursor: pointer; font-family: inherit; }
     .ga-tab.on { border-color: var(--flow-violet); color: var(--text-primary); background: color-mix(in srgb, var(--flow-violet) 16%, var(--card-2)); }
     .ga-cnt { font: 600 11px var(--mono); color: var(--text-muted); margin-left: auto; }
+    .ga-disk { font: 600 11px var(--mono); color: var(--text-secondary); margin-left: auto; white-space: nowrap; }
+    .ga-disk + .ga-cnt { margin-left: 8px; }
+    .ga-batchbar { position: sticky; top: 8px; z-index: 20; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px; margin-bottom: 10px; border: 1px solid var(--line); border-radius: 12px; background: color-mix(in srgb, var(--card) 92%, transparent); box-shadow: 0 10px 28px rgba(0,0,0,.35); backdrop-filter: blur(6px); }
+    .ga-batchbar-n { font-size: 12px; font-weight: 800; color: var(--text-primary); margin-right: 4px; }
     .ga-body { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 14px; }
     .ga-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; align-content: start; }
     .ga-card { border: 2px solid var(--line); border-radius: 12px; overflow: hidden; background: var(--card-2); cursor: pointer; transition: border-color .14s; }
@@ -706,6 +717,8 @@
         Vm.Changed += OnVmChanged;
         Vm.RestoreRequested += OnRestoreRequested;
         Vm.Refresh(Media.MediaRoot);
+        _diskSeenVersion = Vm.ItemsVersion;
+        _ = RefreshDiskSummaryAsync();   // 첫 렌더 비차단 — "계산 중…" 후 갱신
     }
 
     protected override void OnParametersSet()
@@ -716,7 +729,12 @@
     }
 
     private void OnFlowChanged() => InvokeAsync(StateHasChanged);
-    private void OnVmChanged() => InvokeAsync(StateHasChanged);
+    private void OnVmChanged() => InvokeAsync(() =>
+    {
+        StateHasChanged();
+        // 💽 목록 구성이 바뀐 경우에만 디스크 실측(선택 토글 등 잦은 Raise 는 재계산 생략)
+        if (Vm.ItemsVersion != _diskSeenVersion) { _diskSeenVersion = Vm.ItemsVersion; _ = RefreshDiskSummaryAsync(); }
+    });
     private void OnRestoreRequested() => InvokeAsync(() => Nav.NavigateTo("workspace"));
     /// <summary>🚀 SNS 발행 — 미디어 경로 · 프로젝트 이름(폴더/제목) · 동명 .srt → PublishModal 바인딩. 모달은 위(z-index)에 뜨므로 확대 모달은 닫는다.</summary>
     /// <summary>🎞️ 라이트박스 [발행] — 확대 재생 중인 &lt;video&gt; currentTime(JS interop) 을 정확한 미리보기 시각으로 전달.</summary>
@@ -737,6 +755,7 @@
 
     public void Dispose()
     {
+        _disposed = true;
         Flow.OnChanged -= OnFlowChanged;
         Vm.Changed -= OnVmChanged;
         Vm.RestoreRequested -= OnRestoreRequested;
@@ -959,6 +978,7 @@
         {
             if (_bundleBusy) return;
             _bundleBusy = true;
+            await ReleaseAllPlayersAsync();   // 🔓 호버·인스펙터·라이트박스 <video> 핸들 선해제 — Windows 공유 위반 방지
             var (progress, ct) = BeginBatch("🗑️ 선택 항목 일괄 삭제");
             try
             {
@@ -966,15 +986,71 @@
                 if (r.Deleted > 0) Refresh();   // 하단 MP4 그리드 동기화
             }
             catch (Exception ex) { Program.Log("MediaGallery.BulkDelete", ex); Vm.SetStatus("⚠ 일괄 삭제 실패: " + ex.Message); }
-            finally { EndBatch(); _bundleBusy = false; await InvokeAsync(StateHasChanged); }
+            finally { EndBatch(); _releaseAll = false; _bundleBusy = false; await InvokeAsync(StateHasChanged); }
             return;
         }
+        if (kind is BulkKind.Mock or BulkKind.Search) await ReleaseAllPlayersAsync();
         try
         {
             var n = kind == BulkKind.Mock ? Vm.DeleteMockAssets() : kind == BulkKind.Search ? Vm.DeleteSearchResults() : 0;
             if (n > 0) Refresh();   // 하단 MP4 그리드 동기화
         }
         catch (Exception ex) { Program.Log("MediaGallery.BulkDelete", ex); Vm.SetStatus("⚠ 일괄 삭제 실패: " + ex.Message); }
+        finally { _releaseAll = false; }
+    }
+
+    // ── ☑️ 일괄 선택 액션 · 💽 디스크 점유 요약 ──
+    private bool _releaseAll;
+    private string _diskLabel = "계산 중…";
+    private bool _diskRunning, _diskDirty, _disposed;
+    private int _diskSeenVersion = -1;
+
+    /// <summary>일괄 삭제 전 모든 재생 요소 언마운트 후 WebView2 핸들 해제 대기.</summary>
+    private async Task ReleaseAllPlayersAsync()
+    {
+        _releaseAll = true;
+        if (_hoverId is { } h) { Vm.EndHoverPreview(h); _hoverId = null; }
+        _modal = null;
+        StateHasChanged();
+        await Task.Delay(VideoHandleReleaseDelayMs);
+    }
+
+    private void LearnCheckedAll()
+    {
+        if (_bundleBusy) return;
+        try { Vm.LearnChecked(PlutoLearn); }
+        catch (Exception ex) { Program.Log("MediaGallery.BatchLearn", ex); Vm.SetStatus("⚠ 일괄 학습 실패: " + ex.Message); }
+    }
+
+    private async Task ExportCheckedZip()
+    {
+        if (_bundleBusy) return;
+        _bundleBusy = true;
+        var (_, ct) = BeginBatch("📦 선택 항목 ZIP 내보내기");
+        try { await Vm.ExportCheckedZipAsync(Media.MediaRoot, ct); }
+        catch (OperationCanceledException) { /* VM 이 취소 상태 문구 설정 · .part 정리됨 */ }
+        catch (Exception ex) { Program.Log("MediaGallery.BatchZip", ex); Vm.SetStatus("⚠ ZIP 내보내기 실패: " + ex.Message); }
+        finally { EndBatch(); _bundleBusy = false; await InvokeAsync(StateHasChanged); }
+    }
+
+    /// <summary>💽 디스크 점유 재계산 — 스레드풀 실측 · 실행 중 요청은 1회로 병합 · 폐기된 페이지는 무시.</summary>
+    private async Task RefreshDiskSummaryAsync()
+    {
+        if (_diskRunning) { _diskDirty = true; return; }
+        _diskRunning = true;
+        try
+        {
+            do
+            {
+                _diskDirty = false;
+                var fp = await Vm.ComputeDiskFootprintAsync();   // 렌더러 컨텍스트 복귀(필드 갱신 안전)
+                if (_disposed) return;
+                _diskLabel = fp.Label;
+                StateHasChanged();
+            } while (_diskDirty && !_disposed);
+        }
+        catch (Exception ex) { Program.Log("MediaGallery.DiskSummary", ex); _diskLabel = "확인 불가"; }
+        finally { _diskRunning = false; }
     }
 
     private bool IsStockApplied(GalleryItem g)

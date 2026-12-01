@@ -5,6 +5,9 @@ namespace PromptFlowStudio.ViewModels;
 
 public enum GalleryFilter { All, Vertical9x16, Landscape16x9, Favorites, AiRender, Exported, Snapshots, Learned }
 
+/// <summary>👍 일괄 학습 결과.</summary>
+public readonly record struct GalleryBatchLearnResult(int Added, int Skipped, int Failed);
+
 /// <summary>🧠 원본 vs 플루토 보정 프롬프트 나란히 비교(인스펙터) — 보정 없음이면 <see cref="IsRefined"/>=false · Raw==Refined.</summary>
 public sealed record GalleryPromptComparison(string RawPrompt, string RefinedPrompt, bool IsRefined, int? AppliedRuleCount, string QcLabel, bool IsLearned)
 {
@@ -189,9 +192,19 @@ public sealed class GalleryViewModel
         }
         LearnedCount = learned;
         if (SelectedItem is { } sel && !MediaItems.Contains(sel)) SelectedItem = null;
+        PruneHiddenChecks();
         Storage = _gallery.ComputeStorage();
+        var sig = ((long)all.Count << 48) ^ Storage.TotalBytes;
+        if (sig != _itemsSig) { _itemsSig = sig; ItemsVersion++; }
         Raise();
     }
+
+    private long _itemsSig = -1;
+    /// <summary>💽 목록 구성(개수·총 바이트) 변경 세대 — 필터/선택만 바뀐 Raise 와 구분(디스크 재실측 트리거).</summary>
+    public int ItemsVersion { get; private set; }
+
+    /// <summary>💽 미디어 폴더 디스크 점유(미디어 + 사이드카) — 스레드풀 실측.</summary>
+    public Task<GalleryDiskFootprint> ComputeDiskFootprintAsync(CancellationToken ct = default) => _gallery.ComputeDiskFootprintAsync(ct);
 
     public void SetAspectChip(GalleryAspectChip c) { AspectChip = AspectChip == c ? GalleryAspectChip.Any : c; ApplyFilter(); }
     public void SetResolutionChip(GalleryResolutionChip c) { ResolutionChip = ResolutionChip == c ? GalleryResolutionChip.Any : c; ApplyFilter(); }
@@ -368,6 +381,83 @@ public sealed class GalleryViewModel
     }
 
     public void DeselectAll() => ClearChecks();
+
+    /// <summary>
+    /// 🛡️ 필터/검색/칩 변경·재스캔 시 화면에서 사라진 체크 해제 — 보이지 않는 항목이 일괄 삭제·학습·ZIP 에 섞이는 사고 방지.
+    /// </summary>
+    private void PruneHiddenChecks()
+    {
+        if (_checked.Count == 0) return;
+        var visible = new HashSet<Guid>();
+        foreach (var it in MediaItems) if (!it.IsSample) visible.Add(it.ItemId);
+        _checked.IntersectWith(visible);
+    }
+
+    /// <summary>체크 순서와 무관하게 현재 목록 순서로 체크된 실제 항목(샘플 제외).</summary>
+    public List<GalleryItem> CheckedItems()
+    {
+        var list = new List<GalleryItem>(_checked.Count);
+        if (_checked.Count == 0) return list;
+        foreach (var it in MediaItems) if (!it.IsSample && _checked.Contains(it.ItemId)) list.Add(it);
+        return list;
+    }
+
+    /// <summary>
+    /// 👍 선택 항목 일괄 학습 — 적격(실제 AI 렌더 · 프롬프트 있음 · 미학습) 클립만 기록, Mock/스냅샷/샘플/이미 학습됨은 건너뜀.
+    /// 같은 원문 프롬프트는 한 번만 기록(멱등) · 항목별 예외 격리 · 필터 재적용 1회.
+    /// </summary>
+    public GalleryBatchLearnResult LearnChecked(PromptFlowStudio.Services.AI.PlutoVideoLearningMemoryService? memory)
+    {
+        var items = CheckedItems();
+        if (memory is null || items.Count == 0) { SetStatus("👍 학습할 선택 항목이 없습니다"); return default; }
+        int added = 0, skipped = 0, failed = 0;
+        var recorded = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var it in items)
+        {
+            if (it.IsMock || it.IsStill || it.IsLearned || string.IsNullOrWhiteSpace(it.Prompt)) { skipped++; continue; }
+            var key = (it.RawPrompt ?? it.Prompt).Trim() + "\u0001" + it.Prompt.Trim();
+            if (recorded.Contains(key))
+            {
+                // 같은 레시피 중복 기록 방지(가중치 부풀림 차단) — 메타 표시만(재클릭 차단 유지)
+                _gallery.MarkLearned(it.ItemId);
+                skipped++;
+                continue;
+            }
+            string? ruleId;
+            try { ruleId = memory.RecordPositiveOutcome(it.RawPrompt ?? it.Prompt, it.Prompt); }
+            catch (Exception ex) { Program.Log("Gallery.BatchLearn", ex); failed++; continue; }
+            if (ruleId is null) { skipped++; continue; }
+            recorded.Add(key);
+            _gallery.MarkLearned(it.ItemId);
+            added++;
+        }
+        StatusMessage = "🧠 선택 " + items.Count.ToString(System.Globalization.CultureInfo.InvariantCulture) + "개 중 "
+            + added.ToString(System.Globalization.CultureInfo.InvariantCulture) + "개 학습 등록"
+            + (skipped > 0 ? " · " + skipped.ToString(System.Globalization.CultureInfo.InvariantCulture) + "개 건너뜀(Mock/스냅샷/이미 학습)" : "")
+            + (failed > 0 ? " · " + failed.ToString(System.Globalization.CultureInfo.InvariantCulture) + "개 실패" : "");
+        ApplyFilter();
+        return new GalleryBatchLearnResult(added, skipped, failed);
+    }
+
+    /// <summary>
+    /// 📦 선택 항목 ZIP 내보내기 — <c>{mediaRoot}\exports\album_batch_{시각}.zip</c>(원자 .part 교체 · 엔트리 이름 중복 해소).
+    /// 선택 없음/담을 항목 없음 → 실패 결과(빈 ZIP 미생성). 취소 시 <see cref="OperationCanceledException"/> 전파.
+    /// </summary>
+    public async Task<GalleryZipExportResult> ExportCheckedZipAsync(string mediaRoot, CancellationToken ct = default)
+    {
+        var items = CheckedItems();
+        if (items.Count == 0) { SetStatus("📦 내보낼 선택 항목이 없습니다"); return new(0, 0, null, "📦 내보낼 선택 항목이 없습니다"); }
+        GalleryZipExportResult r;
+        try { r = await GalleryMediaService.ExportItemsToZipAsync(items, GalleryMediaService.DefaultBatchZipPath(mediaRoot, DateTime.Now), ct).ConfigureAwait(false); }
+        catch (OperationCanceledException) { SetStatus("⏹ ZIP 내보내기 취소됨"); throw; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or InvalidDataException)
+        {
+            Program.Log("GalleryVm.ZipExport", ex);
+            r = new(0, items.Count, null, "⚠ ZIP 내보내기 실패: " + ex.Message);
+        }
+        SetStatus(r.Message);
+        return r;
+    }
 
     /// <summary>📦 선택 항목만 .pfsbundle 로 내보내기 — 선택 없음 → null.</summary>
     public async Task<PromptFlowStudio.Services.Export.AssetBundleExportResult?> ExportSelectedBundleAsync(
