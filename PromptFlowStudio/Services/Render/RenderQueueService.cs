@@ -164,7 +164,7 @@ public sealed partial class RenderQueueService : IRenderQueueService
             for (var i = 0; i < Queue.Count; i++)
             {
                 var job = Queue[i];
-                if (!string.Equals(job.StitchGroupId, stitchGroupId, StringComparison.Ordinal)) continue;
+                if (!FFmpegVideoStitchService.IsInGroup(job, stitchGroupId)) continue;   // 스토리보드 전송 그룹(메타) 포함
                 if (job.Status is BatchJobStatus.Queued or BatchJobStatus.Pending) { job.Status = BatchJobStatus.Cancelled; n++; }
                 else if (job.Status == BatchJobStatus.Processing && ReferenceEquals(job, _activeJob) && _activeCts is { IsCancellationRequested: false } a) { job.UserCancelRequested = true; cts = a; n++; }
             }

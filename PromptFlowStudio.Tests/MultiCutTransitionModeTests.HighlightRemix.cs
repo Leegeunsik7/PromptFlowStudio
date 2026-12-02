@@ -246,8 +246,8 @@ public partial class MultiCutTransitionModeTests
         Assert.True(plan.Ok, plan.Message);
         Assert.Equal(HighlightRemixMode.YouTubeThumbnail, plan.Mode);
         Assert.Contains(asked, p => p.EndsWith("hqdefault.jpg", StringComparison.Ordinal));
-        Assert.Single(plan.Cuts.Select(c => c.ReferenceImagePath).Distinct());
-        Assert.True(File.Exists(plan.Cuts[0].ReferenceImagePath));
+        Assert.Equal(3, plan.Cuts.Select(c => c.ReferenceImagePath).Distinct().Count());   // hq1~3 자동 프레임 — 컷별 서로 다른 앵커
+        Assert.All(plan.Cuts, c => Assert.True(File.Exists(c.ReferenceImagePath)));
         Assert.Contains("블루아워 서울 야경", plan.Cuts[0].Prompt, StringComparison.Ordinal);
         Assert.Contains("썸네일", plan.ModeLabel, StringComparison.Ordinal);
 

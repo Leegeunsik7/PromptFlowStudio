@@ -393,10 +393,11 @@ public sealed class VideoHighlightRemixService
                 ytNote = " · yt-dlp 실패 → 썸네일 폴백(" + k.Message + ")";
             }
             var thumb = await FetchThumbnailAsync(video, dir, ct).ConfigureAwait(false);
-            var mode = thumb is null ? HighlightRemixMode.TextOnly : HighlightRemixMode.YouTubeThumbnail;
-            var frames = thumb is null ? new string?[CutCount] : new[] { thumb, thumb, thumb };
-            if (thumb is null) TryDeleteDir(dir);
-            var plan = BuildDeck(mode, title, direction, frames, thumb is null ? null : dir, 0);
+            var frames = await FetchAutoFramesAsync(video, dir, thumb, ct).ConfigureAwait(false);   // 컷별 서로 다른 앵커(25/50/75% 자동 프레임) · 실패 컷만 썸네일
+            var anchored = thumb is not null || Array.Exists(frames, static f => f is not null);
+            var mode = anchored ? HighlightRemixMode.YouTubeThumbnail : HighlightRemixMode.TextOnly;
+            if (!anchored) TryDeleteDir(dir);
+            var plan = BuildDeck(mode, title, direction, frames, anchored ? dir : null, 0);
             return ytNote.Length == 0 ? plan : plan with { Message = plan.Message + ytNote };
         }
         catch (OperationCanceledException) { TryDeleteDir(dir); return HighlightRemixPlan.Fail("취소됨"); }
@@ -472,19 +473,42 @@ public sealed class VideoHighlightRemixService
         foreach (var name in new[] { "maxresdefault.jpg", "hqdefault.jpg" })
         {
             var bytes = await SafeFetchAsync(new Uri("https://i.ytimg.com/vi/" + video.VideoId + "/" + name), MaxThumbnailBytes, ct).ConfigureAwait(false);
-            if (bytes is null || bytes.Length < 2048 || bytes[0] != 0xFF || bytes[1] != 0xD8) continue;   // JPEG 매직 · 120×90 플레이스홀더(<2KB) 거부
-            Directory.CreateDirectory(dir);
-            var target = Path.Combine(dir, "thumb.jpg");
-            var part = target + ".part";
-            try
-            {
-                await File.WriteAllBytesAsync(part, bytes, ct).ConfigureAwait(false);
-                File.Move(part, target, overwrite: true);
-                return target;
-            }
-            finally { TryDeleteFile(part); }
+            if (!IsUsableJpeg(bytes)) continue;
+            return await SaveJpegAsync(bytes!, Path.Combine(dir, "thumb.jpg"), ct).ConfigureAwait(false);
         }
         return null;
+    }
+
+    /// <summary>
+    /// yt-dlp 부재 폴백의 컷별 앵커 — 유튜브 자동 프레임 <c>hq1/hq2/hq3.jpg</c>(영상 25/50/75% 지점 · 480×360)를 컷 ①②③ 에 배정.
+    /// 3컷이 같은 썸네일 1장을 공유하면 I2V 결과가 거의 동일한 15초가 되므로, 실패한 컷만 대표 썸네일로 채운다(전부 실패 + 썸네일 없음 = 전 컷 null).
+    /// </summary>
+    private async Task<string?[]> FetchAutoFramesAsync(YouTubeVideoRef video, string dir, string? thumb, CancellationToken ct)
+    {
+        var frames = new string?[CutCount];
+        for (var i = 0; i < CutCount; i++)
+        {
+            var name = "hq" + (i + 1).ToString(CultureInfo.InvariantCulture) + ".jpg";
+            var bytes = await SafeFetchAsync(new Uri("https://i.ytimg.com/vi/" + video.VideoId + "/" + name), MaxThumbnailBytes, ct).ConfigureAwait(false);
+            frames[i] = IsUsableJpeg(bytes) ? await SaveJpegAsync(bytes!, Path.Combine(dir, "frame" + (i + 1).ToString(CultureInfo.InvariantCulture) + ".jpg"), ct).ConfigureAwait(false) : thumb;
+        }
+        return frames;
+    }
+
+    /// <summary>JPEG 매직 · 120×90 플레이스홀더(&lt;2KB) 거부.</summary>
+    private static bool IsUsableJpeg(byte[]? bytes) => bytes is { Length: >= 2048 } && bytes[0] == 0xFF && bytes[1] == 0xD8;
+
+    private static async Task<string> SaveJpegAsync(byte[] bytes, string target, CancellationToken ct)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+        var part = target + ".part";
+        try
+        {
+            await File.WriteAllBytesAsync(part, bytes, ct).ConfigureAwait(false);
+            File.Move(part, target, overwrite: true);
+            return target;
+        }
+        finally { TryDeleteFile(part); }
     }
 
     private async Task<byte[]?> SafeFetchAsync(Uri uri, int maxBytes, CancellationToken ct)

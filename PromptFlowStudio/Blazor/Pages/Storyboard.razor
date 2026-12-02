@@ -3632,7 +3632,7 @@
         var failed = 0;
         for (var i = 0; i < snap.Length; i++)
             if (snap[i].Status is PromptFlowStudio.Services.Batch.BatchJobStatus.Failed or PromptFlowStudio.Services.Batch.BatchJobStatus.Cancelled
-                && string.Equals(snap[i].StitchGroupId, group, StringComparison.Ordinal)) failed++;
+                && PromptFlowStudio.Services.Render.FFmpegVideoStitchService.IsInGroup(snap[i], group)) failed++;
         if (total == _stitchTotal && done == _stitchDone && sig == _statusSig && failed == _qsFailed) return false;
         _stitchTotal = total; _stitchDone = done; _statusSig = sig; _qsFailed = failed;
         return true;

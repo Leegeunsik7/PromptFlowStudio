@@ -199,7 +199,7 @@ public static class StoryboardQuickStart
         for (var i = 0; i < snapshot.Count; i++)
         {
             var j = snapshot[i];
-            if (!string.Equals(j.StitchGroupId, groupId, StringComparison.Ordinal))
+            if (!FFmpegVideoStitchService.IsInGroup(j, groupId))
             {
                 if (j.Status == PromptFlowStudio.Services.Batch.BatchJobStatus.Processing) otherBusy = true;
                 continue;

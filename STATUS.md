@@ -1,20 +1,15 @@
-# STATUS (2026-12-02) — 고급 설정 3카드 정리 · 🚀 원클릭 영상 제작 · 렌더 워커 라이브 진단
-## 변경
-- `⚙️ 고급 설정` 펼침 = 3카드만: ① 화면 비율(16:9/9:16)&컷 길이(15초 3컷/20초 4컷) ② 📝 자동 자막 · 🎵 BGM(35% 자동) ③ 기준 이미지 드롭 · 💾 저장/📂 불러오기
-- 레거시(바이럴 훅 · 아기 프리셋 · Long→Shorts · 8플랫폼 · 미니 타임라인 · 스토리 아크 · 립싱크/카메라 칩)는 `ShowLegacyPanels=false` 게이트 — 메서드·마커 보존
-- 히어로 2버튼: `✨ N컷 프롬프트 미리 구성` · `🚀 원클릭 15초 영상 바로 제작`(빈 덱/새 입력/컷 수 변경 시 자동 구성 → 큐 전송 → 자동 합본)
-- 자동 합본이 BGM/자막 설정 시 FFmpeg 합본(BGM·자막 번인) 사용, 실패 시 기본 합본 폴백
-
-## 렌더 정체 수정
-- `RenderQueueService`: 워커 세대 가드(이전 워커 finally 가 새 워커 플래그 삭제 → 이중 워커/유휴 오판) · 예외 종료 무음 삼킴 → 로그 + `LastWorkerError` + 처리 중 컷 Queued 복귀 + 1초 후 자가 재기동
-- `WakeWorker()`(인터페이스 기본 구현) — 전송 직후 · 1.5초 폴링에서 정체(대기>0·처리 0) 감지 시 즉시 기동
-- UI: `PeriodicTimer` 1.5초 + `InvokeAsync(StateHasChanged)` — `[Wan 클라우드] 1/3컷 생성 중... (경과 18초 · 40%)`, 엔진/API 오류 빨간 줄, `⏹ 중지`(CancelJobGroup)
-- 완성 배너: ▶ 바로 재생 · 🖼️ 로그인 배경으로 적용 · 📂 폴더 열기
-
+# STATUS (2026-12-03) — 실 URL E2E 검증(youtu.be/fnjd9BdtWJk → 15초) · 결함 2건 수정
+## E2E 결과(Release DLL 임시 하네스 · 하네스는 레포 밖)
+- A 리믹스: yt-dlp 미설치 → 썸네일 앵커 모드 · oEmbed 제목 수신 · 1.2초 · 컷별 키프레임 3장(frame1~3.jpg)
+- B 덱: 3컷 × 5초 = 15초 · 프롬프트 274~288자(≤800) · 컷별 참조 이미지 실존
+- C(a) Wan 키 설정됨(DPAPI) · RenderMode=Cloud · 엔진 게이트 통과(유료 제출 생략)
+- C(b) 실 RenderQueueService 워커 + 로컬 ffmpeg QA 엔진 3컷 → StoryboardStitchService 합본 15.02초 h264 1280×720
+## 수정
+- 썸네일 폴백이 3컷 모두 같은 thumb.jpg 사용 → 유튜브 자동 프레임 hq1/hq2/hq3(25/50/75%) 컷별 배정, 실패 컷만 썸네일
+- 스토리보드 전송 그룹은 메타(stitch.group)에만 기록되는데 라이브 상태·⏹ CancelJobGroup·실패 집계가 StitchGroupId만 비교
+  → 라이브 0컷("대기 중")·폴링 즉시 종료·중지 무효. `FFmpegVideoStitchService.IsInGroup` 공용 판정으로 통일
 ## 검증
-- 앱 미실행 · Desktop/Tests Release `-m:2 -warnaserror` 0W/0E
-- 대상 필터(MultiCutTransitionMode·RenderQueueResilience·TitanRelease) 290/290 PASS · 스토리보드/큐/Pluto 관련 596/596 PASS · 신규 테스트 5
-- Pluto 9/6/2 · DI 변경 없음
-
+- Desktop/Tests Release `-m:2 -warnaserror` 0W/0E · 대상 필터 305/305 · 인접+Pluto 633/633 PASS · 신규 테스트 2
+- Pluto 9/6/2 · DI 변경 없음 · 앱 미실행
 ## 다음
-- 실기기 육안 확인(🚀 → 라이브 줄 → 완성 배너) · 전체 회귀 1회
+- 마스터 파일명 접미사 `_full20s`(15초 덱도 동일) 정리 검토 · yt-dlp 설치 시 실 키프레임 모드 재검증

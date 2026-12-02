@@ -58,7 +58,7 @@ public interface IRenderQueueService : IDisposable
             for (var i = 0; i < snap.Length; i++)
             {
                 var j = snap[i];
-                if (!string.Equals(j.StitchGroupId, stitchGroupId, StringComparison.Ordinal)) continue;
+                if (!FFmpegVideoStitchService.IsInGroup(j, stitchGroupId)) continue;   // 스토리보드 전송 그룹(메타) 포함
                 if ((pass == 0) == (j.Status == BatchJobStatus.Processing)) continue;   // 1패스: 대기 컷 · 2패스: 진행 컷
                 if (CancelJob(j.JobId)) n++;
             }

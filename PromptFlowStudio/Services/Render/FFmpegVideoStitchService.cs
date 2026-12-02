@@ -1266,6 +1266,14 @@ public sealed class FFmpegVideoStitchService
     private static bool InGroup(BatchRenderJob job, string groupId)
         => job.Metadata is { } m && m.TryGetValue(MetaGroup, out var g) && string.Equals(g, groupId, StringComparison.Ordinal);
 
+    /// <summary>
+    /// 그룹 소속 판정(라이브 상태 · ⏹ 그룹 취소 · 실패 집계 공용) — 듀레이션 그룹(<see cref="BatchRenderJob.StitchGroupId"/>)
+    /// 또는 스토리보드 일괄 전송 그룹 메타(<see cref="MetaGroup"/>). 스토리보드 전송은 메타만 기록하므로 StitchGroupId 단독 비교는 0컷으로 보인다.
+    /// </summary>
+    public static bool IsInGroup(BatchRenderJob job, string? groupId)
+        => job is not null && !string.IsNullOrEmpty(groupId)
+           && (string.Equals(job.StitchGroupId, groupId, StringComparison.Ordinal) || InGroup(job, groupId));
+
     private string? SafeResolve()
     {
         try { return _resolveFfmpeg(); }
