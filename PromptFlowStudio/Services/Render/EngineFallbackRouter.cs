@@ -8,8 +8,12 @@ using PromptFlowStudio.Services.Wan;
 
 namespace PromptFlowStudio.Services.Render;
 
-/// <summary>엔진 실패 분류 — <see cref="EngineFallbackRouter.ShouldFallback"/> 가 Quota · Unavailable · RepeatQc 만 우회 대상으로 본다.</summary>
-public enum EngineFailureKind : byte { None, Quota, Unavailable, RepeatQc, Auth, Other }
+/// <summary>엔진 실패 분류 — <see cref="EngineFallbackRouter.ShouldFallback"/> 가 Quota · Unavailable · RepeatQc 만 우회 대상으로 본다.
+///   <c>Budget</c> = 사용자 자신의 💰 일일 유료 호출 상한 차단(엔진 결함 아님 — 헬스 감점 · 우회 · 일시 장애 재시도 모두 제외).</summary>
+public enum EngineFailureKind : byte { None, Quota, Unavailable, RepeatQc, Auth, Other, Budget }
+
+/// <summary>💰 일일 유료 호출 사용량 단계(작업실 필 색상).</summary>
+public enum PaidCallUsageLevel : byte { Normal, Warn, Capped }
 
 /// <summary>엔진 1개의 롤링 헬스 스냅샷(UI 필 · 우회 대상 선정용).</summary>
 public sealed record EngineRollingHealth(string Key, int Samples, int Successes, int QcWarnings, int Failures,
@@ -50,6 +54,12 @@ public sealed class EngineFallbackRouter
     private readonly Func<long> _clockMs;
     private readonly Dictionary<string, EngineStats> _stats = new(StringComparer.OrdinalIgnoreCase);
     private bool _autoFallback = true;
+    // 💰 일일 유료 호출 카운터 — 로컬 날짜(yyyy-MM-dd) 기준 · 자정 롤오버는 접근 시점마다 판정(재시작 불필요)
+    private readonly Dictionary<string, int> _todayByEngine = new(StringComparer.OrdinalIgnoreCase);
+    private string _usageDate = "";
+    private int _todayTotal;
+    private int _dailyLimit = DefaultDailyPaidCallLimit;
+    private bool _enforceCap = true;
 
     /// <param name="path">영속 경로(null = 사용자 라이브 경로) · 테스트는 임시 경로 주입.</param>
     /// <param name="clockMs">유닉스 ms 시계 주입(테스트).</param>
@@ -84,6 +94,205 @@ public sealed class EngineFallbackRouter
         }
     }
 
+    // ── 💰 일일 유료 API 호출 상한 보호 ──
+
+    public const int DefaultDailyPaidCallLimit = 100;
+    public const int MinDailyPaidCallLimit = 5;
+    public const int MaxDailyPaidCallLimit = 5000;
+    /// <summary>경고(호박색) 임계 — 상한의 80% 이상.</summary>
+    public const int WarnPercent = 80;
+    public const string BudgetToggleLabel = "💰 일일 유료 API 호출 상한 보호";
+    /// <summary>차단 메시지 접두 — 할당량/일시 장애 토큰(quota·429·소진·timeout)을 절대 포함하지 않는다(우회 · 재시도 오인 방지).</summary>
+    public const string BudgetBlockPrefix = "💰 일일 유료 API 호출 상한 도달";
+
+    /// <summary>
+    /// 💰 일일 유료 호출 상한(0 = 무제한 · 그 외 <see cref="MinDailyPaidCallLimit"/>~<see cref="MaxDailyPaidCallLimit"/> 클램프 · 영속).
+    /// </summary>
+    public int DailyPaidCallLimit
+    {
+        get { lock (_gate) return _dailyLimit; }
+        set
+        {
+            var v = NormalizeLimit(value);
+            lock (_gate)
+            {
+                if (_dailyLimit == v) return;
+                _dailyLimit = v;
+                SaveLocked();
+            }
+            Raise();
+        }
+    }
+
+    /// <summary>상한 강제 여부(기본 ON · 영속). OFF 면 카운트만 하고 차단하지 않는다.</summary>
+    public bool EnforceDailyCallCap
+    {
+        get { lock (_gate) return _enforceCap; }
+        set
+        {
+            lock (_gate)
+            {
+                if (_enforceCap == value) return;
+                _enforceCap = value;
+                SaveLocked();
+            }
+            Raise();
+        }
+    }
+
+    /// <summary>0 = 무제한 · 음수 = 무제한 · 그 외 5~5000 클램프.</summary>
+    public static int NormalizeLimit(int value) => value <= 0 ? 0 : Math.Clamp(value, MinDailyPaidCallLimit, MaxDailyPaidCallLimit);
+
+    /// <summary>오늘(로컬) 유료 호출 합계 — 자정이 지났으면 먼저 0 으로 롤오버.</summary>
+    public int TodayPaidCalls
+    {
+        get
+        {
+            bool rolled;
+            int total;
+            lock (_gate) { rolled = RollUsageLocked(); total = _todayTotal; }
+            if (rolled) Raise();
+            return total;
+        }
+    }
+
+    /// <summary>오늘 엔진별 유료 호출 수(추적 외 키 = 0).</summary>
+    public int TodayCallsFor(string? engineKey)
+    {
+        var key = NormalizeKey(engineKey);
+        if (key is null) return 0;
+        bool rolled;
+        int n;
+        lock (_gate) { rolled = RollUsageLocked(); n = _todayByEngine.TryGetValue(key, out var c) ? c : 0; }
+        if (rolled) Raise();
+        return n;
+    }
+
+    /// <summary>현재 카운터의 로컬 날짜(yyyy-MM-dd).</summary>
+    public string UsageDate { get { lock (_gate) { RollUsageLocked(); return _usageDate; } } }
+
+    /// <summary>
+    /// 유료 클라우드 엔진 판정 — Mock/시뮬레이션 · 로컬(ComfyUI · Local · Stub · CLI · Ollama) 은 제외, 그 외(Wan · Alibaba · DashScope · Gemini · Veo · 미지의 플러그인)는
+    /// 보수적으로 유료로 본다(알 수 없는 클라우드 플러그인이 상한을 우회하지 못하게).
+    /// </summary>
+    public static bool IsPaidEngineKey(string? key)
+    {
+        if (string.IsNullOrWhiteSpace(key) || IsMockKey(key)) return false;
+        return !(Has(key, "Comfy") || Has(key, "Local") || Has(key, "Stub") || Has(key, "CLI") || Has(key, "Ollama") || Has(key, "Offline"));
+    }
+
+    /// <summary>
+    /// 유료 호출 1건 예약 — 비유료(로컬/Mock) 키는 항상 통과(카운트 없음). 상한 강제 중이고 오늘 합계가 상한 이상이면 차단(false · 카운트 없음).
+    /// 통과 시 엔진별 · 합계 1 증가 후 원자적 영속. 실제 프로바이더 제출 직전(재시도 시도마다) 호출한다.
+    /// </summary>
+    public bool TryReservePaidCall(string? engineKey, out string blockReason)
+    {
+        blockReason = "";
+        var key = NormalizeKey(engineKey);
+        if (key is null || !IsPaidEngineKey(key)) return true;
+        lock (_gate)
+        {
+            RollUsageLocked();
+            if (IsCappedLocked())
+            {
+                blockReason = BuildBudgetBlockMessage(_todayTotal, _dailyLimit);
+                return false;
+            }
+            _todayTotal++;
+            if (_todayByEngine.TryGetValue(key, out var c)) _todayByEngine[key] = c + 1;
+            else if (_todayByEngine.Count < MaxEngines) _todayByEngine[key] = 1;   // 키 상한 초과분은 합계에만 반영(상한 우회 불가)
+            SaveLocked();
+        }
+        Raise();
+        return true;
+    }
+
+    /// <summary>예약 없이 남은 예산 확인(자가 치유 · 우회 전 사전 판정) — 비유료 키 · 강제 OFF · 무제한 = true.</summary>
+    public bool HasPaidBudget(string? engineKey)
+    {
+        var key = NormalizeKey(engineKey);
+        if (key is null || !IsPaidEngineKey(key)) return true;
+        lock (_gate) { RollUsageLocked(); return !IsCappedLocked(); }
+    }
+
+    /// <summary>오늘 카운터 수동 초기화(설정 화면).</summary>
+    public void ResetTodayCounter()
+    {
+        lock (_gate)
+        {
+            _usageDate = TodayLocal();
+            _todayTotal = 0;
+            _todayByEngine.Clear();
+            SaveLocked();
+        }
+        Raise();
+    }
+
+    /// <summary>사용량 단계 — 무제한은 항상 Normal · 상한 도달(강제 ON) = Capped · 80% 이상 = Warn.</summary>
+    public PaidCallUsageLevel UsageLevel
+    {
+        get
+        {
+            lock (_gate)
+            {
+                RollUsageLocked();
+                return ComputeLevel(_todayTotal, _dailyLimit, _enforceCap);
+            }
+        }
+    }
+
+    /// <summary>작업실 필 문구 — <c>오늘 호출 12/100</c> · 무제한은 <c>오늘 호출 12/∞</c>.</summary>
+    public string UsagePillLabel
+    {
+        get
+        {
+            lock (_gate)
+            {
+                RollUsageLocked();
+                return FormatUsagePill(_todayTotal, _dailyLimit);
+            }
+        }
+    }
+
+    /// <summary>순수 포맷터(테스트 고정).</summary>
+    public static string FormatUsagePill(int used, int limit)
+        => "오늘 호출 " + used.ToString(CultureInfo.InvariantCulture) + "/" + (limit <= 0 ? "∞" : limit.ToString(CultureInfo.InvariantCulture));
+
+    /// <summary>순수 단계 판정(테스트 고정).</summary>
+    public static PaidCallUsageLevel ComputeLevel(int used, int limit, bool enforce)
+    {
+        if (limit <= 0) return PaidCallUsageLevel.Normal;
+        if (used >= limit) return enforce ? PaidCallUsageLevel.Capped : PaidCallUsageLevel.Warn;
+        return (long)used * 100 >= (long)limit * WarnPercent ? PaidCallUsageLevel.Warn : PaidCallUsageLevel.Normal;
+    }
+
+    /// <summary>차단 메시지(상한 · 사용량 · 해제 안내) — 숫자는 '회' 접미로 상태코드 토큰과 구분.</summary>
+    public static string BuildBudgetBlockMessage(int used, int limit)
+        => BudgetBlockPrefix + " — 오늘 " + used.ToString(CultureInfo.InvariantCulture) + "회 / 상한 " + limit.ToString(CultureInfo.InvariantCulture)
+           + "회 · 자정(로컬)에 자동 초기화되며, 관리자 설정 › 영상(Wan) 에서 상한 조정 · 오늘 카운터 초기화가 가능합니다.";
+
+    /// <summary>상한 차단 메시지 판정(분류기 · 재시도 정책이 가장 먼저 확인).</summary>
+    public static bool IsBudgetBlockMessage(string? message)
+        => !string.IsNullOrEmpty(message) && message.Contains(BudgetBlockPrefix, StringComparison.Ordinal);
+
+    private bool IsCappedLocked() => _enforceCap && _dailyLimit > 0 && _todayTotal >= _dailyLimit;
+
+    private string TodayLocal()
+        => DateTimeOffset.FromUnixTimeMilliseconds(_clockMs()).ToLocalTime().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+
+    /// <summary>로컬 날짜가 바뀌었으면 카운터 0 으로 롤오버 + 영속(true = 롤오버 발생 · 호출부가 잠금 밖에서 방송).</summary>
+    private bool RollUsageLocked()
+    {
+        var today = TodayLocal();
+        if (string.Equals(_usageDate, today, StringComparison.Ordinal)) return false;
+        var hadUsage = _todayTotal > 0 || _usageDate.Length > 0;
+        _usageDate = today;
+        _todayTotal = 0;
+        _todayByEngine.Clear();
+        if (hadUsage) SaveLocked();
+        return hadUsage;
+    }
+
     // ── 기록 ──
 
     /// <summary>정상 완료 1건(<paramref name="qcWarning"/>=true 면 렌더는 됐으나 QC 결함 — 성공률에서 제외).</summary>
@@ -92,7 +301,9 @@ public sealed class EngineFallbackRouter
 
     /// <summary>실패 1건 — 분류별 집계 + 할당량/불가는 감점 쿨다운 기점 기록.</summary>
     public void RecordFailure(string? engineKey, EngineFailureKind kind)
-        => Record(engineKey, kind switch
+    {
+        if (kind == EngineFailureKind.Budget) return;   // 💰 사용자 상한 차단은 엔진 결함이 아님 — 성공률 · 쿨다운 감점 금지
+        Record(engineKey, kind switch
         {
             EngineFailureKind.Quota => OutcomeQuota,
             EngineFailureKind.Unavailable => OutcomeUnavailable,
@@ -100,6 +311,7 @@ public sealed class EngineFallbackRouter
             EngineFailureKind.Auth => OutcomeAuth,
             _ => OutcomeOther,
         }, TimeSpan.Zero);
+    }
 
     private void Record(string? engineKey, byte outcome, TimeSpan latency)
     {
@@ -203,6 +415,7 @@ public sealed class EngineFallbackRouter
             if (failedKey is not null && string.Equals(key, failedKey, StringComparison.OrdinalIgnoreCase)) continue;
             if (!allowMock && IsMockKey(key)) continue;
             if (Contains(tried, key)) continue;
+            if (!HasPaidBudget(key)) continue;   // 💰 상한 도달 — 다른 유료 엔진으로 우회해 예산을 우회 소진하지 않음(로컬/무료만 후보)
             var sc = Score(key);
             if (sc > bestScore) { best = e; bestScore = sc; }
         }
@@ -224,6 +437,7 @@ public sealed class EngineFallbackRouter
     public static EngineFailureKind Classify(string? message)
     {
         if (string.IsNullOrWhiteSpace(message)) return EngineFailureKind.Other;
+        if (IsBudgetBlockMessage(message)) return EngineFailureKind.Budget;   // 💰 가장 먼저 — 사용자 상한 차단을 할당량으로 오인해 우회하지 않도록
         var m = message;
         if (Has(m, "Arrearage") || Has(m, "quota") || m.Contains("할당량", StringComparison.Ordinal) || Has(m, "FreeTier")
             || TransientRetryPolicy.HasStatusToken(m, "429") || Has(m, "Too Many Requests") || Has(m, "throttl") || Has(m, "rate limit")
@@ -252,6 +466,7 @@ public sealed class EngineFallbackRouter
         EngineFailureKind.Unavailable => "1차 엔진 서비스 불가",
         EngineFailureKind.RepeatQc => "1차 엔진 QC 반복 결함",
         EngineFailureKind.Auth => "1차 엔진 인증 실패",
+        EngineFailureKind.Budget => "일일 유료 호출 상한 도달",
         _ => "1차 엔진 실패",
     };
 
@@ -309,6 +524,16 @@ public sealed class EngineFallbackRouter
             var dto = JsonSerializer.Deserialize<HealthFile>(File.ReadAllText(_path));
             if (dto is null) return;
             _autoFallback = dto.AutoFallback;
+            _dailyLimit = NormalizeLimit(dto.DailyLimit);
+            _enforceCap = dto.EnforceDailyCap;
+            _usageDate = dto.UsageDate is { Length: 10 } ud ? ud : "";
+            _todayTotal = Math.Max(0, dto.UsageTotal);
+            if (dto.Usage is not null)
+                foreach (var kv in dto.Usage)
+                {
+                    if (_todayByEngine.Count >= MaxEngines) break;
+                    if (NormalizeKey(kv.Key) is { } uk && kv.Value > 0 && !_todayByEngine.ContainsKey(uk)) _todayByEngine[uk] = kv.Value;
+                }
             if (dto.Engines is null) return;
             foreach (var kv in dto.Engines)
             {
@@ -329,6 +554,11 @@ public sealed class EngineFallbackRouter
             Program.Log("EngineRouter.Load", ex);   // 손상 — 빈 상태로 시작(다음 기록이 원자적으로 덮어씀)
             _stats.Clear();
             _autoFallback = true;
+            _dailyLimit = DefaultDailyPaidCallLimit;   // 손상 시 보호 기본값(상한 ON · 100) — 무제한으로 풀리지 않음
+            _enforceCap = true;
+            _usageDate = "";
+            _todayTotal = 0;
+            _todayByEngine.Clear();
         }
     }
 
@@ -336,7 +566,12 @@ public sealed class EngineFallbackRouter
     {
         try
         {
-            var dto = new HealthFile { AutoFallback = _autoFallback, Engines = new Dictionary<string, EngineDto>(_stats.Count, StringComparer.Ordinal) };
+            var dto = new HealthFile
+            {
+                AutoFallback = _autoFallback, Engines = new Dictionary<string, EngineDto>(_stats.Count, StringComparer.Ordinal),
+                DailyLimit = _dailyLimit, EnforceDailyCap = _enforceCap, UsageDate = _usageDate, UsageTotal = _todayTotal,
+                Usage = new Dictionary<string, int>(_todayByEngine, StringComparer.Ordinal),
+            };
             foreach (var kv in _stats)
             {
                 var s = kv.Value;
@@ -383,6 +618,11 @@ public sealed class EngineFallbackRouter
     {
         [JsonPropertyName("autoFallback")] public bool AutoFallback { get; set; } = true;
         [JsonPropertyName("engines")] public Dictionary<string, EngineDto>? Engines { get; set; }
+        [JsonPropertyName("dailyLimit")] public int DailyLimit { get; set; } = DefaultDailyPaidCallLimit;
+        [JsonPropertyName("enforceDailyCap")] public bool EnforceDailyCap { get; set; } = true;
+        [JsonPropertyName("usageDate")] public string? UsageDate { get; set; }
+        [JsonPropertyName("usageTotal")] public int UsageTotal { get; set; }
+        [JsonPropertyName("usage")] public Dictionary<string, int>? Usage { get; set; }
     }
 
     private sealed class EngineDto

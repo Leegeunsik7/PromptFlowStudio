@@ -333,7 +333,7 @@ public static class CutRetryPolicy
     /// <summary>일시 상태 메시지 — 429/502/503/504 · Throttling · timeout(영구 인증/검증 오류가 아닐 때만).</summary>
     public static bool IsTransientMessage(string? message)
     {
-        if (string.IsNullOrEmpty(message) || IsPermanentMessage(message)) return false;
+        if (string.IsNullOrEmpty(message) || IsPermanentMessage(message) || EngineFallbackRouter.IsBudgetBlockMessage(message)) return false;   // 💰 상한 차단 = 재시도 금지
         return message.Contains("429", StringComparison.Ordinal) || message.Contains("502", StringComparison.Ordinal)
             || message.Contains("503", StringComparison.Ordinal) || message.Contains("504", StringComparison.Ordinal)
             || message.Contains("Throttl", StringComparison.OrdinalIgnoreCase) || message.Contains("Too Many Requests", StringComparison.OrdinalIgnoreCase)

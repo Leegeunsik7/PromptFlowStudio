@@ -43,7 +43,7 @@ public static class TransientRetryPolicy
     /// <summary>실패 메시지가 일시 장애 신호인지(엔진이 예외 대신 실패 결과로 돌려주는 경우).</summary>
     public static bool IsTransientMessage(string? message)
     {
-        if (string.IsNullOrEmpty(message)) return false;
+        if (string.IsNullOrEmpty(message) || EngineFallbackRouter.IsBudgetBlockMessage(message)) return false;   // 💰 사용자 상한 차단은 재시도 금지(상한 429/503 등 숫자 오인 방지)
         return HasStatusToken(message, "429") || HasStatusToken(message, "502") || HasStatusToken(message, "503") || HasStatusToken(message, "504")
             || message.Contains("Too Many Requests", StringComparison.OrdinalIgnoreCase)
             || message.Contains("Service Unavailable", StringComparison.OrdinalIgnoreCase)

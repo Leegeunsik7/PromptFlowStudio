@@ -147,7 +147,14 @@ public sealed class WanJobState : IProgress<WanProgress>, IProgress<double>
                     {
                         RecordQcLearning(request.Prompt, report.SummaryKo);
                         QcDiagnosis = report.SummaryKo;
-                        if (pass == 0)
+                        if (pass == 0 && !HasPaidBudget(engineKey))
+                        {
+                            // 💰 상한 도달 — 재생성은 어차피 차단되므로 결함 클립을 버리지 않고 경고와 함께 노출(우회도 시도하지 않음)
+                            RecordSuccess(engineKey, genWatch.Elapsed, qcWarning: true);
+                            QcDegraded = true;
+                            QcBudgetSkipped = true;
+                        }
+                        else if (pass == 0)
                         {
                             RecordSuccess(engineKey, genWatch.Elapsed, qcWarning: true);
                             QcSelfHealed = true;
@@ -158,24 +165,28 @@ public sealed class WanJobState : IProgress<WanProgress>, IProgress<double>
                             SetPhase(WanJobPhase.Submitting, PromptFlowStudio.Services.Render.RenderQueueService.QcRetryNotice + " (" + report.SummaryKo + ")");
                             continue;
                         }
-                        // 🛡️ 안정화 재시도 후에도 결함 = QC 반복 결함 → 보조 엔진 1회 우회(작업당 1회 · 결함 클립은 노출하지 않음)
-                        RecordFailure(engineKey, EngineFailureKind.RepeatQc);
-                        if (!qcFallbackUsed && TrySelectFallback(EngineFailureKind.RepeatQc, tried) is { } qfb)
+                        else
                         {
-                            qcFallbackUsed = true;
-                            current = qfb;
-                            Percent = 0;
-                            SetPhase(WanJobPhase.Submitting, FallbackNotice!);
-                            continue;
+                            // 🛡️ 안정화 재시도 후에도 결함 = QC 반복 결함 → 보조 엔진 1회 우회(작업당 1회 · 결함 클립은 노출하지 않음)
+                            RecordFailure(engineKey, EngineFailureKind.RepeatQc);
+                            if (!qcFallbackUsed && TrySelectFallback(EngineFailureKind.RepeatQc, tried) is { } qfb)
+                            {
+                                qcFallbackUsed = true;
+                                current = qfb;
+                                Percent = 0;
+                                SetPhase(WanJobPhase.Submitting, FallbackNotice!);
+                                continue;
+                            }
+                            QcDegraded = true;
                         }
-                        QcDegraded = true;
                     }
                     else RecordSuccess(engineKey, genWatch.Elapsed);
                     LocalPath = dl.LocalPath;
                     VideoUrl  = dl.PlaybackUrl;   // 로컬 가상호스트 URL(디스크 직접 스트리밍)
                     IsLocal   = true;
                     Percent   = 100;
-                    SetPhase(WanJobPhase.Completed, QcDegraded ? QcDegradedPrefix + QcDiagnosis
+                    SetPhase(WanJobPhase.Completed, QcBudgetSkipped ? QcBudgetSkippedPrefix + QcDiagnosis
+                        : QcDegraded ? QcDegradedPrefix + QcDiagnosis
                         : QcSelfHealed ? QcHealedPrefix + QcDiagnosis + ") · " + FormatBytes(dl.Bytes)
                         : $"완성! 로컬 저장됨 · {FormatBytes(dl.Bytes)}");
                 }
@@ -204,6 +215,11 @@ public sealed class WanJobState : IProgress<WanProgress>, IProgress<double>
     /// <summary>Wan 서버 프롬프트 상한(초과분은 서비스가 절단 — 안정화 앵커가 잘리지 않도록 원문 쪽을 줄인다).</summary>
     public const int MaxPromptChars = 800;
 
+    /// <summary>💰 일일 유료 호출 상한 도달로 QC 재생성을 생략하고 결함 클립을 경고와 함께 노출.</summary>
+    public const string QcBudgetSkippedPrefix = PromptFlowStudio.Services.Render.RenderQueueService.QcBudgetSkippedPrefix;
+    /// <summary>이번 작업에서 상한 때문에 QC 재생성을 생략했는지.</summary>
+    public bool QcBudgetSkipped { get; private set; }
+
     /// <summary>이번 작업에서 QC 자가 치유 재생성이 실행됐는지.</summary>
     public bool QcSelfHealed { get; private set; }
     /// <summary>재시도 후에도 QC 결함(최종 클립 노출 · 경고).</summary>
@@ -224,7 +240,7 @@ public sealed class WanJobState : IProgress<WanProgress>, IProgress<double>
 
     private void ClearQc()
     {
-        QcSelfHealed = false; QcDegraded = false; QcDiagnosis = null; QcChecked = false;
+        QcSelfHealed = false; QcDegraded = false; QcDiagnosis = null; QcChecked = false; QcBudgetSkipped = false;
     }
 
     // ── 🛡️ 스마트 멀티 엔진 우회(할당량 · 서비스 불가 · QC 반복 결함) ──
@@ -270,6 +286,19 @@ public sealed class WanJobState : IProgress<WanProgress>, IProgress<double>
             return pick;
         }
         catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("WanJob.EngineFallback", ex); return null; }
+    }
+
+    private bool TryReservePaidCall(string key, out string blockReason)
+    {
+        blockReason = "";
+        try { return FallbackRouter?.TryReservePaidCall(key, out blockReason) ?? true; }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("WanJob.BudgetGuard", ex); blockReason = ""; return true; }
+    }
+
+    private bool HasPaidBudget(string key)
+    {
+        try { return FallbackRouter?.HasPaidBudget(key) ?? true; }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("WanJob.BudgetPeek", ex); return true; }
     }
 
     private void RecordSuccess(string key, TimeSpan latency, bool qcWarning = false)
@@ -351,8 +380,12 @@ public sealed class WanJobState : IProgress<WanProgress>, IProgress<double>
     private async Task<WanGenerationResult> GenerateWithBackoffAsync(IVideoGenerationEngine? engine, WanVideoRequest request, CancellationToken ct)
     {
         var delays = TransientRetryDelays ?? PromptFlowStudio.Services.Render.TransientRetryPolicy.DefaultDelays;
+        var budgetKey = engine?.Key ?? PrimaryEngineKey;
         for (var i = 0; ; i++)
         {
+            // 💰 일일 유료 호출 상한 — 제출(백오프 재제출 · QC 재생성 · 우회 홉 포함) 직전마다 1건 예약 · 차단은 비일시 실패(우회 · 재시도 없음)
+            if (!TryReservePaidCall(budgetKey, out var budgetBlock))
+                return new WanGenerationResult(false, WanTaskStatus.Failed, null, budgetBlock, null, TimeSpan.Zero);
             WanGenerationResult gen;
             try { gen = engine is null ? await _wan.GenerateAsync(request, this, ct).ConfigureAwait(false) : await engine.GenerateAsync(request, this, ct).ConfigureAwait(false); }
             catch (Exception ex) when (i < delays.Count && PromptFlowStudio.Services.Render.TransientRetryPolicy.IsTransient(ex, ct))

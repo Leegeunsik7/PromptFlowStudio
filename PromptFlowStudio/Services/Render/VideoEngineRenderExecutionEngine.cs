@@ -52,6 +52,12 @@ public sealed class VideoEngineRenderExecutionEngine : IRenderExecutionEngine, I
     /// </summary>
     public ProviderCircuitBreaker? CircuitBreaker { get; init; } = new();
 
+    /// <summary>
+    /// 💰 일일 유료 호출 상한 가드(null = 무제한 · 기존 동작). 클라우드 엔진의 실제 프로바이더 제출 직전(컷 재시도 시도마다) 1건 예약 —
+    /// 체크포인트 재사용 · 회로 차단 · 로컬(ComfyUI) · Mock 은 카운트하지 않는다.
+    /// </summary>
+    public EngineFallbackRouter? BudgetGuard { get; init; }
+
     /// <summary>⚡ 예외 필터용 관측 — 일시 예외만 회로에 실패로 기록하고 항상 false(예외 흐름 불변).</summary>
     private static bool ObserveBreakerFault(ProviderCircuitBreaker? breaker, string provider, Exception ex, CancellationToken ct)
     {
@@ -329,6 +335,14 @@ public sealed class VideoEngineRenderExecutionEngine : IRenderExecutionEngine, I
         if (breaker is not null && !breaker.TryAcquire(provider, out var retryAfter))
             return new RenderExecutionResult(false, kind, null, ProviderCircuitBreaker.BuildOpenMessage(provider, retryAfter));
 
+        // 💰 일일 유료 호출 상한 — 회로 허가 '이후' 예약(회로 차단으로 호출하지 않은 건은 미카운트) · 차단 시 탐침 슬롯 반납
+        var budget = string.Equals(kind, RenderEngineKind.Cloud, StringComparison.Ordinal) ? BudgetGuard : null;
+        if (budget is not null && !budget.TryReservePaidCall(provider, out var budgetBlock))
+        {
+            breaker?.RecordAbandoned(provider);
+            return new RenderExecutionResult(false, kind, null, budgetBlock);
+        }
+
         // ☁️ 클라우드 발번 즉시 저널링(task_id 첫 보고 1회) — 단절·재시작 복구용
         var journal = string.Equals(kind, RenderEngineKind.Cloud, StringComparison.Ordinal) ? Journal : null;
         JournalingRelay? jrelay = null;
@@ -343,6 +357,9 @@ public sealed class VideoEngineRenderExecutionEngine : IRenderExecutionEngine, I
                     r = await CutRetryPolicy.ExecuteAsync(
                         (attempt, c) =>
                         {
+                            // 💰 컷 재시도도 각각 유료 제출 — 시도마다 예약(상한 도달 시 비일시 실패로 즉시 종료)
+                            if (attempt > 0 && budget is not null && !budget.TryReservePaidCall(provider, out var retryBlock))
+                                return Task.FromResult(new WanGenerationResult(false, WanTaskStatus.Failed, null, retryBlock, null, TimeSpan.Zero));
                             if (attempt > 0 && jrelay?.TaskId is { } prev) journal?.Remove(prev);   // 실패 시도 저널 회수 → 새 발번
                             jrelay = journal is null ? null : new JournalingRelay(progress, journal, job, kind);
                             IProgress<WanProgress>? rl = jrelay is not null ? jrelay : progress is null ? null : new WanProgressRelay(progress);
@@ -372,7 +389,7 @@ public sealed class VideoEngineRenderExecutionEngine : IRenderExecutionEngine, I
         if (breaker is not null)
         {
             if (r.Ok) breaker.RecordSuccess(provider);
-            else if (r.Status == WanTaskStatus.Canceled) breaker.RecordAbandoned(provider);
+            else if (r.Status == WanTaskStatus.Canceled || EngineFallbackRouter.IsBudgetBlockMessage(r.Message)) breaker.RecordAbandoned(provider);   // 💰 상한 차단 = 판정 보류
             else if (CutRetryPolicy.IsTransientMessage(r.Message)) breaker.RecordTransientFailure(provider, r.Message);
             else breaker.RecordReachable(provider);
         }
@@ -704,7 +721,7 @@ public sealed class VideoEngineRenderExecutionEngine : IRenderExecutionEngine, I
     internal static string DescribeFailure(string kind, string? message, string? taskId)
     {
         var msg = string.IsNullOrWhiteSpace(message) ? "엔진 생성 실패" : message.Trim();
-        if (!string.Equals(kind, RenderEngineKind.Cloud, StringComparison.Ordinal)) return msg;
+        if (!string.Equals(kind, RenderEngineKind.Cloud, StringComparison.Ordinal) || EngineFallbackRouter.IsBudgetBlockMessage(msg)) return msg;   // 💰 상한 차단은 프로바이더 오류 힌트를 붙이지 않음
         var hint = ClassifyCloudError(msg);
         return CloudErrorPrefix + (hint is null ? "" : "[" + hint + "] ") + msg
                + (string.IsNullOrWhiteSpace(taskId) ? "" : " (task_id=" + taskId + ")");

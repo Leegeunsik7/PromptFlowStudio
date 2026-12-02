@@ -397,7 +397,13 @@ public sealed partial class RenderQueueService : IRenderQueueService
             }
             catch (Exception ex)
             {
-                if (TryOomDownscaleRetry(job, ex.Message))
+                if (EngineFallbackRouter.IsBudgetBlockMessage(ex.Message))
+                {
+                    // 💰 사용자 자신의 일일 유료 호출 상한 — 엔진 결함이 아니므로 우회 · 헬스 감점 · 격리 없이 Failed(내일 또는 상한 조정 후 [재시도])
+                    lock (_gate) { job.Status = BatchJobStatus.Failed; job.ErrorMessage = ex.Message; job.IsQuarantined = false; job.QuarantineReason = null; }
+                    Program.Log("RenderQueue.BudgetCap", new InvalidOperationException(ex.Message));
+                }
+                else if (TryOomDownscaleRetry(job, ex.Message))
                     Program.Log("RenderQueue.OomRetry", new InvalidOperationException(OomRetryNotice + " → " + job.Resolution, ex));
                 else if (TryEngineFallback(job, ex.Message)) { }   // 🛡️ 할당량/서비스 불가 → 구성된 보조 엔진으로 Queued 복귀(격리 대신 · 실패 헬스는 내부 기록)
                 else
@@ -731,6 +737,13 @@ public sealed partial class RenderQueueService : IRenderQueueService
                 if (TryQcFallbackLocked(job)) return true;   // 🛡️ QC 반복 결함 → 보조 엔진 1회 재렌더(Queued 복귀)
                 job.Metadata = MultiDurationPlanner.WithMeta(job.Metadata, MetaQcDegraded, report.SummaryKo);
                 job.ErrorMessage = "⚠ 자동 재시도 후에도 QC 경고: " + report.SummaryKo;
+                return false;
+            }
+            if (!HasPaidBudgetFor(job))
+            {
+                // 💰 상한 도달 — 재생성이 어차피 차단되므로 결함 클립을 버리고 Queued 로 되돌리지 않음(경고와 함께 클립 보존)
+                job.Metadata = MultiDurationPlanner.WithMeta(job.Metadata, MetaQcDegraded, report.SummaryKo);
+                job.ErrorMessage = QcBudgetSkippedPrefix + report.SummaryKo;
                 return false;
             }
             var meta = MultiDurationPlanner.WithMeta(job.Metadata, MetaQcSelfHealed, "true");

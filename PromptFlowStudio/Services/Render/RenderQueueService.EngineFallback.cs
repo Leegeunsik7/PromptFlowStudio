@@ -100,6 +100,19 @@ public sealed partial class RenderQueueService
         catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("RenderQueue.EngineHealth", ex); }
     }
 
+    /// <summary>💰 QC 자가 치유를 상한 때문에 생략했을 때의 경고 접두.</summary>
+    public const string QcBudgetSkippedPrefix = "⚠ QC 경고(💰 일일 유료 호출 상한 도달 — 자동 재생성 생략 · 클립 보존): ";
+
+    /// <summary>실행 엔진(메타 키)의 남은 일일 유료 예산 — 라우터 미설정 · 키 미상 · 로컬/Mock = true.</summary>
+    private bool HasPaidBudgetFor(BatchRenderJob job)
+    {
+        var router = FallbackRouter;
+        if (router is null) return true;
+        var key = MultiDurationPlanner.MetaOf(job, VideoEngineRenderExecutionEngine.MetaEngineKey);
+        try { return key is not { Length: > 0 } || router.HasPaidBudget(key); }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("RenderQueue.BudgetPeek", ex); return true; }
+    }
+
     /// <summary>사용자 재시도 — 이전 우회 지정 · 시도 목록 해제(1차 엔진부터 다시 · 필요 시 자동 우회 재개).</summary>
     private static void ClearEngineFallbackMeta(Dictionary<string, string> meta)
     {

@@ -981,6 +981,7 @@
                 }
                 @if (_engineRouter is not null)
                 {
+                    <span class="ws-eng-budget ws-eng-budget-@(BudgetPillLevel())" role="status" data-budget-pill="@(BudgetPillLevel())" title="@(BudgetPillTitle())">💰 @(_engineRouter.UsagePillLabel)</span>
                     <label class="ws-pf-tog" title="1차 엔진이 할당량 소진 · 서비스 불가 · QC 반복 결함으로 실패하면 API 키가 구성된 보조 엔진 중 가장 건강한 엔진으로 자동 재시도합니다(Mock 모드에서는 섞지 않음)." data-engine-fallback-toggle="@(_engineRouter.AutoFallbackEnabled ? "on" : "off")">
                         <input type="checkbox" checked="@_engineRouter.AutoFallbackEnabled" @onchange="OnEngineFallbackToggle" disabled="@State.IsBusy" /> @(PromptFlowStudio.Services.Render.EngineFallbackRouter.ToggleLabel)
                     </label>
@@ -1718,6 +1719,9 @@
     .ws-eng-comfyui { color: #a78bfa; border-color: rgba(167,139,250,.45); background: rgba(167,139,250,.1); }
     .ws-eng-mock { color: #fbbf24; border-color: rgba(251,191,36,.45); background: rgba(251,191,36,.1); }
     .ws-eng-health { font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 999px; white-space: nowrap; flex-shrink: 0; color: #86efac; border: 1px solid rgba(134,239,172,.35); background: rgba(134,239,172,.08); font-variant-numeric: tabular-nums; }
+    .ws-eng-budget { font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 999px; white-space: nowrap; flex-shrink: 0; font-variant-numeric: tabular-nums; color: #cbd5e1; border: 1px solid rgba(148,163,184,.35); background: rgba(148,163,184,.08); }
+    .ws-eng-budget-warn { color: #fbbf24; border-color: rgba(251,191,36,.45); background: rgba(251,191,36,.10); }
+    .ws-eng-budget-cap { color: #f87171; border-color: rgba(248,113,113,.55); background: rgba(248,113,113,.12); }
     .ws-btn { font-size: 13.5px; font-weight: 800; padding: 11px 18px; border-radius: 12px; border: none; color: #fff; cursor: pointer;
         background: linear-gradient(135deg, var(--flow-violet), var(--accent)); box-shadow: 0 8px 22px color-mix(in srgb, var(--flow-violet) 28%, transparent); text-decoration: none; }
     .ws-btn:disabled { opacity: .45; cursor: not-allowed; box-shadow: none; }
@@ -7696,6 +7700,18 @@
     }
 
     private void OnEngineHealthChanged() => PostUi(StateHasChanged);
+
+    /// <summary>💰 일일 유료 호출 필 단계(ok · warn · cap) — 80% 이상 호박색 · 상한 도달 빨강.</summary>
+    private string BudgetPillLevel() => _engineRouter?.UsageLevel switch
+    {
+        PromptFlowStudio.Services.Render.PaidCallUsageLevel.Capped => "cap",
+        PromptFlowStudio.Services.Render.PaidCallUsageLevel.Warn => "warn",
+        _ => "ok",
+    };
+
+    private string BudgetPillTitle() => _engineRouter is null ? ""
+        : PromptFlowStudio.Services.Render.EngineFallbackRouter.BudgetToggleLabel + " — 클라우드(Wan · Gemini 등) 유료 제출 건수(재시도 · QC 재생성 · 우회 포함) · 로컬/Mock 제외 · 자정(로컬) 자동 초기화"
+          + (_engineRouter.EnforceDailyCallCap ? "" : " · 상한 강제 OFF(카운트만)") + " — 관리자 설정 › 영상(Wan) 에서 조정";
 
     private void OnStateChanged()
     {
