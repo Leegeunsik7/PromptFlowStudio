@@ -109,27 +109,137 @@ public partial class MultiCutTransitionModeTests
         Assert.Equal(100, StoryboardQuickStart.ProgressPercent(3, 3, false, true));
     }
 
-    [Fact]
-    public void QuickStart_StoryboardPage_HeroFirst_AdvancedCollapsedByDefault_AndWiresRenderKick()
+    private static string ReadStoryboardPage()
     {
         var d = new DirectoryInfo(AppContext.BaseDirectory);
         while (d is not null && !File.Exists(Path.Combine(d.FullName, "Launcher.csproj"))) d = d.Parent;
         var root = d?.FullName ?? throw new InvalidOperationException("repo root not found");
-        var sb = File.ReadAllText(Path.Combine(root, "PromptFlowStudio", "Blazor", "Pages", "Storyboard.razor"));
+        return File.ReadAllText(Path.Combine(root, "PromptFlowStudio", "Blazor", "Pages", "Storyboard.razor"));
+    }
+
+    [Fact]
+    public void QuickStart_StoryboardPage_HeroFirst_AdvancedShowsOnly3Cards_AndWiresRenderKick()
+    {
+        var sb = ReadStoryboardPage();
 
         Assert.Contains("private bool _showAdvancedPanels;", sb, StringComparison.Ordinal);   // 기본 false(닫힘)
+        Assert.Contains("private static readonly bool ShowLegacyPanels = false;", sb, StringComparison.Ordinal);
         var hero = sb.IndexOf("data-storyboard-hero=\"1\"", StringComparison.Ordinal);
         var adv = sb.IndexOf("@if (_showAdvancedPanels)", StringComparison.Ordinal);
+        var cards = sb.IndexOf("data-storyboard-advanced-cards=\"3\"", StringComparison.Ordinal);
+        var legacy = sb.IndexOf("@if (ShowLegacyPanels)", StringComparison.Ordinal);
         var milestone = sb.IndexOf("class=\"sb-milestone\"", StringComparison.Ordinal);
         var grid = sb.IndexOf("<div class=\"sb-grid\">", StringComparison.Ordinal);
-        Assert.True(hero > 0 && adv > hero && milestone > adv, "히어로 카드가 고급 패널(아기 프리셋 등)보다 위에 있어야 함");
-        Assert.True(sb.LastIndexOf("@if (_showAdvancedPanels)", grid, StringComparison.Ordinal) > milestone, "레거시 그리드는 고급 패널 펼침 시에만 렌더");
-        Assert.Contains("✨ 15초 시퀀스 자동 구성", sb, StringComparison.Ordinal);
-        Assert.Contains("🎬 지금 바로 동영상 생성", sb, StringComparison.Ordinal);
+        Assert.True(hero > 0 && adv > hero && cards > adv && legacy > cards && milestone > legacy, "히어로 → 고급 설정 3카드 → 레거시(숨김) 순서");
+        Assert.True(sb.LastIndexOf("@if (ShowLegacyPanels)", grid, StringComparison.Ordinal) > milestone, "레거시 그리드는 UI 비노출 게이트 하");
+        Assert.Equal(3, CountOf(sb, "data-adv-card="));
+        Assert.Contains("16:9 가로 (로그인 배경·PC)", sb, StringComparison.Ordinal);
+        Assert.Contains("9:16 세로 (쇼츠·릴스)", sb, StringComparison.Ordinal);
+        Assert.Contains("15초 (3컷×5초)", sb, StringComparison.Ordinal);
+        Assert.Contains("20초 (4컷×5초)", sb, StringComparison.Ordinal);
+        Assert.Contains("📝 자동 자막 입히기", sb, StringComparison.Ordinal);
+        Assert.Contains("🎵 BGM 파일 추가", sb, StringComparison.Ordinal);
+        Assert.Contains("💾 저장", sb, StringComparison.Ordinal);
+        Assert.Contains("📂 불러오기", sb, StringComparison.Ordinal);
+
+        Assert.Contains("컷 프롬프트 미리 구성", sb, StringComparison.Ordinal);
+        Assert.Contains("\"🚀 원클릭 \"", sb, StringComparison.Ordinal);
+        Assert.Contains("\" 영상 바로 제작\"", sb, StringComparison.Ordinal);
+        Assert.Contains("@onclick=\"AutoPipelineAsync\"", sb, StringComparison.Ordinal);
         Assert.Contains("StoryboardQuickStart.EnsureQueueRunning(RenderQueue)", sb, StringComparison.Ordinal);
         Assert.Contains("StoryboardQuickStart.IsGroupComplete(_stitchTotal, _stitchDone)", sb, StringComparison.Ordinal);
+        Assert.Contains("new PeriodicTimer(PromptFlowStudio.Services.Render.StoryboardQuickStart.LivePollInterval)", sb, StringComparison.Ordinal);
+        Assert.Contains("RenderQueue.WakeWorker();", sb, StringComparison.Ordinal);
+        Assert.Contains("await InvokeAsync(StateHasChanged);", sb, StringComparison.Ordinal);
+        Assert.Contains("StopLivePoll();   // 🚀", sb, StringComparison.Ordinal);   // Dispose 해제
+        Assert.Contains("data-qs-error=\"1\"", sb, StringComparison.Ordinal);
+        Assert.Contains("⏹ 중지", sb, StringComparison.Ordinal);
+        Assert.Contains("RenderQueue.CancelJobGroup(g)", sb, StringComparison.Ordinal);
         Assert.Contains("data-cut-detail=", sb, StringComparison.Ordinal);
         Assert.Contains("✅ 15초 영상 완성!", sb, StringComparison.Ordinal);
+        Assert.Contains("▶ 바로 재생", sb, StringComparison.Ordinal);
+        Assert.Contains("🖼️ 로그인 배경으로 적용", sb, StringComparison.Ordinal);
+        Assert.Contains("📂 폴더 열기", sb, StringComparison.Ordinal);
+        Assert.Contains("TryStitchWithExtrasAsync(group, _autoStitchCts.Token)", sb, StringComparison.Ordinal);
         Assert.Contains("settings?tab=loginbg&bg=", sb.Replace("SettingsRoute + \"?tab=loginbg&bg=\"", "settings?tab=loginbg&bg=", StringComparison.Ordinal), StringComparison.Ordinal);
+    }
+
+    private static int CountOf(string s, string token)
+    {
+        var n = 0;
+        for (var i = s.IndexOf(token, StringComparison.Ordinal); i >= 0; i = s.IndexOf(token, i + token.Length, StringComparison.Ordinal)) n++;
+        return n;
+    }
+
+    [Fact]
+    public void QuickStart_AutoPipeline_ComposeDecision_AndCutCountPlans()
+    {
+        const string theme = "ANG Technology 신사옥 블루아워 야경";
+        Assert.True(StoryboardQuickStart.NeedsCompose(theme, null, 0, 3));          // 빈 덱 → 구성
+        Assert.True(StoryboardQuickStart.NeedsCompose(theme, "다른 주제", 3, 3));   // 새 입력 → 재구성
+        Assert.False(StoryboardQuickStart.NeedsCompose(theme, theme, 3, 3));       // 같은 입력 — 사용자 수정본 그대로 전송
+        Assert.False(StoryboardQuickStart.NeedsCompose("  " + theme + " ", theme, 3, 3));
+        Assert.True(StoryboardQuickStart.NeedsCompose(theme, theme, 3, 4));        // 20초 선택 → 4컷 재구성
+        Assert.False(StoryboardQuickStart.NeedsCompose("", null, 3, 3));           // 입력 없이 수동 덱 → 그대로
+        Assert.False(StoryboardQuickStart.NeedsCompose("https://youtu.be/dQw4w9WgXcQ", "https://youtu.be/dQw4w9WgXcQ", 3, 4));   // 리믹스는 3컷 고정
+
+        Assert.Equal("15초", StoryboardQuickStart.DurationLabel(3));
+        Assert.Equal("20초", StoryboardQuickStart.DurationLabel(4));
+        Assert.Equal(3, StoryboardQuickStart.NormalizeCutCount(0));
+        Assert.Equal(4, StoryboardQuickStart.NormalizeCutCount(9));
+
+        var p3 = StoryboardQuickStart.BuildTextPlan(theme, 3);
+        Assert.Equal(3, p3.Cuts.Length);
+        var p4 = StoryboardQuickStart.BuildTextPlan(theme, 4);
+        Assert.True(p4.Ok);
+        Assert.Equal(4, p4.Cuts.Length);
+        Assert.Equal(4, p4.Cuts[3].CutIndex);
+        Assert.Contains("ANG Technology", p4.Cuts[3].Prompt, StringComparison.Ordinal);
+        Assert.False(StoryboardQuickStart.BuildTextPlan(" ", 4).Ok);
+
+        using var vm = new StoryboardViewModel(new StoryboardSequencerService());
+        Assert.True(vm.ApplyHighlightRemix(p4));
+        Assert.Equal(20f, vm.TotalDurationSec, 3);
+    }
+
+    [Fact]
+    public void QuickStart_LiveStatus_ReportsEngineStepElapsedAndErrors()
+    {
+        var now = new DateTimeOffset(2026, 12, 2, 12, 0, 0, TimeSpan.Zero);
+        const string g = "grp";
+        var snap = new[]
+        {
+            new BatchRenderJob { StitchGroupId = g, CutIndex = 1, Status = BatchJobStatus.Processing, EngineKind = RenderEngineKind.Cloud, ProgressPercent = 40, StartedAtUtc = now.AddSeconds(-18) },
+            new BatchRenderJob { StitchGroupId = g, CutIndex = 2, Status = BatchJobStatus.Queued },
+            new BatchRenderJob { StitchGroupId = g, CutIndex = 3, Status = BatchJobStatus.Queued },
+            new BatchRenderJob { StitchGroupId = "other", Status = BatchJobStatus.Completed },
+        };
+        var s = StoryboardQuickStart.BuildLiveStatus(snap, g, now);
+        Assert.Equal(3, s.Total);
+        Assert.Equal(1, s.ActiveCut);
+        Assert.Equal(18, s.ElapsedSec);
+        Assert.Equal("[Wan 클라우드] 1/3컷 생성 중... (경과 18초 · 40%)", StoryboardQuickStart.LiveLine(s));
+        Assert.False(StoryboardQuickStart.LooksStalled(s));
+
+        snap[0].Status = BatchJobStatus.Failed;
+        snap[0].ErrorMessage = "HTTP 401 — API 키가 유효하지 않습니다";
+        var f = StoryboardQuickStart.BuildLiveStatus(snap, g, now);
+        Assert.Equal(1, f.Failed);
+        Assert.Equal("HTTP 401 — API 키가 유효하지 않습니다", f.Error);   // 엔진/API 오류 즉시 노출
+        Assert.True(StoryboardQuickStart.LooksStalled(f));               // 남은 대기 컷 — 워커 깨우기 대상
+
+        var other = new[]
+        {
+            new BatchRenderJob { StitchGroupId = "prev", Status = BatchJobStatus.Processing },
+            new BatchRenderJob { StitchGroupId = g, CutIndex = 1, Status = BatchJobStatus.Queued },
+        };
+        var w = StoryboardQuickStart.BuildLiveStatus(other, g, now);
+        Assert.True(w.WaitingOnOther);
+        Assert.False(StoryboardQuickStart.LooksStalled(w));
+        Assert.Contains("앞선 렌더", StoryboardQuickStart.LiveLine(w), StringComparison.Ordinal);
+
+        Assert.Equal(0, StoryboardQuickStart.BuildLiveStatus(snap, null, now).Total);
+        Assert.Equal("대기 중", StoryboardQuickStart.LiveLine(default));
+        Assert.Equal("로컬 ComfyUI", StoryboardQuickStart.EngineLabel(RenderEngineKind.ComfyUi));
     }
 }

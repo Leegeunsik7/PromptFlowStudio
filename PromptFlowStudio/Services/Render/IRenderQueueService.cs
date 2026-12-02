@@ -94,6 +94,12 @@ public interface IRenderQueueService : IDisposable
     bool MoveJobToTop(Guid jobId) => false;
     void PauseQueue();
     void ResumeQueue();
+    /// <summary>⚡ 대기 작업이 있는데 워커가 유휴면 즉시 기동 — 기동했으면 true(일시정지 · 대기 없음 · 이미 실행 중은 false).</summary>
+    bool WakeWorker() => false;
+    /// <summary>백그라운드 워커 실행 중 여부(진단용).</summary>
+    bool IsWorkerRunning => false;
+    /// <summary>워커 루프가 예기치 않게 종료된 마지막 원인(자가 복구 후에도 진단용 보존 · 없으면 null).</summary>
+    string? LastWorkerError => null;
 
     /// <summary>♻️ 이전 세션 체크포인트에서 복원돼 사용자 결정(재개/정리)을 기다리는 작업 수. 미지원 큐는 0.</summary>
     int RecoverableCount => 0;

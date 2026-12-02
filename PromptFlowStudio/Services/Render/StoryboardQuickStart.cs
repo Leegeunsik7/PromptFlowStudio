@@ -8,6 +8,9 @@ public enum QuickStartInputKind : byte { Empty, YouTubeUrl, LocalVideo, TextProm
 /// <summary>[🎬 지금 바로 동영상 생성] 차단 사유 — None 이면 즉시 전송 가능.</summary>
 public enum QuickStartBlock : byte { None, Busy, EmptyDeck, EmptyPrompt, EngineNotReady }
 
+/// <summary>전송 그룹 라이브 렌더 상태 — 진행 컷 · 엔진 · 경과 · 오류(1.5초 폴링 스냅샷).</summary>
+public readonly record struct QuickLiveStatus(int Total, int Done, int Failed, int ActiveCut, int ActivePercent, int ElapsedSec, string? Engine, string? Error, string? Notice, bool WaitingOnOther);
+
 /// <summary>
 /// [PromptFlowStudio] 스토리보드 2단계 워크플로우(입력 → ✨ 15초 자동 구성 → 🎬 즉시 생성) 순수 판정기(BCL · 할당 최소).
 ///   ▸ 입력 판별: 유튜브 URL(SSRF 방지 파서 재사용) → 로컬 영상 확장자 → 텍스트 프롬프트.
@@ -97,8 +100,9 @@ public static class StoryboardQuickStart
     public static bool EnsureQueueRunning(IRenderQueueService queue)
     {
         ArgumentNullException.ThrowIfNull(queue);
-        if (!queue.IsPaused) return false;
+        if (!queue.IsPaused) { queue.WakeWorker(); return false; }   // 실행 중이라도 유휴 워커는 즉시 기동(대기 0)
         queue.ResumeQueue();
+        queue.WakeWorker();
         return true;
     }
 
@@ -135,6 +139,109 @@ public static class StoryboardQuickStart
             ? "✅ " + total.ToString(CultureInfo.InvariantCulture) + "/" + total.ToString(CultureInfo.InvariantCulture) + "컷 렌더 완료 — 합본 준비 중..."
             : "생성 중 " + cur.ToString(CultureInfo.InvariantCulture) + "/" + total.ToString(CultureInfo.InvariantCulture) + "컷...";
     }
+
+    // ── 🚀 원클릭 15초 영상 바로 제작(구성 → 큐 전송 → 자동 합본) · 라이브 렌더 상태 ──
+
+    /// <summary>라이브 상태 폴링 주기(1.5초 · PeriodicTimer).</summary>
+    public static readonly TimeSpan LivePollInterval = TimeSpan.FromMilliseconds(1500);
+    public const int ExtendedCutCount = 4;
+
+    /// <summary>컷 수 정규화 — 4 이상은 20초(4컷×5초), 그 외 15초(3컷×5초).</summary>
+    public static int NormalizeCutCount(int cuts) => cuts >= ExtendedCutCount ? ExtendedCutCount : CutCount;
+
+    /// <summary>컷 수 → 길이 라벨(15초 · 20초).</summary>
+    public static string DurationLabel(int cuts)
+        => ((int)(NormalizeCutCount(cuts) * CutSeconds)).ToString(CultureInfo.InvariantCulture) + "초";
+
+    /// <summary>텍스트 테마 → 3컷(15초) 또는 4컷(20초) 덱 — 4컷은 3컷 덱 뒤에 에필로그 컷을 덧붙인다.</summary>
+    public static HighlightRemixPlan BuildTextPlan(string? theme, int cutCount)
+    {
+        var plan = BuildTextPlan(theme);
+        if (!plan.Ok || NormalizeCutCount(cutCount) == CutCount) return plan;
+        var subject = plan.Title.Length > 0 ? plan.Title + ", " : "";
+        var body = SeriesAutopilotPlanner.Clip(subject + "epilogue, gentle ambient drift, lingering hero shot, calm resolution, cohesive subject and setting across cuts",
+            SeriesAutopilotPlanner.MaxCutPromptChars);
+        var cuts = new HighlightRemixCut[ExtendedCutCount];
+        Array.Copy(plan.Cuts, cuts, plan.Cuts.Length);
+        cuts[ExtendedCutCount - 1] = new HighlightRemixCut(ExtendedCutCount, body, "④ 에필로그\nEpilogue", null);
+        return plan with { Cuts = cuts, Message = "20초(4컷×5초) 시퀀스 · 텍스트 프롬프트" };
+    }
+
+    /// <summary>
+    /// 원클릭 제작 시 재구성 필요 여부 — 덱이 비었거나 · 마지막 구성 입력과 다르거나 · 컷 수가 바뀌었으면 true.
+    /// 같은 입력으로 이미 구성된 덱(사용자가 프롬프트를 손본 경우 포함)은 그대로 전송한다.
+    /// </summary>
+    public static bool NeedsCompose(string? input, string? lastComposedInput, int currentCuts, int desiredCuts)
+    {
+        if (currentCuts <= 0) return true;
+        var n = Normalize(input);
+        if (n.Length > 0 && !string.Equals(n, Normalize(lastComposedInput), StringComparison.Ordinal)) return true;
+        return n.Length > 0 && currentCuts != NormalizeCutCount(desiredCuts) && Detect(n) == QuickStartInputKind.TextPrompt;
+    }
+
+    /// <summary>엔진 종류 → 사용자 라벨.</summary>
+    public static string EngineLabel(string? engineKind) => engineKind switch
+    {
+        RenderEngineKind.Cloud => "Wan 클라우드",
+        RenderEngineKind.ComfyUi => "로컬 ComfyUI",
+        RenderEngineKind.Mock => "시뮬레이션",
+        null or "" => "엔진 준비",
+        _ => engineKind,
+    };
+
+    /// <summary>전송 그룹 라이브 집계 — 단일 패스(LINQ 없음).</summary>
+    public static QuickLiveStatus BuildLiveStatus(IReadOnlyList<PromptFlowStudio.Services.Batch.BatchRenderJob>? snapshot, string? groupId, DateTimeOffset nowUtc)
+    {
+        if (snapshot is null || string.IsNullOrEmpty(groupId)) return default;
+        int total = 0, done = 0, failed = 0, activeCut = 0, activePct = 0, elapsed = 0, ordinal = 0;
+        string? engine = null, error = null, notice = null;
+        var otherBusy = false;
+        for (var i = 0; i < snapshot.Count; i++)
+        {
+            var j = snapshot[i];
+            if (!string.Equals(j.StitchGroupId, groupId, StringComparison.Ordinal))
+            {
+                if (j.Status == PromptFlowStudio.Services.Batch.BatchJobStatus.Processing) otherBusy = true;
+                continue;
+            }
+            total++;
+            switch (j.Status)
+            {
+                case PromptFlowStudio.Services.Batch.BatchJobStatus.Completed: done++; break;
+                case PromptFlowStudio.Services.Batch.BatchJobStatus.Failed:
+                case PromptFlowStudio.Services.Batch.BatchJobStatus.Cancelled:
+                    failed++;
+                    error ??= string.IsNullOrWhiteSpace(j.ErrorMessage) ? (j.Status == PromptFlowStudio.Services.Batch.BatchJobStatus.Cancelled ? "컷 렌더가 취소되었습니다" : "컷 렌더 실패(원인 미상)") : j.ErrorMessage;
+                    break;
+                case PromptFlowStudio.Services.Batch.BatchJobStatus.Processing:
+                    activeCut = j.CutIndex ?? total;
+                    ordinal = total;
+                    activePct = j.ProgressPercent;
+                    engine = j.EngineKind;
+                    notice = string.IsNullOrWhiteSpace(j.ErrorMessage) ? null : j.ErrorMessage;   // 일시 장애 재시도 · OOM 다운스케일 안내
+                    if (j.StartedAtUtc is { } s) elapsed = (int)Math.Max(0, (nowUtc - s).TotalSeconds);
+                    break;
+            }
+        }
+        return new QuickLiveStatus(total, done, failed, activeCut > 0 ? activeCut : ordinal, activePct, elapsed, engine, error, notice, otherBusy && activeCut == 0 && ordinal == 0);
+    }
+
+    /// <summary>라이브 한 줄 — 「[Wan 클라우드] 1/3컷 생성 중... (경과 18초)」.</summary>
+    public static string LiveLine(in QuickLiveStatus s)
+    {
+        if (s.Total <= 0) return "대기 중";
+        var total = s.Total.ToString(CultureInfo.InvariantCulture);
+        if (s.ActiveCut > 0)
+            return "[" + EngineLabel(s.Engine) + "] " + s.ActiveCut.ToString(CultureInfo.InvariantCulture) + "/" + total + "컷 생성 중... (경과 "
+                   + s.ElapsedSec.ToString(CultureInfo.InvariantCulture) + "초 · " + s.ActivePercent.ToString(CultureInfo.InvariantCulture) + "%)";
+        if (s.Done >= s.Total) return "✅ " + total + "/" + total + "컷 렌더 완료";
+        if (s.Failed > 0 && s.Done + s.Failed >= s.Total) return "⛔ " + s.Failed.ToString(CultureInfo.InvariantCulture) + "컷 실패 — 렌더 중단";
+        if (s.WaitingOnOther) return "⏳ 앞선 렌더 작업이 끝나면 바로 시작합니다";
+        return "⏳ 렌더 워커 기동 중... (" + s.Done.ToString(CultureInfo.InvariantCulture) + "/" + total + "컷 완료)";
+    }
+
+    /// <summary>큐가 멈춰 있는지(대기 컷 있음 · 처리 중 컷 없음 · 다른 작업도 없음) — 워커 깨우기 판단.</summary>
+    public static bool LooksStalled(in QuickLiveStatus s) => s.Total > 0 && s.ActiveCut == 0 && !s.WaitingOnOther && s.Done + s.Failed < s.Total;
 
     private static bool LooksLikePath(string t)
         => (t.Length >= 3 && char.IsLetter(t[0]) && t[1] == ':' && (t[2] == '\\' || t[2] == '/'))

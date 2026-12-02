@@ -1013,28 +1013,87 @@ public sealed partial class RenderQueueService : IRenderQueueService
         OnDurationStitched = null;
     }
 
-    private void EnsureWorker()
+    private int _workerGeneration;
+    private string? _lastWorkerError;
+
+    /// <summary>워커 루프가 예기치 않게 종료된 마지막 원인(자가 복구 후에도 진단용 보존).</summary>
+    public string? LastWorkerError { get { lock (_gate) return _lastWorkerError; } }
+
+    /// <summary>백그라운드 워커 실행 중 여부.</summary>
+    public bool IsWorkerRunning { get { lock (_gate) return _workerRunning; } }
+
+    /// <summary>워커 자가 복구 지연(예외 종료 후 대기 작업이 남아 있으면 재기동) — 연속 크래시 시 CPU 폭주 방지.</summary>
+    public TimeSpan WorkerRestartDelay { get; set; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>⚡ 대기 작업이 있는데 워커가 유휴면 즉시 기동(UI 「생성」 클릭 · 1.5초 폴링 정체 감지 시) — 기동했으면 true.</summary>
+    public bool WakeWorker()
     {
-        CancellationToken token;
         lock (_gate)
         {
-            if (!_autoStart || _paused || _disposed || _workerRunning) return;
+            if (!_autoStart || _paused || _disposed || _workerRunning || !HasQueuedLocked()) return false;
+        }
+        return EnsureWorker();
+    }
+
+    private bool HasQueuedLocked()
+    {
+        for (var i = 0; i < Queue.Count; i++)
+            if (Queue[i].Status == BatchJobStatus.Queued) return true;
+        return false;
+    }
+
+    private bool EnsureWorker()
+    {
+        CancellationToken token;
+        int gen;
+        lock (_gate)
+        {
+            if (!_autoStart || _paused || _disposed || _workerRunning) return false;
             _workerRunning = true;
+            gen = ++_workerGeneration;   // 세대 — 이전 워커의 finally 가 새 워커의 실행 플래그를 지우지 못하게(이중 워커 · 유휴 오판 차단)
             token = _shutdown.Token;
         }
         var telemetry = _telemetry;
         _ = Task.Run(async () =>
         {
+            var crashed = false;
             try { telemetry?.Start(TelemetryInterval); } catch (Exception ex) { Program.Log("RenderQueue.Telemetry", ex); }
             try { await ProcessQueueAsync(token).ConfigureAwait(false); }
             catch (OperationCanceledException) { }
-            catch (Exception) { }
+            catch (Exception ex)
+            {
+                crashed = true;   // 예전엔 무음 삼킴 → 남은 컷이 Queued 로 영구 정체(「생성 눌러도 0/3」)
+                lock (_gate)
+                {
+                    _lastWorkerError = ex.Message;
+                    if (_activeJob is { Status: BatchJobStatus.Processing } stuck) { stuck.Status = BatchJobStatus.Queued; stuck.ProgressPercent = 0; }   // 처리 중 고착 → 재처리 대상
+                }
+                Program.Log("RenderQueue.Worker", ex);
+            }
             finally
             {
-                lock (_gate) _workerRunning = false;
-                try { telemetry?.Stop(); } catch (Exception ex) { Program.Log("RenderQueue.Telemetry", ex); }
+                bool current;
+                lock (_gate)
+                {
+                    current = _workerGeneration == gen;
+                    if (current) _workerRunning = false;
+                }
+                if (current) { try { telemetry?.Stop(); } catch (Exception ex) { Program.Log("RenderQueue.Telemetry", ex); } }
             }
+            if (crashed) { Raise(); ScheduleWorkerRestart(token); }
         });
+        return true;
+    }
+
+    /// <summary>🩹 워커 예외 종료 후 대기 작업이 남아 있으면 지연 재기동(종료 · 일시정지 · 폐기 시 무동작).</summary>
+    private void ScheduleWorkerRestart(CancellationToken token)
+    {
+        if (token.IsCancellationRequested) return;
+        _ = Task.Delay(WorkerRestartDelay, token).ContinueWith(t =>
+        {
+            if (t.IsCanceled) return;
+            try { WakeWorker(); } catch (Exception ex) { Program.Log("RenderQueue.WorkerRestart", ex); }
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
     private Task WaitIfPausedAsync(CancellationToken ct)

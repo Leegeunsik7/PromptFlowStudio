@@ -86,14 +86,16 @@
             </div>
             <div class="sb-hero-kind" data-qs-kind="@(qsKind.ToString())">@(PromptFlowStudio.Services.Render.StoryboardQuickStart.KindLabel(qsKind))</div>
             <div class="sb-hero-acts">
-                <button class="sb-hero-btn compose" data-qs-compose="1" @onclick="ComposeQuickStartAsync" disabled="@(qsBusy || qsKind == PromptFlowStudio.Services.Render.QuickStartInputKind.Empty)">
-                    @(_remixBusy ? "⏳ 구성 중…" : "✨ 15초 시퀀스 자동 구성")
+                <button class="sb-hero-btn compose" data-qs-compose="1" @onclick="ComposeQuickStartAsync" disabled="@(qsBusy || qsKind == PromptFlowStudio.Services.Render.QuickStartInputKind.Empty)"
+                        title="입력을 컷별 프롬프트로 나눠 아래 컷 카드에 채웁니다 — 확인·수정 후 🚀 버튼으로 제작">
+                    @(_remixBusy ? "⏳ 구성 중…" : "✨ " + _qsCuts.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷 프롬프트 미리 구성")
+                </button>
+                <button class="sb-hero-btn go" data-qs-autopilot="1" @onclick="AutoPipelineAsync" disabled="@(qsBusy || QsInFlight || (qsKind == PromptFlowStudio.Services.Render.QuickStartInputKind.Empty && Vm.Cuts.Count == 0))"
+                        title="구성 → 전 컷 렌더 → 자동 합본까지 한 번에 진행합니다(이미 같은 입력으로 구성된 컷은 수정본 그대로 사용)">
+                    @(QsInFlight ? "⏳ 제작 중…" : "🚀 원클릭 " + PromptFlowStudio.Services.Render.StoryboardQuickStart.DurationLabel(_qsCuts) + " 영상 바로 제작")
                 </button>
                 @if (_remixBusy) { <button class="sb-tbtn" @onclick="CancelRemix">취소</button> }
-                @if (Vm.CanUndoSeries && !_remixBusy) { <button class="sb-tbtn" @onclick="UndoSeries" title="자동 구성 전 덱으로 복원">↩ 되돌리기</button> }
-                <button class="sb-hero-btn go" data-qs-generate="1" @onclick="GenerateNowAsync" disabled="@(qsBusy || QsInFlight || Vm.Cuts.Count == 0)">
-                    @(QsInFlight ? "⏳ 생성 중…" : "🎬 지금 바로 동영상 생성")
-                </button>
+                @if (Vm.CanUndoSeries && !_remixBusy && !QsInFlight) { <button class="sb-tbtn" @onclick="UndoSeries" title="자동 구성 전 덱으로 복원">↩ 되돌리기</button> }
             </div>
             @if (_qsBanner is { } qsb)
             {
@@ -109,10 +111,20 @@
                 <div class="sb-hero-prog" data-qs-progress="@(qsPct.ToString(System.Globalization.CultureInfo.InvariantCulture))">
                     <div class="sb-bar big"><div class="sb-bar-f" style="width:@(qsPct.ToString(System.Globalization.CultureInfo.InvariantCulture))%"></div></div>
                     <div class="sb-overall-m">
-                        <span>@(PromptFlowStudio.Services.Render.StoryboardQuickStart.ProgressLabel(_stitchTotal, _stitchDone, _autoStitching, _masterPath is not null))</span>
-                        @if (_qsFailed > 0) { <span class="sb-fail">실패 @(_qsFailed.ToString(System.Globalization.CultureInfo.InvariantCulture))컷 — ⚙️ 고급 패널 › 컷 QC 에서 ↻ 재생성</span> }
+                        <span data-qs-live="1">@(_autoStitching || _masterPath is not null
+                            ? PromptFlowStudio.Services.Render.StoryboardQuickStart.ProgressLabel(_stitchTotal, _stitchDone, _autoStitching, _masterPath is not null)
+                            : PromptFlowStudio.Services.Render.StoryboardQuickStart.LiveLine(_live))</span>
+                        @if (QsInFlight) { <button class="sb-tbtn sb-stop" data-qs-stop="1" @onclick="StopQuickRender" title="이번 제작의 남은 컷 렌더와 합본을 중지합니다">⏹ 중지</button> }
                         @if (RenderQueue.IsPaused) { <button class="sb-tbtn" @onclick="ResumeQueueNow">▶ 큐 재개@(RenderQueue.IsVramPaused ? " (VRAM)" : RenderQueue.IsDiskPaused ? " (디스크)" : "")</button> }
                     </div>
+                    @if (_live.Notice is { } qsNotice && _live.ActiveCut > 0) { <div class="sb-hero-note" role="status">ℹ @qsNotice</div> }
+                    @if (_live.Error is { } qsErr)
+                    {
+                        <div class="sb-hero-err" data-qs-error="1" role="alert">⛔ 실패 @(_qsFailed.ToString(System.Globalization.CultureInfo.InvariantCulture))컷 — @qsErr
+                            <button class="sb-tbtn" @onclick="AutoPipelineAsync" disabled="@QsInFlight">🔁 다시 제작</button>
+                        </div>
+                    }
+                    @if (RenderQueue.LastWorkerError is { } qsWorkerErr) { <div class="sb-hero-err" role="alert">⚠ 렌더 워커 오류(자동 재기동됨) — @qsWorkerErr</div> }
                 </div>
             }
             @if (_masterPath is { } qsMaster)
@@ -120,8 +132,8 @@
                 <div class="sb-hero-banner ok" data-qs-done="1" role="status">
                     <b>✅ 15초 영상 완성!</b>
                     <button class="sb-tbtn" @onclick="() => _qsPlay = !_qsPlay">@(_qsPlay ? "■ 닫기" : "▶ 바로 재생")</button>
-                    <button class="sb-tbtn" @onclick="() => ApplyMasterAsLoginBg(qsMaster)" title="관리자 설정 › 로그인 배경 탭에서 미리 보고 저장">🎞️ 로그인 배경 적용</button>
-                    <button class="sb-tbtn" @onclick="() => FolderLink.Reveal(qsMaster)">📂 폴더</button>
+                    <button class="sb-tbtn" @onclick="() => ApplyMasterAsLoginBg(qsMaster)" title="관리자 설정 › 로그인 배경 탭에서 미리 보고 저장">🖼️ 로그인 배경으로 적용</button>
+                    <button class="sb-tbtn" @onclick="() => FolderLink.Reveal(qsMaster)">📂 폴더 열기</button>
                     <span class="sb-sub" title="@qsMaster">@(System.IO.Path.GetFileName(qsMaster))</span>
                 </div>
                 @if (_qsPlay) { <video class="sb-hero-vid" src="@(Media.ToPlaybackUrl(qsMaster))" controls autoplay preload="metadata"></video> }
@@ -129,9 +141,76 @@
         </section>
 
         <button class="sb-adv-tog" data-storyboard-advanced="@(_showAdvancedPanels ? "open" : "closed")" @onclick="() => _showAdvancedPanels = !_showAdvancedPanels">
-            @(_showAdvancedPanels ? "▴" : "▾") ⚙️ 고급 연출·후반 설정 (자막·BGM·시드뱅크·고급도구)
+            @(_showAdvancedPanels ? "▴" : "▾") ⚙️ 고급 설정 <span class="sb-sub">화면 비율 · 자막/BGM · 기준 이미지/저장</span>
         </button>
         @if (_showAdvancedPanels)
+        {
+        @* ⚙️ 고급 설정 — 3개 카드만 노출(화면 비율&컷 길이 · 자막&BGM · 기준 이미지&저장). 레거시 패널은 ShowLegacyPanels 게이트로 숨김(코드·테스트 보존) *@
+        <div class="sb-adv3" data-storyboard-advanced-cards="3">
+            <div class="sb-adv-card" data-adv-card="format">
+                <div class="sb-adv-h">📐 화면 비율 &amp; 컷 길이</div>
+                <div class="sb-seg" role="group" aria-label="화면 비율">
+                    <button class="sb-seg-b @(IsPortrait ? null : "on")" data-adv-aspect="16:9" @onclick="() => SetQuickAspect(portrait: false)" disabled="@(qsBusy || QsInFlight)">16:9 가로 (로그인 배경·PC)</button>
+                    <button class="sb-seg-b @(IsPortrait ? "on" : null)" data-adv-aspect="9:16" @onclick="() => SetQuickAspect(portrait: true)" disabled="@(qsBusy || QsInFlight)">9:16 세로 (쇼츠·릴스)</button>
+                </div>
+                <div class="sb-seg" role="group" aria-label="영상 길이">
+                    <button class="sb-seg-b @(_qsCuts == 3 ? "on" : null)" data-adv-cuts="3" @onclick="() => _qsCuts = 3" disabled="@(qsBusy || QsInFlight)">15초 (3컷×5초)</button>
+                    <button class="sb-seg-b @(_qsCuts == 4 ? "on" : null)" data-adv-cuts="4" @onclick="() => _qsCuts = 4" disabled="@(qsBusy || QsInFlight)">20초 (4컷×5초)</button>
+                </div>
+                <p class="sb-adv-d">완성 영상의 방향과 길이입니다. 컷 수를 바꾸면 다음 🚀 제작 때 컷이 다시 구성됩니다.</p>
+            </div>
+            <div class="sb-adv-card" data-adv-card="audio">
+                <div class="sb-adv-h">🎧 자막 &amp; 배경음악(BGM)</div>
+                <label class="sb-sub-tg" title="완성본 하단 중앙에 컷별 자막을 입히고 같은 이름의 .srt 도 저장합니다">
+                    <input type="checkbox" @bind="Vm.AutoSubtitles" disabled="@(_stitching || _autoStitching)" /> 📝 자동 자막 입히기
+                </label>
+                @if (Vm.StitchBgmPath is null)
+                {
+                    <div class="sb-openbtn @(_stitching || _stitchBgmBusy ? "off" : null)">
+                        🎵 BGM 파일 추가
+                        <InputFile class="sb-openinput" OnChange="OnQuickBgmPicked" accept="audio/mpeg,audio/wav,audio/x-wav,audio/mp4,audio/x-m4a,.mp3,.wav,.m4a"
+                                   disabled="@(_stitching || _stitchBgmBusy)" aria-label="배경음악 파일 선택" />
+                    </div>
+                }
+                else
+                {
+                    <div class="sb-bgm-chip">
+                        <span class="sb-bgm-name" title="@Vm.StitchBgmPath">🎵 @Path.GetFileName(Vm.StitchBgmPath) · @(Vm.StitchBgmVolumePct.ToString(System.Globalization.CultureInfo.InvariantCulture))%</span>
+                        <button class="sb-recent-del" @onclick="Vm.ClearStitchBgm" disabled="@(_stitching || _autoStitching)" title="BGM 제거">✕</button>
+                    </div>
+                }
+                <p class="sb-adv-d">mp3 · wav · m4a — 음량은 대사를 가리지 않게 35%로 자동 조절되고 시작/끝은 부드럽게 페이드됩니다.</p>
+            </div>
+            <div class="sb-adv-card" data-adv-card="reference">
+                <div class="sb-adv-h">🏢 기준 이미지(사옥·로고) &amp; 프로젝트 저장</div>
+                @if (Anchor.HasAnchor(_project))
+                {
+                    <div class="sb-anchor-has">
+                        <img class="sb-anchor-img" src="@(_anchorThumb ?? Anchor.ThumbUrl(_project))" alt="기준 이미지" />
+                        <div class="sb-anchor-info">
+                            <span class="sb-anchor-badge">기준 이미지 적용 중 · 모든 컷이 이 모습을 유지</span>
+                            <button class="sb-recent-del" @onclick="ClearAnchor" disabled="@(QsInFlight || Jobs.IsRunning || Jobs.IsMerging)" title="기준 이미지 해제">✕</button>
+                        </div>
+                    </div>
+                }
+                else
+                {
+                    <div class="sb-drop">
+                        <InputFile class="sb-drop-input" OnChange="OnAnchorPicked" accept="image/png,image/jpeg,image/webp,image/bmp" disabled="@(QsInFlight || Jobs.IsRunning)" />
+                        <div class="sb-drop-hint">🖼️ 이미지 1장 끌어다 놓기 <span>(또는 클릭)</span></div>
+                    </div>
+                }
+                <div class="sb-seg">
+                    <button class="sb-tbtn" @onclick="SaveProject" disabled="@(Jobs.IsRunning || Jobs.IsMerging)">💾 저장</button>
+                    <div class="sb-openbtn @(Jobs.IsRunning || Jobs.IsMerging ? "off" : null)">
+                        📂 불러오기
+                        <InputFile class="sb-openinput" OnChange="OnOpenProject" accept=".json,application/json" disabled="@(Jobs.IsRunning || Jobs.IsMerging)" aria-label="프로젝트 파일 열기" />
+                    </div>
+                </div>
+                <p class="sb-adv-d">사옥 사진·로고를 넣으면 모든 컷이 그 모습을 바탕으로 만들어집니다(없으면 글만으로 생성).</p>
+            </div>
+        </div>
+        @if (ShowLegacyPanels)
         {
         <div class="sb-adv">
         <p class="sb-sub">여러 컷을 구성하고 한 번에 생성합니다 — 각 컷은 <b>텍스트→영상</b> 또는 <b>이미지→영상</b>.</p>
@@ -310,13 +389,14 @@
         </div>
         </div>
         }
+        }
     </header>
 
     @* 2번 워크플로우 컷 덱 — StoryboardViewModel(싱글턴) 바인딩 · Workspace 「대본 자동 생성」 수신분 즉시 전개 *@
     <section class="sb-cd">
         @if (Vm.Cuts.Count == 0)
         {
-            <div class="sb-cd-empty">위 입력창에 주제 · 유튜브 URL · 로컬 영상을 넣고 <b>✨ 15초 시퀀스 자동 구성</b>을 누르거나 <b>+ 새 컷 추가</b>로 직접 구성하세요.</div>
+            <div class="sb-cd-empty">위 입력창에 주제 · 유튜브 URL · 로컬 영상을 넣고 <b>🚀 원클릭 영상 바로 제작</b>을 누르세요. 프롬프트를 먼저 확인하려면 <b>✨ 컷 프롬프트 미리 구성</b>.</div>
         }
         @for (var i = 0; i < Vm.Cuts.Count; i++)
         {
@@ -362,7 +442,7 @@
                         </div>
                         <textarea class="sb-cd-ta" rows="1" @bind="cut.Script" placeholder="컷 대본(나레이션)"></textarea>
                         <div class="sb-cd-f">
-                            @if (!string.IsNullOrEmpty(cut.CameraMotion)) { <span class="sb-cd-chip">🎥 @cut.CameraMotion</span> }
+                            @if (ShowLegacyPanels && !string.IsNullOrEmpty(cut.CameraMotion)) { <span class="sb-cd-chip">🎥 @cut.CameraMotion</span> }
                             @if (pos == 0)
                             {
                                 <span class="sb-cd-lock seed">[마스터 시드: @(cut.Seed.ToString(System.Globalization.CultureInfo.InvariantCulture))]</span>
@@ -379,15 +459,15 @@
         <div class="sb-cd-foot">
             <span>총 <b>@(Vm.Cuts.Count.ToString(System.Globalization.CultureInfo.InvariantCulture))</b>컷 · <b>@(Vm.TotalDurationSec.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture))</b>초</span>
             <button class="sb-tbtn" @onclick="() => { Vm.AddCut(); }">+ 새 컷 추가</button>
-            @if (_showAdvancedPanels)
+            @if (ShowLegacyPanels)
             {
                 <button class="sb-tbtn" @onclick="DispatchDeckToRenderQueue" disabled="@(Vm.Cuts.Count == 0)" title="전 컷을 렌더 큐에 일괄 적재 — 1번 컷 피사체·참조 이미지를 공통 앵커로, 시드는 MasterSeed+(컷-1)">📥 렌더 큐 일괄 전송</button>
             }
         </div>
     </section>
 
-    @* ⚙️ 레거시 편집 그리드(씬 편집 · 마스터 덱 · 후반 · BGM · 타임라인 · 스토리 아크) — 고급 패널 펼침 시에만 렌더 *@
-    @if (_showAdvancedPanels)
+    @* ⚙️ 레거시 편집 그리드(씬 편집 · 마스터 덱 · 후반 · BGM · 타임라인 · 스토리 아크 · 바이럴/아기/8대 플랫폼/립싱크) — UI 비노출(ShowLegacyPanels) · 코드 보존 *@
+    @if (ShowLegacyPanels)
     {
     <div class="sb-grid">
         @* ── 좌: 컷 편집 ── *@
@@ -1587,6 +1667,17 @@
     .sb-hero-banner.ok { background: color-mix(in srgb, #22c55e 14%, transparent); border: 1px solid #22c55e; }
     .sb-hero-prog { display: flex; flex-direction: column; gap: 6px; }
     .sb-hero-vid { width: 100%; max-height: 420px; border-radius: 12px; background: #000; }
+    .sb-hero-err { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 12px; border-radius: 10px; font-size: 13px; font-weight: 700; color: #ef4444; background: color-mix(in srgb, #ef4444 12%, transparent); border: 1px solid #ef4444; }
+    .sb-hero-note { font-size: 12px; color: #f59e0b; }
+    .sb-stop { border-color: #ef4444; color: #ef4444; }
+    .sb-adv3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; margin: 0 0 16px; }
+    .sb-adv-card { display: flex; flex-direction: column; gap: 10px; padding: 16px; border-radius: 14px; background: var(--card); border: 1px solid var(--line); }
+    .sb-adv-h { font-size: 14px; font-weight: 800; color: var(--text-primary); }
+    .sb-adv-d { margin: 0; font-size: 12px; line-height: 1.5; color: var(--text-secondary); }
+    .sb-seg { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .sb-seg-b { flex: 1 1 auto; padding: 8px 10px; border-radius: 9px; border: 1px solid var(--line); background: var(--card-2); color: var(--text-primary); cursor: pointer; font-size: 12px; font-weight: 700; }
+    .sb-seg-b.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .sb-seg-b:disabled { opacity: .45; cursor: not-allowed; }
     .sb-adv-tog { align-self: flex-start; margin: 0 0 12px; padding: 8px 14px; border-radius: 10px; border: 1px dashed var(--line); background: transparent; color: var(--text-secondary); cursor: pointer; font-size: 13px; font-weight: 700; }
     .sb-adv { display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid var(--line); border-radius: 12px; margin-bottom: 12px; }
     .sb-cd-body { display: flex; gap: 10px; align-items: stretch; }
@@ -2204,6 +2295,11 @@
         Jobs.OnChange += OnStateChanged;
         Jobs.OnCompleted += OnJobsCompleted;
         RenderQueue.OnChange += OnRenderQueueChanged;   // 합본 그룹 진행(완료 수 변화 시에만 렌더)
+        if (Vm.LastDispatchGroupId is not null)   // 제작 중 화면 재진입 — 남은 컷이 있을 때만 라이브 상태 복원(완료된 과거 그룹 재합본 방지)
+        {
+            RefreshLiveStatus();
+            if (_live.Total > 0 && _live.Done + _live.Failed < _live.Total) StartLivePoll();
+        }
         Cfg.OnConfigChanged += OnStateChanged;   // 키 등록 시 배너/버튼 즉시 반영
         Recents.OnChange += OnStateChanged;
         QaInspector.OnChange += OnStateChanged;   // v16.17.0 최종 영상 QA 배지      // 최근 목록 변경 반영
@@ -2297,6 +2393,7 @@
         _directCts?.Dispose();
         try { _autoStitchCts?.Cancel(); } catch (ObjectDisposedException) { }
         _autoStitchCts?.Dispose();
+        StopLivePoll();   // 🚀 1.5초 라이브 폴링(PeriodicTimer) 해제 — 렌더 자체는 큐에서 계속
         try { _shortsCts?.Cancel(); } catch (ObjectDisposedException) { }
         _shortsCts?.Dispose();
         try { _stitchCts?.Cancel(); } catch (ObjectDisposedException) { }   // 수동 합본 중 화면 이탈 → ffmpeg 취소(소유 해제는 합본 finally)
@@ -3420,6 +3517,8 @@
             StateHasChanged();
             _autoStitchCts?.Dispose();
             _autoStitchCts = new CancellationTokenSource();
+            // ⚙️ 고급 설정 카드 ② — BGM · 자동 자막이 켜져 있으면 FFmpeg 합본(BGM 35% 페이드 · 자막 번인)으로 바로 완성, 실패 시 기본 합본 폴백
+            if ((Vm.StitchBgmPath is not null || Vm.AutoSubtitles) && await TryStitchWithExtrasAsync(group, _autoStitchCts.Token)) return;
             var output = PromptFlowStudio.Services.Render.StoryboardStitchService.BuildOutputPath(Media.MediaRoot, DateTime.Now);
             var r = await SbStitch.StitchAsync(cuts, output, _autoStitchCts.Token);
             _stitchMessage = r.Message;
@@ -3434,6 +3533,33 @@
         }
         catch (Exception ex) { Program.Log("Storyboard.AutoStitch", ex); ShowToast("4컷 자동 합성 실패"); }
         finally { _autoStitching = false; StateHasChanged(); }
+    }
+
+    /// <summary>자동 합본 + 🎵 BGM · 📝 자막 — 성공 시 마스터 확정(true). 실패/가상 결과는 false(기본 합본 폴백).</summary>
+    private async Task<bool> TryStitchWithExtrasAsync(string group, CancellationToken ct)
+    {
+        try
+        {
+            if (!PromptFlowStudio.Services.Render.FFmpegVideoStitchService.TryCollectCompletedCuts(RenderQueue.Snapshot(), group, out var cuts)) return false;
+            cuts = PromptFlowStudio.ViewModels.StoryboardViewModel.ApplyStitchOrder(cuts, Vm.BuildStitchOrder());
+            var burn = Vm.AutoSubtitles;
+            if (burn) cuts = Vm.ApplyStitchCaptions(cuts);
+            var output = PromptFlowStudio.Services.Render.FFmpegVideoStitchService.BuildFullOutputPath(Media.MediaRoot, _project.Title);
+            var r = await Stitcher.StitchCutsAsync(cuts, output, ScriptTts, Subtitles, Vm.BuildStitchBgm(), burn, ct);
+            if (!r.Ok || r.IsVirtual || r.OutputPath is not { } path || !File.Exists(path))
+            {
+                _stitchMessage = "BGM/자막 합본 실패 → 기본 합본으로 진행: " + r.Message;
+                return false;
+            }
+            _masterPath = path;
+            _project.FinalVideoPath = path;
+            _stitchMessage = r.Message;
+            Gallery.Register(_project, GalleryAssetKind.Video, Media.ToPlaybackUrl(path), "🎞️ 스토리보드 완성본(BGM·자막)");
+            ShowToast("🎞️ " + r.Message);
+            return true;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) { Program.Log("Storyboard.AutoStitchExtras", ex); _stitchMessage = "BGM/자막 합본 오류 → 기본 합본으로 진행"; return false; }
     }
 
     private void PlayMaster()
@@ -3514,7 +3640,13 @@
 
     // ── 🎬 2단계 핵심 워크플로우(입력 → ✨ 자동 구성 → 🎬 즉시 생성) ──
     private string _qsInput = "";
-    private bool _showAdvancedPanels;   // ⚙️ 고급 연출·후반 설정 — 기본 닫힘
+    private bool _showAdvancedPanels;   // ⚙️ 고급 설정(3개 카드) — 기본 닫힘
+    private static readonly bool ShowLegacyPanels = false;   // 레거시 패널(바이럴 · 아기 프리셋 · 8대 플랫폼 · 타임라인 · 스토리 아크 · 립싱크) UI 비노출 — 코드 보존
+    private int _qsCuts = PromptFlowStudio.Services.Render.StoryboardQuickStart.CutCount;   // 15초(3컷) · 20초(4컷)
+    private string? _qsComposedInput;   // 마지막으로 컷을 구성한 입력(🚀 원클릭 재구성 판정)
+    private PromptFlowStudio.Services.Render.QuickLiveStatus _live;
+    private PeriodicTimer? _liveTimer;
+    private CancellationTokenSource? _liveCts;
     private string? _qsBanner;
     private bool _qsBannerSettings, _qsPlay;
     private int _qsFailed;
@@ -3561,7 +3693,7 @@
             case PromptFlowStudio.Services.Render.QuickStartInputKind.TextPrompt:
                 try
                 {
-                    var plan = PromptFlowStudio.Services.Render.StoryboardQuickStart.BuildTextPlan(text);
+                    var plan = PromptFlowStudio.Services.Render.StoryboardQuickStart.BuildTextPlan(text, _qsCuts);
                     if (!plan.Ok) { _qsBanner = "⚠ " + plan.Message; return; }
                     if (ReferenceEquals(Vm.Project, _project)) Vm.PullFromProject();
                     if (!Vm.ApplyHighlightRemix(plan)) { _qsBanner = "⚠ 시퀀스 구성 실패"; return; }
@@ -3577,7 +3709,108 @@
         }
         _cutDetailOpen.Clear();
         if (_remixSummary is { Length: > 0 } rs && rs.StartsWith('⚠')) _qsBanner = rs;
+        if (_qsBanner is null && Vm.Cuts.Count > 0) _qsComposedInput = text;
     }
+
+    /// <summary>
+    /// 🚀 원클릭 영상 바로 제작 — (덱 없음 · 새 입력 · 컷 수 변경 시) 자동 구성 → 엔진 점검 → 전 컷 렌더 큐 전송 → 워커 즉시 기동
+    /// → 1.5초 라이브 폴링 → 전 컷 완료 시 자동 합본(✅ 완성 배너). 같은 입력으로 이미 구성된 덱은 사용자 수정본 그대로 전송.
+    /// </summary>
+    private async Task AutoPipelineAsync()
+    {
+        if (_remixBusy || Jobs.IsRunning || Jobs.IsMerging || QsInFlight) return;
+        _qsBanner = null; _qsBannerSettings = false;
+        if (PromptFlowStudio.Services.Render.StoryboardQuickStart.NeedsCompose(_qsInput, _qsComposedInput, Vm.Cuts.Count, _qsCuts))
+        {
+            if (PromptFlowStudio.Services.Render.StoryboardQuickStart.Detect(_qsInput) == PromptFlowStudio.Services.Render.QuickStartInputKind.Empty && Vm.Cuts.Count == 0)
+            { _qsBanner = "⚠ 위 입력창에 만들 영상의 주제를 한 줄 적어 주세요"; return; }
+            if (PromptFlowStudio.Services.Render.StoryboardQuickStart.Detect(_qsInput) != PromptFlowStudio.Services.Render.QuickStartInputKind.Empty)
+            {
+                await ComposeQuickStartAsync();
+                if (_qsBanner is not null || Vm.Cuts.Count == 0) return;   // 구성 실패 — 원인 배너 유지
+            }
+        }
+        await GenerateNowAsync();
+    }
+
+    /// <summary>⏹ 중지 — 이번 전송 그룹의 대기/처리 중 컷 취소 + 진행 중 자동 합본 취소.</summary>
+    private void StopQuickRender()
+    {
+        try
+        {
+            var n = Vm.LastDispatchGroupId is { } g ? RenderQueue.CancelJobGroup(g) : 0;
+            try { _autoStitchCts?.Cancel(); } catch (ObjectDisposedException) { }
+            ShowToast("⏹ 제작을 중지했습니다 — " + n.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷 취소");
+            RefreshLiveStatus();
+            RefreshStitchProgress();
+        }
+        catch (Exception ex) { Program.Log("Storyboard.StopQuick", ex); _qsBanner = "⚠ 중지 실패 — " + ex.Message; }
+    }
+
+    /// <summary>⚙️ 카드 ① 화면 비율 — 16:9 가로(1920×1080) · 9:16 세로(1080×1920).</summary>
+    private void SetQuickAspect(bool portrait)
+    {
+        if (QsInFlight) return;
+        _project.ExportResolution = portrait ? "1080x1920" : "1920x1080";
+    }
+
+    /// <summary>⚙️ 카드 ② BGM — 기존 합본 BGM 경로 재사용 + 음량 35% 자동 조절.</summary>
+    private async Task OnQuickBgmPicked(InputFileChangeEventArgs e)
+    {
+        await OnStitchBgmPicked(e);
+        if (Vm.StitchBgmPath is not null) Vm.StitchBgmVolumePct = PromptFlowStudio.Services.Render.StitchBgm.DefaultVolumePct;
+    }
+
+    // ── 🔄 라이브 렌더 상태(1.5초 PeriodicTimer) — 진행 컷 · 엔진 · 경과 · 오류 · 정체 시 워커 깨우기 ──
+    private void StartLivePoll()
+    {
+        if (_liveTimer is not null) return;
+        _liveCts = new CancellationTokenSource();
+        _liveTimer = new PeriodicTimer(PromptFlowStudio.Services.Render.StoryboardQuickStart.LivePollInterval);
+        RefreshLiveStatus();
+        _ = LivePollLoopAsync(_liveTimer, _liveCts.Token);
+    }
+
+    private void StopLivePoll()
+    {
+        try { _liveCts?.Cancel(); } catch (ObjectDisposedException) { }
+        _liveTimer?.Dispose();
+        _liveTimer = null;
+        _liveCts?.Dispose();
+        _liveCts = null;
+    }
+
+    private async Task LivePollLoopAsync(PeriodicTimer timer, CancellationToken ct)
+    {
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct))
+            {
+                try
+                {
+                    RefreshLiveStatus();
+                    if (PromptFlowStudio.Services.Render.StoryboardQuickStart.LooksStalled(_live) && !RenderQueue.IsPaused)
+                        RenderQueue.WakeWorker();   // 대기 컷 있는데 처리 중 0 — 유휴 워커 즉시 기동(무음 정체 차단)
+                    OnRenderQueueChanged();   // OnChange 누락 대비 — 완료 수 변화 · 자동 합본 트리거 재판정
+                    await InvokeAsync(StateHasChanged);   // 경과 초 · 진행률 갱신
+                    if (_live.Total == 0) break;
+                    if (_live.Done + _live.Failed >= _live.Total && !_autoStitching
+                        && (_masterPath is not null || _live.Failed > 0 || string.Equals(_autoStitchedGroup, Vm.LastDispatchGroupId, StringComparison.Ordinal)))
+                        break;   // ✅ 완성 · ⛔ 실패/중지 · 합본 시도 종료 — 폴링 종료
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException) { Program.Log("Storyboard.LivePoll", ex); }
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (ObjectDisposedException) { }
+        finally
+        {
+            if (ReferenceEquals(_liveTimer, timer)) StopLivePoll();
+        }
+    }
+
+    private void RefreshLiveStatus()
+        => _live = PromptFlowStudio.Services.Render.StoryboardQuickStart.BuildLiveStatus(RenderQueue.Snapshot(), Vm.LastDispatchGroupId, DateTimeOffset.UtcNow);
 
     /// <summary>🎬 지금 바로 동영상 생성 — 엔진 준비도 점검 → 전 컷 렌더 큐 전송 → 일시정지 큐 즉시 재개(→ 완료 시 자동 합본).</summary>
     private Task GenerateNowAsync()
@@ -3604,9 +3837,11 @@
             { _qsBanner = "⚠ 렌더 큐 전송 실패 — 중복 전송이거나 빈 덱입니다."; return Task.CompletedTask; }
             _qsPlay = false;
             _qsFailed = 0;
-            if (PromptFlowStudio.Services.Render.StoryboardQuickStart.EnsureQueueRunning(RenderQueue))
+            if (PromptFlowStudio.Services.Render.StoryboardQuickStart.EnsureQueueRunning(RenderQueue))   // 일시정지 재개 + 유휴 워커 즉시 기동
                 ShowToast(PromptFlowStudio.Services.Render.StoryboardQuickStart.QueueResumedNotice + " — " + Vm.Cuts.Count.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷 렌더 시작");
             RefreshStitchProgress();
+            StopLivePoll();
+            StartLivePoll();   // 🔄 1.5초 라이브 상태(엔진 · 경과 · 오류)
         }
         catch (Exception ex) { Program.Log("Storyboard.GenerateNow", ex); _qsBanner = "⚠ 생성 시작 실패 — " + ex.Message; }
         return Task.CompletedTask;
