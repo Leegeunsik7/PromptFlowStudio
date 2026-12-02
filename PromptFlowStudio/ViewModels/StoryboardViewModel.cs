@@ -316,9 +316,102 @@ public sealed class StoryboardViewModel : INotifyPropertyChanged, IDisposable
         var group = FFmpegVideoStitchService.NewGroupId();
         for (var i = 0; i < jobs.Length; i++) jobs[i].Metadata = FFmpegVideoStitchService.WithGroup(jobs[i].Metadata, group, Cuts[i].Script);   // 대본 → 합본 TTS·SRT
         var added = queue.Enqueue(jobs);
-        if (added > 0) LastDispatchGroupId = group;
+        if (added > 0)
+        {
+            LastDispatchGroupId = group;
+            var snap = new StoryboardCut[Cuts.Count];   // 전송 시점 컷 순서 — 이후 ◀/▶ 재배치를 합본 순서에 반영
+            Cuts.CopyTo(snap, 0);
+            _dispatchedOrder = snap;
+        }
         return added;
     }
+
+    private StoryboardCut[]? _dispatchedOrder;
+
+    /// <summary>
+    /// 🔀 합본 순서 맵 — 현재 덱 위치 p → 전송 당시 컷 인덱스. 전송 후 ◀/▶ 로만 재배치한 경우 재렌더 없이 새 순서로 합본.
+    /// 전송 이력 없음 · 컷 추가/삭제로 구성이 달라졌으면 null(렌더 순서 유지).
+    /// </summary>
+    public int[]? BuildStitchOrder()
+    {
+        var sent = _dispatchedOrder;
+        if (sent is null || sent.Length != Cuts.Count) return null;
+        var order = new int[sent.Length];
+        for (var p = 0; p < order.Length; p++)
+        {
+            var k = Array.IndexOf(sent, Cuts[p]);
+            if (k < 0) return null;
+            order[p] = k;
+        }
+        return order;
+    }
+
+    /// <summary>순서 맵 적용 — 맵이 null/길이 불일치/범위 밖이면 원본 그대로.</summary>
+    public static T[] ApplyStitchOrder<T>(T[] items, int[]? order)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        if (order is null || order.Length != items.Length) return items;
+        var r = new T[items.Length];
+        for (var i = 0; i < r.Length; i++)
+        {
+            if ((uint)order[i] >= (uint)items.Length) return items;
+            r[i] = items[order[i]];
+        }
+        return r;
+    }
+
+    /// <summary>컷별 길이 선택지(초) — 컷 카드 3초/5초 칩.</summary>
+    public static readonly float[] CutDurationChoices = { 3f, 5f };
+
+    /// <summary>⏱️ 컷 길이 지정 — 덱에 없는 컷 · 선택지 외 값은 거부. 변경 시 true(총 길이 자동 재계산).</summary>
+    public bool SetCutDuration(StoryboardCut? cut, float sec)
+    {
+        if (cut is null || !Cuts.Contains(cut) || Array.IndexOf(CutDurationChoices, sec) < 0) return false;
+        if (cut.DurationSec == sec) return false;
+        cut.DurationSec = sec;
+        return true;
+    }
+
+    /// <summary>◀ 컷을 한 칸 앞으로 — 클릭 시점의 실제 위치로 해석(연타·재렌더 전 낡은 인덱스로 엉뚱한 컷 이동 방지).</summary>
+    public bool MoveEarlier(StoryboardCut? cut) => cut is not null && MoveUp(Cuts.IndexOf(cut));
+
+    /// <summary>▶ 컷을 한 칸 뒤로 — <see cref="MoveEarlier"/> 와 동일한 참조 기반 해석.</summary>
+    public bool MoveLater(StoryboardCut? cut) => cut is not null && MoveDown(Cuts.IndexOf(cut));
+
+    // ── 🎵 최종 합본 BGM ──
+    private string? _stitchBgmPath;
+    private int _stitchBgmVolumePct = StitchBgm.DefaultVolumePct;
+
+    /// <summary>최종 합본 BGM 경로(null = 없음).</summary>
+    public string? StitchBgmPath => _stitchBgmPath;
+
+    /// <summary>BGM 음량 %(10~100 클램프, 기본 35).</summary>
+    public int StitchBgmVolumePct
+    {
+        get => _stitchBgmVolumePct;
+        set { var v = StitchBgm.ClampVolume(value); if (v == _stitchBgmVolumePct) return; _stitchBgmVolumePct = v; OnPropertyChanged(nameof(StitchBgmVolumePct)); }
+    }
+
+    /// <summary>BGM 지정 — 검증 실패 시 사유 반환(기존 선택 유지), 성공 시 null.</summary>
+    public string? SetStitchBgm(string? path)
+    {
+        var err = StitchBgm.Validate(path);
+        if (err is not null) return err;
+        _stitchBgmPath = path;
+        OnPropertyChanged(nameof(StitchBgmPath));
+        return null;
+    }
+
+    /// <summary>BGM 해제(파일은 유지).</summary>
+    public void ClearStitchBgm()
+    {
+        if (_stitchBgmPath is null) return;
+        _stitchBgmPath = null;
+        OnPropertyChanged(nameof(StitchBgmPath));
+    }
+
+    /// <summary>합본용 BGM 옵션 — 미지정 null.</summary>
+    public StitchBgm? BuildStitchBgm() => _stitchBgmPath is { } p ? new StitchBgm(p, _stitchBgmVolumePct) : null;
 
     /// <summary>프로세스 간 결정적 양수 시드(FNV-1a) — string.GetHashCode 는 실행마다 달라짐.</summary>
     private static long StableSeed(string text)

@@ -15,7 +15,48 @@ namespace PromptFlowStudio.Services.Render;
 
 /// <summary>합본/후처리 결과 — IsVirtual=true 면 ffmpeg 부재로 실제 인코딩 없이 가상 처리(매니페스트 기록 또는 원본 유지).
 /// SubtitlePath = 합본 옆 <c>.srt</c>(없으면 null) · AudioMuxed = 대본 음성 AAC 트랙 믹싱 완료.</summary>
-public sealed record VideoStitchResult(bool Ok, bool IsVirtual, string? OutputPath, int PartCount, string Message, string? SubtitlePath = null, bool AudioMuxed = false);
+public sealed record VideoStitchResult(bool Ok, bool IsVirtual, string? OutputPath, int PartCount, string Message, string? SubtitlePath = null, bool AudioMuxed = false, bool BgmMixed = false);
+
+/// <summary>🎵 최종 합본 BGM — 로컬 mp3/wav/m4a · 음량 % (<see cref="MinVolumePct"/>~<see cref="MaxVolumePct"/>, 기본 <see cref="DefaultVolumePct"/>).</summary>
+public sealed record StitchBgm(string Path, int VolumePct = StitchBgm.DefaultVolumePct)
+{
+    public const int DefaultVolumePct = 35, MinVolumePct = 10, MaxVolumePct = 100;
+    /// <summary>BGM 페이드 인/아웃 길이(초).</summary>
+    public const double FadeInSec = 1.0, FadeOutSec = 1.5;
+    /// <summary>지원 확장자(소문자).</summary>
+    public static readonly string[] SupportedExtensions = { ".mp3", ".wav", ".m4a" };
+
+    /// <summary>음량 % 클램프(10~100).</summary>
+    public static int ClampVolume(int pct) => Math.Clamp(pct, MinVolumePct, MaxVolumePct);
+
+    /// <summary>확장자 지원 여부(대소문자 무시).</summary>
+    public static bool IsSupportedExtension(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        var ext = System.IO.Path.GetExtension(path);
+        for (var i = 0; i < SupportedExtensions.Length; i++)
+            if (string.Equals(ext, SupportedExtensions[i], StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
+
+    /// <summary>BGM 파일 검증 — null = 사용 가능, 아니면 사유(한국어). 확장자 · 실존 · 0바이트 아님.</summary>
+    public static string? Validate(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return "BGM 경로가 비어 있습니다.";
+        if (!IsSupportedExtension(path)) return "지원하지 않는 오디오 형식입니다(mp3 / wav / m4a).";
+        try
+        {
+            var fi = new FileInfo(path);
+            if (!fi.Exists) return "BGM 파일을 찾을 수 없습니다.";
+            if (fi.Length == 0) return "BGM 파일이 비어 있습니다(0바이트).";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return "BGM 파일에 접근할 수 없습니다.";
+        }
+        return null;
+    }
+}
 
 /// <summary>합본 컷 1개 — 로컬 영상 경로 · 재생 길이(초) · 대본(TTS/자막 원천).</summary>
 public sealed record StitchCut(string VideoPath, double DurationSec, string? Script);
@@ -543,7 +584,15 @@ public sealed class FFmpegVideoStitchService
     /// 컷 합본 + 대본 음성 믹싱 + 자막 — 합본(<see cref="StitchAsync"/>) 성공 후, 실제 합본이고 대본이 하나라도 있으면 컷별 TTS WAV 를
     /// 컷 길이에 맞춰 AAC 트랙으로 믹싱(원본 자리 교체 · 실패 시 무음 합본 유지), 합본 옆 <c>.srt</c> 기록(가상 병합 포함).
     /// </summary>
-    public async Task<VideoStitchResult> StitchCutsAsync(IReadOnlyList<StitchCut> cuts, string outputPath, ITtsSynthesisService? tts, SubtitleGeneratorService? subtitles, CancellationToken ct = default)
+    public Task<VideoStitchResult> StitchCutsAsync(IReadOnlyList<StitchCut> cuts, string outputPath, ITtsSynthesisService? tts, SubtitleGeneratorService? subtitles, CancellationToken ct = default)
+        => StitchCutsAsync(cuts, outputPath, tts, subtitles, null, ct);
+
+    /// <summary>
+    /// <see cref="StitchCutsAsync(IReadOnlyList{StitchCut}, string, ITtsSynthesisService?, SubtitleGeneratorService?, CancellationToken)"/> +
+    /// 🎵 BGM 믹싱 — 나레이션 믹싱 후 BGM 을 합본 길이에 맞춰 루프/트림 · 1.0초 페이드 인 · 1.5초 페이드 아웃.
+    /// BGM 누락/형식 오류/ffmpeg 실패는 BGM 없는 합본 유지(Ok 유지 · 메시지에 생략 사유).
+    /// </summary>
+    public async Task<VideoStitchResult> StitchCutsAsync(IReadOnlyList<StitchCut> cuts, string outputPath, ITtsSynthesisService? tts, SubtitleGeneratorService? subtitles, StitchBgm? bgm, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(cuts);
         var parts = new string[cuts.Count];
@@ -556,6 +605,19 @@ public sealed class FFmpegVideoStitchService
             muxed = await MuxNarrationAsync(r.OutputPath, cuts, tts, ct).ConfigureAwait(false);
         if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
 
+        var bgmMixed = false;
+        string? bgmSkip = null;
+        if (bgm is not null && !r.IsVirtual && r.OutputPath is not null)
+        {
+            bgmSkip = StitchBgm.Validate(bgm.Path);
+            if (bgmSkip is null)
+            {
+                bgmMixed = await MixBgmAsync(r.OutputPath, bgm, TotalDurationOf(cuts), muxed, ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
+                if (!bgmMixed) bgmSkip = "ffmpeg BGM 믹싱 실패";
+            }
+        }
+
         string? srt = null;
         if (subtitles is not null)
         {
@@ -565,9 +627,79 @@ public sealed class FFmpegVideoStitchService
         }
         var msg = r.Message;
         if (muxed) msg += " · 대본 음성 믹싱(AAC)";
+        if (bgmMixed) msg += " · BGM 믹싱(" + StitchBgm.ClampVolume(bgm!.VolumePct).ToString(System.Globalization.CultureInfo.InvariantCulture) + "%)";
+        else if (bgmSkip is not null) msg += " · BGM 생략(" + bgmSkip + ")";
         if (srt is not null) msg += " · 자막 " + Path.GetFileName(srt);
-        return r with { Message = msg, SubtitlePath = srt, AudioMuxed = muxed };
+        return r with { Message = msg, SubtitlePath = srt, AudioMuxed = muxed, BgmMixed = bgmMixed };
     }
+
+    /// <summary>합본 총 길이(초) — 컷 길이 합(0 이하 컷은 <see cref="MultiDurationPlanner.ShotSeconds"/>).</summary>
+    public static double TotalDurationOf(IReadOnlyList<StitchCut> cuts)
+    {
+        double sum = 0;
+        for (var i = 0; i < cuts.Count; i++) sum += cuts[i].DurationSec > 0 && double.IsFinite(cuts[i].DurationSec) ? cuts[i].DurationSec : MultiDurationPlanner.ShotSeconds;
+        return sum;
+    }
+
+    /// <summary>
+    /// 🎵 BGM 믹싱 인자 — 입력 0 = 합본 영상, 1 = BGM(<c>-stream_loop -1</c> 무한 루프 → <c>atrim=0:{길이}</c> 정확 트림).
+    /// BGM: 음량 <c>volume</c> · <c>afade=t=in</c>(1.0초) · <c>afade=t=out</c>(1.5초, 끝에서). 짧은 영상은 페이드 각각 길이의 40% 이내로 축소.
+    /// <paramref name="videoHasAudio"/>=true 면 원본 오디오(<c>apad</c>·트림)와 <c>amix</c>, 무음 영상이면 BGM 단독 트랙.
+    /// <c>-map 0:v:0 -c:v copy -c:a aac -t {길이}</c>(영상 무손실).
+    /// </summary>
+    public static string[] BuildBgmMixArgs(string videoPath, string bgmPath, double videoDurationSec, int volumePct, bool videoHasAudio, string outputPath)
+    {
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        var d = videoDurationSec > 0 && double.IsFinite(videoDurationSec) ? videoDurationSec : MultiDurationPlanner.ShotSeconds;
+        var fin = Math.Min(StitchBgm.FadeInSec, d * 0.4);
+        var fout = Math.Min(StitchBgm.FadeOutSec, d * 0.4);
+        var vol = StitchBgm.ClampVolume(volumePct) / 100.0;
+        var ds = d.ToString("0.###", inv);
+        const string norm = "aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo";
+        var f = new StringBuilder(384);
+        f.Append("[1:a]").Append(norm).Append(",atrim=0:").Append(ds).Append(",asetpts=PTS-STARTPTS,volume=").Append(vol.ToString("0.###", inv))
+         .Append(",afade=t=in:st=0:d=").Append(fin.ToString("0.###", inv))
+         .Append(",afade=t=out:st=").Append(Math.Max(0, d - fout).ToString("0.###", inv)).Append(":d=").Append(fout.ToString("0.###", inv));
+        if (videoHasAudio)
+        {
+            f.Append("[bgm];[0:a]").Append(norm).Append(",apad,atrim=0:").Append(ds).Append(",asetpts=PTS-STARTPTS[orig];")
+             .Append("[orig][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]");
+        }
+        else f.Append("[aout]");
+        return new[]
+        {
+            "-y", "-hide_banner", "-loglevel", "error", "-i", videoPath, "-stream_loop", "-1", "-i", bgmPath,
+            "-filter_complex", f.ToString(), "-map", "0:v:0", "-map", "[aout]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+            "-t", ds, "-movflags", "+faststart", outputPath,
+        };
+    }
+
+    /// <summary>BGM 믹싱 → 합본 자리 교체. 오디오 유무: 나레이션 믹싱됨이면 true, 아니면 프로브(불명 = 무음 취급). 실패·취소 시 임시 파일 정리 · 원본 유지.</summary>
+    private async Task<bool> MixBgmAsync(string videoPath, StitchBgm bgm, double durationSec, bool knownAudio, CancellationToken ct)
+    {
+        var ffmpeg = SafeResolve();
+        if (ffmpeg is null) return false;
+        var tmp = videoPath + BgmTempSuffix;
+        try
+        {
+            var hasAudio = knownAudio || (await SafeProbeAsync(ffmpeg, videoPath, ct).ConfigureAwait(false))?.HasAudio == true;
+            if (ct.IsCancellationRequested) return false;
+            var ran = await _run(ffmpeg, BuildBgmMixArgs(videoPath, Path.GetFullPath(bgm.Path), durationSec, bgm.VolumePct, hasAudio, tmp), ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested || !ran || !File.Exists(tmp) || new FileInfo(tmp).Length == 0) return false;
+            File.Move(tmp, videoPath, overwrite: true);
+            return true;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return false; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Program.Log("Stitch.BgmMix", ex);
+            return false;
+        }
+        finally { TryDelete(tmp); }   // 🧯 실패/취소 시 부분 .bgm.mp4 잔존 방지
+    }
+
+    /// <summary>BGM 믹싱 임시 산출물 접미사(합본 옆, 성공 시 원본 자리로 이동).</summary>
+    public const string BgmTempSuffix = ".bgm.mp4";
 
     /// <summary>
     /// 오디오 믹싱 인자 — 입력 0 = 합본 영상, 1..N = 컷 WAV. 컷별 <c>apad,atrim=0:{길이}</c> 로 컷 경계 정렬 후 concat →

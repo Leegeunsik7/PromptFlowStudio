@@ -211,6 +211,15 @@
                 <div class="sb-cd-h">
                     <span class="sb-cd-no">컷 #@(cut.CutIndex.ToString(System.Globalization.CultureInfo.InvariantCulture))</span>
                     <span class="sb-cd-dur">@(cut.DurationSec.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture))초</span>
+                    <span class="sb-cd-durs" role="group" aria-label="컷 길이">
+                        @foreach (var ds in PromptFlowStudio.ViewModels.StoryboardViewModel.CutDurationChoices)
+                        {
+                            var dsec = ds;
+                            <button class="sb-cd-dchip @(cut.DurationSec == dsec ? "on" : null)" data-cut-dur="@(dsec.ToString("0", System.Globalization.CultureInfo.InvariantCulture))"
+                                    title="이 컷을 @(dsec.ToString("0", System.Globalization.CultureInfo.InvariantCulture))초 길이로 렌더 큐에 전송"
+                                    @onclick="() => { Vm.SetCutDuration(cut, dsec); }">@(dsec.ToString("0", System.Globalization.CultureInfo.InvariantCulture))초</button>
+                        }
+                    </span>
                     <select class="sb-cd-tr" @bind="cut.TransitionType">
                         @foreach (var t in CutTransitions)
                         {
@@ -218,8 +227,8 @@
                         }
                     </select>
                     <span class="sb-cd-sp"></span>
-                    <button class="sb-cd-btn" title="위로 이동" disabled="@(pos == 0)" @onclick="() => { Vm.MoveUp(pos); }">▲</button>
-                    <button class="sb-cd-btn" title="아래로 이동" disabled="@(pos == Vm.Cuts.Count - 1)" @onclick="() => { Vm.MoveDown(pos); }">▼</button>
+                    <button class="sb-cd-btn" title="앞으로 이동(컷 번호 −1)" aria-label="컷 앞으로 이동" disabled="@(pos == 0)" @onclick="() => MoveCut(cut, earlier: true)">◀</button>
+                    <button class="sb-cd-btn" title="뒤로 이동(컷 번호 +1)" aria-label="컷 뒤로 이동" disabled="@(pos == Vm.Cuts.Count - 1)" @onclick="() => MoveCut(cut, earlier: false)">▶</button>
                     <button class="sb-cd-btn del" title="컷 삭제" @onclick="() => { Vm.RemoveCut(pos); }">✕</button>
                 </div>
                 <textarea class="sb-cd-ta" rows="2" @bind="cut.RawPrompt" placeholder="컷 프롬프트"></textarea>
@@ -888,6 +897,28 @@
                                 title="렌더 큐의 이번 전송 컷이 모두 완료되면 컷 순서대로 단일 MP4 로 무손실 병합">@(_stitching ? "⏳ 합치는 중…" : "🎬 최종 완성본 1개로 합치기 (Export Full Video)")</button>
                         <span class="sb-sub">렌더 큐 @(_stitchDone)/@(_stitchTotal) 완료@(_stitchMessage is null ? "" : " · " + _stitchMessage)</span>
                     </div>
+                    @* 🎵 최종 합본 BGM — mp3/wav/m4a · 음량 10~100%(기본 35%) · 1.0초 페이드 인 / 1.5초 페이드 아웃 *@
+                    <div class="sb-actions sb-stbgm" data-stitch-bgm="1">
+                        @if (Vm.StitchBgmPath is null)
+                        {
+                            <div class="sb-openbtn @(_stitching || _stitchBgmBusy ? "off" : null)">
+                                🎵 합본 BGM 추가
+                                <InputFile class="sb-openinput" OnChange="OnStitchBgmPicked" accept="audio/mpeg,audio/wav,audio/x-wav,audio/mp4,audio/x-m4a,.mp3,.wav,.m4a"
+                                           disabled="@(_stitching || _stitchBgmBusy)" aria-label="최종 합본 BGM 파일 선택" />
+                            </div>
+                        }
+                        else
+                        {
+                            <div class="sb-bgm-chip">
+                                <span class="sb-bgm-name" title="@Vm.StitchBgmPath">🎵 @Path.GetFileName(Vm.StitchBgmPath)</span>
+                                <button class="sb-recent-del" @onclick="Vm.ClearStitchBgm" disabled="@_stitching" title="합본 BGM 제거">✕</button>
+                            </div>
+                            <div class="sb-vol">
+                                <div class="sb-vol-lbl"><span>BGM 음량</span><span class="sb-vol-pct">@(Vm.StitchBgmVolumePct.ToString(System.Globalization.CultureInfo.InvariantCulture))%</span></div>
+                                <input class="sb-range" type="range" min="10" max="100" step="5" @bind="Vm.StitchBgmVolumePct" @bind:event="oninput" disabled="@_stitching" />
+                            </div>
+                        }
+                    </div>
                     @* 컷별 QC/자가 복구 배지 + 결함 컷 단건 재생성(합본 전) *@
                     <div class="sb-cutqc" data-cut-qc-strip="1">
                         @foreach (var cs in PromptFlowStudio.Services.Render.MultiCutContinuity.GroupStatuses(RenderQueue.Snapshot(), Vm.LastDispatchGroupId))
@@ -1407,6 +1438,10 @@
     .sb-cd-btn { font: 700 12px/1 inherit; width: 26px; height: 26px; border-radius: 8px; border: 1px solid var(--line); background: var(--card-2); color: var(--text-secondary); cursor: pointer; }
     .sb-cd-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--text-primary); } .sb-cd-btn:disabled { opacity: .35; cursor: not-allowed; }
     .sb-cd-btn.del:hover { border-color: #ef4444; color: #ef4444; }
+    .sb-cd-durs { display: inline-flex; gap: 3px; }
+    .sb-cd-dchip { font: 700 10px/1 var(--mono); padding: 4px 7px; border-radius: 999px; border: 1px solid var(--line); background: var(--card-2); color: var(--text-secondary); cursor: pointer; }
+    .sb-cd-dchip.on { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+    .sb-stbgm { flex-wrap: wrap; align-items: center; gap: 10px; }
     .sb-cd-ta { width: 100%; box-sizing: border-box; resize: vertical; background: var(--card-2); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; color: var(--text-primary); font: 13px/1.5 inherit; }
     .sb-cd-ta:focus { outline: none; border-color: var(--accent); }
     .sb-cd-f { display: flex; gap: 6px; flex-wrap: wrap; }
@@ -3292,6 +3327,52 @@
         return true;
     }
 
+    /// <summary>◀/▶ 컷 재배치 — 참조 기반(연타 안전) · 성공 시 낡은 병합 마스터/합본 미리보기 해제(새 순서와 불일치).</summary>
+    private void MoveCut(PromptFlowStudio.Services.Storyboard.StoryboardCut cut, bool earlier)
+    {
+        if (_stitching || _autoStitching) return;   // 합성 중 순서 변경 금지(진행 중 합본과 화면 순서 불일치 방지)
+        if (!(earlier ? Vm.MoveEarlier(cut) : Vm.MoveLater(cut))) return;
+        _masterPath = null;
+        _stitchMessage = null;
+        var full = PromptFlowStudio.Services.Render.FFmpegVideoStitchService.BuildFullOutputPath(Media.MediaRoot, _project.Title);
+        if (_project.FinalVideoPath is { } fv && string.Equals(Path.GetFullPath(fv), Path.GetFullPath(full), StringComparison.OrdinalIgnoreCase))
+            _project.FinalVideoPath = null;
+    }
+
+    private bool _stitchBgmBusy;
+
+    /// <summary>🎵 최종 합본 BGM 선택 — mp3/wav/m4a · 0바이트/30MB 초과 거부 · 업로드 폴더 저장 후 VM 검증.</summary>
+    private async Task OnStitchBgmPicked(InputFileChangeEventArgs e)
+    {
+        var file = e.File;
+        if (file is null || _stitchBgmBusy) return;
+        const long maxSize = 30L * 1024 * 1024;
+        if (!PromptFlowStudio.Services.Render.StitchBgm.IsSupportedExtension(file.Name)) { ShowToast("❌ mp3 / wav / m4a 파일만 BGM 으로 쓸 수 있습니다."); return; }
+        if (file.Size <= 0) { ShowToast("❌ BGM 파일이 비어 있습니다."); return; }
+        if (file.Size > maxSize) { ShowToast("❌ BGM 파일이 너무 큽니다(최대 30MB)."); return; }
+        _stitchBgmBusy = true;
+        string? savePath = null;
+        try
+        {
+            var dir = Path.Combine(Media.MediaRoot, "_uploads", "bgm");
+            Directory.CreateDirectory(dir);
+            savePath = Path.Combine(dir, SanitizeFileName(file.Name));
+            await using (var src = file.OpenReadStream(maxSize))
+            await using (var dst = new FileStream(savePath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous))
+                await src.CopyToAsync(dst);
+            var err = Vm.SetStitchBgm(savePath);
+            ShowToast(err is null ? "🎵 합본 BGM — " + Path.GetFileName(savePath) : "❌ " + err);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Program.Log("Storyboard.StitchBgm", ex);
+            if (savePath is not null && !string.Equals(Vm.StitchBgmPath, savePath, StringComparison.OrdinalIgnoreCase))
+                try { File.Delete(savePath); } catch (IOException) { } catch (UnauthorizedAccessException) { }   // 잘린 업로드 잔존 방지
+            ShowToast("❌ BGM 추가 실패: " + ex.Message);
+        }
+        finally { _stitchBgmBusy = false; }
+    }
+
     private async Task ExportFullVideoAsync()
     {
         if (_stitching || _autoStitching) return;   // 자동 합성과 동시 실행 차단
@@ -3303,7 +3384,8 @@
         try
         {
             var output = PromptFlowStudio.Services.Render.FFmpegVideoStitchService.BuildFullOutputPath(Media.MediaRoot, _project.Title);
-            var r = await Stitcher.StitchCutsAsync(cuts, output, ScriptTts, Subtitles, cts.Token);   // 대본 TTS AAC 믹싱 + {project}_full.srt
+            cuts = PromptFlowStudio.ViewModels.StoryboardViewModel.ApplyStitchOrder(cuts, Vm.BuildStitchOrder());   // 🔀 전송 후 ◀/▶ 재배치 반영(재렌더 없음)
+            var r = await Stitcher.StitchCutsAsync(cuts, output, ScriptTts, Subtitles, Vm.BuildStitchBgm(), cts.Token);   // 대본 TTS AAC 믹싱 + 🎵 BGM 페이드 믹싱 + {project}_full.srt
             _stitchMessage = r.Message;
             if (r.Ok && !r.IsVirtual && r.OutputPath is not null) _project.FinalVideoPath = r.OutputPath;
             ShowToast(r.Ok ? "🎬 " + r.Message : "합본 실패 — " + r.Message);

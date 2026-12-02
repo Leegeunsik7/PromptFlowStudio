@@ -8,7 +8,7 @@ namespace PromptFlowStudio.Tests;
 
 /// <summary>🎬 멀티 컷 전환 방식(독립 디졸브 기본 · 프레임 체인 옵션) · 파트 1 주 프롬프트 폴백 · 첫 화면 미리보기 → 컷 1 바인딩 · Pluto 9/6/2.</summary>
 [Trait("Category", "FastUnit")]
-public class MultiCutTransitionModeTests : IDisposable
+public partial class MultiCutTransitionModeTests : IDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "pfs_cuttr_" + Guid.NewGuid().ToString("N"));
 
