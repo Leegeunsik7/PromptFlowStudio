@@ -196,6 +196,77 @@ public partial class MultiCutTransitionModeTests
         Assert.Contains("BGM 생략", r2.Message);
     }
 
+    [Theory]
+    [InlineData("ffmpeg version 4.2.7-0ubuntu0.1 Copyright (c) 2000-2022", 4, 2)]
+    [InlineData("ffmpeg version n4.3.1 Copyright", 4, 3)]
+    [InlineData("ffmpeg version 4.4 Copyright", 4, 4)]
+    [InlineData("ffmpeg version 7.1-full_build-www.gyan.dev Copyright", 7, 1)]
+    [InlineData("ffmpeg version 3.4.11 Copyright", 3, 4)]
+    public void ParseFfmpegVersion_ReadsReleaseBuilds(string line, int major, int minor)
+        => Assert.Equal(new Version(major, minor), FFmpegVideoStitchService.ParseFfmpegVersion(line));
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("ffmpeg version N-109000-g1234abcd Copyright")]
+    [InlineData("ffmpeg version 2023-03-05-git-912ac82a3c-full_build")]
+    [InlineData("garbage")]
+    public void ParseFfmpegVersion_UnknownFormats_AreNull_AndTreatedAsModern(string? line)
+    {
+        Assert.Null(FFmpegVideoStitchService.ParseFfmpegVersion(line));
+        Assert.True(FFmpegVideoStitchService.SupportsAmixNormalize(FFmpegVideoStitchService.ParseFfmpegVersion(line)));
+    }
+
+    [Fact]
+    public void SupportsAmixNormalize_GatesAt44()
+    {
+        Assert.False(FFmpegVideoStitchService.SupportsAmixNormalize(new Version(4, 3)));
+        Assert.False(FFmpegVideoStitchService.SupportsAmixNormalize(new Version(3, 4)));
+        Assert.True(FFmpegVideoStitchService.SupportsAmixNormalize(new Version(4, 4)));
+        Assert.True(FFmpegVideoStitchService.SupportsAmixNormalize(new Version(6, 0)));
+    }
+
+    [Fact]
+    public void BgmMixArgs_LegacyAmix_OmitsNormalize_AndCompensatesGain()
+    {
+        var a = FFmpegVideoStitchService.BuildBgmMixArgs("v.mp4", "m.wav", 10, 50, videoHasAudio: true, "o.mp4", legacyAmix: true);
+        var g = a[Array.IndexOf(a, "-filter_complex") + 1];
+        Assert.DoesNotContain("normalize", g);
+        Assert.Contains("amix=inputs=2:duration=first:dropout_transition=0,volume=2[aout]", g);
+        var m = FFmpegVideoStitchService.BuildBgmMixArgs("v.mp4", "m.wav", 10, 50, videoHasAudio: true, "o.mp4");
+        Assert.Contains(":normalize=0[aout]", m[Array.IndexOf(m, "-filter_complex") + 1]);
+    }
+
+    [Fact]
+    public async Task StitchCuts_BgmAmixRejectedByOldFfmpeg_RetriesWithLegacyArgs()
+    {
+        var (_, cuts) = TwoSilentCuts();
+        var bgm = Path.Combine(_dir, "bgm_old.mp3");
+        File.WriteAllText(bgm, "mp3");
+        var mixCalls = new List<string>();
+        FfmpegProber audioProbe = (_, _, _) => Task.FromResult<StitchProbe?>(new StitchProbe(1280, 720, HasAudio: true, Fps: 30));
+        var svc = new FFmpegVideoStitchService(() => "ffmpeg", (_, a, _) =>
+        {
+            var isMix = a.Contains("-stream_loop");
+            var g = isMix ? a[a.ToList().IndexOf("-filter_complex") + 1] : "";
+            if (isMix) mixCalls.Add(g);
+            if (g.Contains("normalize")) return Task.FromResult(false);   // FFmpeg < 4.4: 옵션 미지원
+            File.WriteAllText(a[^1], isMix ? "mixed" : "stitched");
+            return Task.FromResult(true);
+        }, audioProbe);
+        var output = Path.Combine(_dir, "old_full.mp4");
+
+        var r = await svc.StitchCutsAsync(cuts, output, null, null, new StitchBgm(bgm, 50));
+
+        Assert.True(r.Ok);
+        Assert.True(r.BgmMixed);
+        Assert.Equal(2, mixCalls.Count);
+        Assert.Contains("normalize=0", mixCalls[0]);
+        Assert.Contains(",volume=2[aout]", mixCalls[1]);
+        Assert.Equal("mixed", File.ReadAllText(output));
+        Assert.False(File.Exists(output + FFmpegVideoStitchService.BgmTempSuffix));
+    }
+
     [Fact]
     public async Task StitchCuts_CancelDuringBgm_RemovesTemp_AndReportsCancelled()
     {

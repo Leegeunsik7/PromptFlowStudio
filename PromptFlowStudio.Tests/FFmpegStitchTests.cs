@@ -160,7 +160,11 @@ public class FFmpegStitchTests : IDisposable
         var r = await engine.ExecuteAsync(plain, new Progress<int>(), CancellationToken.None);
         Assert.True(r.Ok);
         Assert.False(called);
-        Assert.Null(plain.Metadata);
+        // Step 5.2 엔진 라우터가 실행 엔진 키만 기록 — 커머셜 오버레이 메타는 없어야 함
+        Assert.NotNull(plain.Metadata);
+        Assert.Equal("Fake", plain.Metadata![VideoEngineRenderExecutionEngine.MetaEngineKey]);
+        Assert.False(plain.Metadata.ContainsKey(CommercialBrandService.MetaOverlayApplied));
+        Assert.Single(plain.Metadata);
 
         var offline = new VideoEngineRenderExecutionEngine(FakeVideoEngine.Selector(new FakeVideoEngine(raw)), new FFmpegVideoStitchService(() => null, null), (_, _) => Task.CompletedTask);
         var job = new BatchRenderJob

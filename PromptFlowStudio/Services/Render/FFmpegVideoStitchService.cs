@@ -648,6 +648,13 @@ public sealed class FFmpegVideoStitchService
     /// <c>-map 0:v:0 -c:v copy -c:a aac -t {길이}</c>(영상 무손실).
     /// </summary>
     public static string[] BuildBgmMixArgs(string videoPath, string bgmPath, double videoDurationSec, int volumePct, bool videoHasAudio, string outputPath)
+        => BuildBgmMixArgs(videoPath, bgmPath, videoDurationSec, volumePct, videoHasAudio, outputPath, legacyAmix: false);
+
+    /// <param name="legacyAmix">
+    /// true = FFmpeg &lt; 4.4 호환: <c>normalize</c> 옵션 생략(구버전은 미지원 옵션으로 필터 그래프 실패) +
+    /// <c>amix</c> 의 입력 수 감쇠(1/2)를 <c>volume=2</c> 로 보정해 <c>normalize=0</c> 과 같은 레벨 유지.
+    /// </param>
+    public static string[] BuildBgmMixArgs(string videoPath, string bgmPath, double videoDurationSec, int volumePct, bool videoHasAudio, string outputPath, bool legacyAmix)
     {
         var inv = System.Globalization.CultureInfo.InvariantCulture;
         var d = videoDurationSec > 0 && double.IsFinite(videoDurationSec) ? videoDurationSec : MultiDurationPlanner.ShotSeconds;
@@ -663,7 +670,9 @@ public sealed class FFmpegVideoStitchService
         if (videoHasAudio)
         {
             f.Append("[bgm];[0:a]").Append(norm).Append(",apad,atrim=0:").Append(ds).Append(",asetpts=PTS-STARTPTS[orig];")
-             .Append("[orig][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]");
+             .Append(legacyAmix
+                 ? "[orig][bgm]amix=inputs=2:duration=first:dropout_transition=0,volume=2[aout]"
+                 : "[orig][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]");
         }
         else f.Append("[aout]");
         return new[]
@@ -684,7 +693,18 @@ public sealed class FFmpegVideoStitchService
         {
             var hasAudio = knownAudio || (await SafeProbeAsync(ffmpeg, videoPath, ct).ConfigureAwait(false))?.HasAudio == true;
             if (ct.IsCancellationRequested) return false;
-            var ran = await _run(ffmpeg, BuildBgmMixArgs(videoPath, Path.GetFullPath(bgm.Path), durationSec, bgm.VolumePct, hasAudio, tmp), ct).ConfigureAwait(false);
+            var bgmFull = Path.GetFullPath(bgm.Path);
+            // 🛡️ amix normalize 는 FFmpeg 4.4+ — 확인된 구버전이면 처음부터 레거시, 불명/신버전은 최신 인자 시도 후 실패 시 레거시 1회 재시도.
+            var legacy = hasAudio && !await SupportsAmixNormalizeAsync(ffmpeg, ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested) return false;
+            var ran = await _run(ffmpeg, BuildBgmMixArgs(videoPath, bgmFull, durationSec, bgm.VolumePct, hasAudio, tmp, legacy), ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested) return false;
+            if (hasAudio && !legacy && (!ran || !File.Exists(tmp) || new FileInfo(tmp).Length == 0))
+            {
+                TryDelete(tmp);
+                System.Diagnostics.Debug.WriteLine("[Stitch.BgmMix] amix normalize failed → retry with FFmpeg<4.4 legacy args");
+                ran = await _run(ffmpeg, BuildBgmMixArgs(videoPath, bgmFull, durationSec, bgm.VolumePct, hasAudio, tmp, legacyAmix: true), ct).ConfigureAwait(false);
+            }
             if (ct.IsCancellationRequested || !ran || !File.Exists(tmp) || new FileInfo(tmp).Length == 0) return false;
             File.Move(tmp, videoPath, overwrite: true);
             return true;
@@ -696,6 +716,56 @@ public sealed class FFmpegVideoStitchService
             return false;
         }
         finally { TryDelete(tmp); }   // 🧯 실패/취소 시 부분 .bgm.mp4 잔존 방지
+    }
+
+    /// <summary><c>amix normalize</c> 옵션 최소 FFmpeg 버전.</summary>
+    public static readonly Version AmixNormalizeMinVersion = new(4, 4);
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Version?> s_versionCache = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// <c>ffmpeg -version</c> 첫 줄 파싱 — <c>ffmpeg version [n]MAJOR.MINOR[.PATCH][-suffix]</c>.
+    /// git/날짜 빌드(<c>N-109000-g…</c>, <c>2023-03-05-git-…</c>) 등 불명 형식은 null(= 최신 취급).
+    /// </summary>
+    public static Version? ParseFfmpegVersion(string? versionOutput)
+    {
+        if (string.IsNullOrEmpty(versionOutput)) return null;
+        const string key = "version ";
+        var at = versionOutput.IndexOf(key, StringComparison.OrdinalIgnoreCase);
+        if (at < 0) return null;
+        var i = at + key.Length;
+        if (i < versionOutput.Length && (versionOutput[i] == 'n' || versionOutput[i] == 'N')) i++;
+        var start = i;
+        while (i < versionOutput.Length && (char.IsAsciiDigit(versionOutput[i]) || versionOutput[i] == '.')) i++;
+        var span = versionOutput.AsSpan(start, i - start).TrimEnd('.');
+        if (span.IndexOf('.') <= 0) return null;   // 점 없는 숫자(날짜·리비전) → 불명
+        var dot = span.IndexOf('.');
+        var rest = span[(dot + 1)..];
+        var dot2 = rest.IndexOf('.');
+        var minorSpan = dot2 < 0 ? rest : rest[..dot2];
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        return int.TryParse(span[..dot], System.Globalization.NumberStyles.None, inv, out var major)
+            && int.TryParse(minorSpan, System.Globalization.NumberStyles.None, inv, out var minor)
+            ? new Version(major, minor) : null;
+    }
+
+    /// <summary>버전 불명(null)은 최신으로 간주 — 실패 시 런타임 재시도가 레거시로 보정.</summary>
+    public static bool SupportsAmixNormalize(Version? v) => v is null || v >= AmixNormalizeMinVersion;
+
+    /// <summary>기본 실행기일 때만 <c>ffmpeg -version</c> 1회 조회(경로별 캐시). 주입 실행기·실패는 true(최신 인자 → 실패 시 레거시 재시도).</summary>
+    private async Task<bool> SupportsAmixNormalizeAsync(string ffmpeg, CancellationToken ct)
+    {
+        if (!_defaultRunner) return true;
+        if (s_versionCache.TryGetValue(ffmpeg, out var cached)) return SupportsAmixNormalize(cached);
+        try
+        {
+            var r = await ProcessRunner.RunAsync(ffmpeg, ["-version"], ct: ct).ConfigureAwait(false);
+            var v = r.Ok ? ParseFfmpegVersion(r.StdOut) : null;
+            if (r.Ok) s_versionCache[ffmpeg] = v;
+            return SupportsAmixNormalize(v);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return true; }
+        catch (Exception ex) { Program.Log("Stitch.FfmpegVersion", ex); return true; }
     }
 
     /// <summary>BGM 믹싱 임시 산출물 접미사(합본 옆, 성공 시 원본 자리로 이동).</summary>

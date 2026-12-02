@@ -7052,7 +7052,8 @@ public class TitanReleaseTests
             Assert.True(voice.InSession);
             Assert.Equal(luna.Id, voice.PersonaId);
             voice.Inject(new GM.GameEvent(GM.GameEventKind.Clutch, vision.NowMs, 0.1f, 3, 0, 0, 3, 1f));
-            Assert.True(await Until(() => voice.Fired >= 1, 5000), "fired " + voice.Fired);
+            // Fired 는 ProduceAsync 내부에서 증가 → Recent 삽입은 FireAsync 에서 직후 — 읽을 대상(Recent)을 직접 대기(전체 회귀 부하 시 경합)
+            Assert.True(await Until(() => voice.Fired >= 1 && voice.Recent.Count >= 1, 5000), "fired " + voice.Fired + " recent " + voice.Recent.Count);
             var line0 = voice.Recent[0];
             Assert.Equal(GM.GameEventKind.Clutch, line0.Kind);
             Assert.Equal(SB.FacialEmotion.Surprised, line0.Emotion);

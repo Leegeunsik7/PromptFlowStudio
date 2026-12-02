@@ -228,12 +228,13 @@ public partial class RenderQueueResilienceTests : IDisposable
         { TransientRetryDelays = new[] { TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(30) } };
         var job = Job("slow api");
         q.Enqueue(new[] { job });
-        var sw = System.Diagnostics.Stopwatch.StartNew();
         var run = q.ProcessQueueAsync(CancellationToken.None);
         await WaitUntil(() => job.ErrorMessage?.StartsWith(TransientRetryPolicy.NoticePrefix, StringComparison.Ordinal) == true);
         Assert.Equal(TransientRetryPolicy.Notice(1, 2), job.ErrorMessage);
         Assert.Equal("⏳ 일시적 API 지연 재시도 중 (1/2)…", job.ErrorMessage);
 
+        // 취소 시점부터 측정 — 전체 회귀 부하에서 첫 호출·공지 대기 시간이 30초 백오프 판정에 섞이지 않도록
+        var sw = System.Diagnostics.Stopwatch.StartNew();
         Assert.True(q.CancelJob(job.JobId));
         await run.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(sw.Elapsed < TimeSpan.FromSeconds(10));

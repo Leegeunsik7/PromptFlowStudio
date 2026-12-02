@@ -22,7 +22,9 @@ param(
     [switch]$RequireWebView2Redist,
     [switch]$RequireAuthenticode,
     [switch]$InstallCycle,
-    [string]$ReportPath
+    [string]$ReportPath,
+    # 서명 전 퍼블리시 폴더만 검증(ISCC·서명 키 없는 개발 PC) — setup.exe/BOM 불요. -PublishDir 필수.
+    [switch]$PreSign
 )
 
 Set-StrictMode -Version Latest
@@ -73,6 +75,55 @@ function Get-DataSnapshot([string]$dataRoot) {
         Where-Object { $_.FullName.Substring($prefix) -notlike 'logs\*' } |
         ForEach-Object { $map[$_.FullName.Substring($prefix)] = Get-Sha256 $_.FullName }
     return $map
+}
+
+# ── [PRESIGN] 퍼블리시 폴더 단독 검증 — 종료 코드 0=PASS(경고 허용) · 1=FAIL · 2=입력 없음 ──
+if ($PreSign) {
+    if (-not $PublishDir -or -not (Test-Path -LiteralPath (Join-Path $PublishDir 'PromptFlowStudio.exe'))) { Write-Host "[FAIL] -PreSign: 퍼블리시 폴더에 PromptFlowStudio.exe 가 없습니다: $PublishDir" -ForegroundColor Red; exit 2 }
+    $PublishDir = (Resolve-Path -LiteralPath $PublishDir).Path
+    $appExe = Join-Path $PublishDir 'PromptFlowStudio.exe'
+    $kind = Get-PeKind $appExe
+    Assert-That 'PE' 'PromptFlowStudio.exe' ($kind -eq 'PE32+/AMD64') ("" + $kind)
+    $pv = ("" + (Get-Item -LiteralPath $appExe).VersionInfo.ProductVersion) -replace '[\s\x00]+$', ''
+    Assert-That 'PE' 'ProductVersion' ($pv -match '^\d+\.\d+\.\d+') $pv
+    foreach ($req in @('PromptFlowStudio.dll', 'wwwroot')) {
+        Assert-That 'PUBLISH' $req (Test-Path -LiteralPath (Join-Path $PublishDir $req)) $PublishDir
+    }
+    $ff = Join-Path $PublishDir 'ffmpeg.exe'
+    if (Test-Path -LiteralPath $ff) { $fk = Get-PeKind $ff; Assert-That 'FFMPEG' 'PE32+ x64' ($fk -eq 'PE32+/AMD64') ("" + $fk) }
+    elseif ($RequireFfmpeg) { Add-Result 'FFMPEG' '동봉' 'FAIL' 'ffmpeg.exe 미동봉' }
+    else { Add-Result 'FFMPEG' '동봉' 'WARN' 'ffmpeg.exe 미동봉 — 런타임 FfmpegLocator(PATH) 폴백 · amix 구버전 호환 가드 적용' }
+    $manifestPs = Join-Path $PublishDir 'pfi1.manifest'
+    if (Test-Path -LiteralPath $manifestPs) {
+        $v = Invoke-Pfi1Verify $appExe $PublishDir
+        Assert-That 'MANIFEST' 'RSA 검증(내장 공개키)' ($v.Code -eq 0) ("exit {0} · {1}" -f $v.Code, $v.Message)
+    } else { Add-Result 'MANIFEST' 'pfi1.manifest' 'WARN' '서명 전(pre-sign) — build_titan_release.ps1 서명 단계에서 생성' }
+    $auth = Get-AuthenticodeSignature -LiteralPath $appExe
+    if ($auth.Status -eq 'Valid') { Add-Result 'SETUP' 'Authenticode PromptFlowStudio.exe' 'PASS' $auth.SignerCertificate.Subject }
+    elseif ($RequireAuthenticode) { Add-Result 'SETUP' 'Authenticode PromptFlowStudio.exe' 'FAIL' ("서명 상태 $($auth.Status)") }
+    else { Add-Result 'SETUP' 'Authenticode PromptFlowStudio.exe' 'WARN' ("서명 상태 $($auth.Status) — pre-sign") }
+    $exeHash = Get-Sha256 $appExe
+    $fails = @($results | Where-Object { $_.status -eq 'FAIL' }).Count
+    $warns = @($results | Where-Object { $_.status -eq 'WARN' }).Count
+    if (-not $ReportPath) { $ReportPath = Join-Path $root 'artifacts\release\presign.verify.json' }
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $ReportPath) | Out-Null
+    $report = [ordered]@{
+        schema     = 'pfs-release-verify/1'
+        mode       = 'presign'
+        appVersion = $pv
+        publishDir = $PublishDir
+        exeSha256  = $exeHash
+        verdict    = $(if ($fails -eq 0) { 'PRESIGN_OK' } else { 'REJECTED' })
+        pass       = @($results | Where-Object { $_.status -eq 'PASS' }).Count
+        warn       = $warns
+        fail       = $fails
+        results    = $results
+    }
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($ReportPath, ($report | ConvertTo-Json -Depth 4), $utf8)
+    [System.IO.File]::WriteAllText([System.IO.Path]::ChangeExtension($ReportPath, '.sha256'), ("{0}  PromptFlowStudio.exe`n" -f $exeHash.ToLowerInvariant()), $utf8)
+    Write-Host ("[VERIFY] {0} — PASS {1} · WARN {2} · FAIL {3} · SHA-256 {4} → {5}" -f $report.verdict, $report.pass, $warns, $fails, $exeHash, $ReportPath) -ForegroundColor $(if ($fails -eq 0) { 'Green' } else { 'Red' })
+    exit $(if ($fails -eq 0) { 0 } else { 1 })
 }
 
 # ── 입력 산출물 해석 ──
