@@ -44,6 +44,31 @@ public sealed class CommercialStudioViewModel
     public string ProductColorMaterial { get; set; } = "";
     /// <summary>🔒 조명 톤 앵커(예: soft warm daylight) — 전 샷 고정.</summary>
     public string LightingTone { get; set; } = "";
+    /// <summary>🎭 캐릭터 뱅크 고정 시드(null = 큐 기본 시드) — 시리즈 광고 컷 간 룩 재현성.</summary>
+    public int? PinnedSeed { get; set; }
+    /// <summary>🎭 직전에 적용한 캐릭터 뱅크 슬롯 이름(UI 칩).</summary>
+    public string? AppliedCharacterSlot { get; private set; }
+
+    /// <summary>
+    /// 🎭 캐릭터/시리즈 슬롯 1클릭 적용 — 외모 앵커 → 제품 컬러/소재(피사체) 앵커, 무드 큐 → 조명 톤(비어 있지 않을 때),
+    /// 고정 시드 → <see cref="PinnedSeed"/>, 참조 이미지(존재 시) → 제품 I2V 첫 프레임. 빈 앵커면 false(상태 불변).
+    /// </summary>
+    public bool ApplyCharacterSlot(PromptFlowStudio.Services.Prompt.CharacterSlotApplication slot)
+    {
+        var anchor = (slot.Anchor ?? "").Trim();
+        if (anchor.Length == 0) return false;
+        // 결합 앵커에 무드 큐가 이미 들어 있으면 조명 톤과 중복 부착되지 않게 외모 앵커만 사용.
+        var cue = (slot.StyleMoodCue ?? "").Trim();
+        if (cue.Length > 0 && anchor.EndsWith(", " + cue, StringComparison.Ordinal)) anchor = anchor[..^(cue.Length + 2)];
+        ProductColorMaterial = anchor;
+        if (cue.Length > 0) LightingTone = cue;
+        PinnedSeed = slot.Seed is int s && s > 0 ? s : null;
+        if (!string.IsNullOrWhiteSpace(slot.ReferenceImagePath)) ProductImagePath = slot.ReferenceImagePath;
+        AppliedCharacterSlot = slot.Name;
+        StatusMessage = "🎭 캐릭터 슬롯 적용: " + slot.Name + (slot.ReferenceMissing ? " · ⚠ 참조 이미지 없음(텍스트 앵커만)" : "");
+        Raise();
+        return true;
+    }
 
     public CommercialAdFormat SelectedFormat
     {
@@ -98,6 +123,7 @@ public sealed class CommercialStudioViewModel
             pkg.Job.Metadata = PlutoStudioGuidance.WithGuidanceMeta(pkg.Job.Metadata, guidance);
             pkg = pkg with { Prompt = prompt };
         }
+        if (PinnedSeed is int pinned && pinned > 0) pkg.Job.Seed = pinned;   // 🎭 시리즈 시드 고정
         LastGuidance = guidance;
         LastPackage = pkg;
         _packageFingerprint = Fingerprint();
@@ -191,7 +217,8 @@ public sealed class CommercialStudioViewModel
     private List<string?> ProtectedTerms() => new(4) { BrandName, ProductConcept, ProductColorMaterial, LightingTone };
 
     private string Fingerprint() => string.Join("\u001f", BrandName, LogoImagePath, ProductImagePath, PrimaryColorHex, SelectedPlacement.ToString(),
-        DisclaimerText, ProductConcept, CtaText, AspectRatio, _format.ToString(), ProductColorMaterial, LightingTone);
+        DisclaimerText, ProductConcept, CtaText, AspectRatio, _format.ToString(), ProductColorMaterial, LightingTone,
+        PinnedSeed is int ps ? ps.ToString(System.Globalization.CultureInfo.InvariantCulture) : "");
 
     private void Raise()
     {

@@ -62,7 +62,65 @@ public sealed class StoryboardViewModel : INotifyPropertyChanged, IDisposable
     public long? MasterSeed { get => _masterSeed; set { if (_masterSeed == value) return; _masterSeed = value; OnPropertyChanged(nameof(MasterSeed)); Repropagate(); } }
 
     private string? _subjectIdentity;
-    public string? SubjectIdentity { get => _subjectIdentity; set { if (_subjectIdentity == value) return; _subjectIdentity = value; OnPropertyChanged(nameof(SubjectIdentity)); Repropagate(); } }
+    /// <summary>
+    /// 공유 주인공·의상·장소 앵커. 변경 시 직전 공유 앵커를 그대로 들고 있던 컷도 함께 갱신(개별 수정 컷 보존) —
+    /// MasterSeed 미지정 상태에서 1번 컷의 낡은 앵커가 <see cref="BuildRenderJobs"/> 렌더 앵커를 가리던 문제 방지.
+    /// </summary>
+    public string? SubjectIdentity
+    {
+        get => _subjectIdentity;
+        set
+        {
+            if (_subjectIdentity == value) return;
+            var previous = _subjectIdentity;
+            if (!string.IsNullOrEmpty(previous))
+            {
+                _suppress = true;
+                try
+                {
+                    for (var i = 0; i < Cuts.Count; i++)
+                        if (string.Equals(Cuts[i].SubjectIdentity, previous, StringComparison.Ordinal)) Cuts[i].SubjectIdentity = value;
+                }
+                finally { _suppress = false; }
+            }
+            _subjectIdentity = value;
+            OnPropertyChanged(nameof(SubjectIdentity));
+            Repropagate();
+        }
+    }
+
+    /// <summary>🎭 직전에 적용한 캐릭터 뱅크 슬롯 이름(UI 칩 · 없으면 null).</summary>
+    public string? AppliedCharacterSlot { get; private set; }
+
+    /// <summary>
+    /// 🎭 캐릭터 뱅크 슬롯 1클릭 적용 — 공유 주인공·의상·장소 앵커(<see cref="SubjectIdentity"/>) 교체 + 고정 시드 → MasterSeed.
+    /// 컷별 SubjectIdentity 가 직전 슬롯/공유 앵커와 같으면 함께 교체(사용자 개별 수정 컷은 보존) — 1번 컷 낡은 앵커가 렌더 앵커를 가리는 문제 방지.
+    /// 빈 앵커면 false(상태 불변).
+    /// </summary>
+    public bool ApplyCharacterSlot(PromptFlowStudio.Services.Prompt.CharacterSlotApplication slot)
+    {
+        var anchor = (slot.Anchor ?? "").Trim();
+        if (anchor.Length == 0) return false;
+        var previous = _subjectIdentity;
+        _suppress = true;
+        try
+        {
+            for (var i = 0; i < Cuts.Count; i++)
+            {
+                var c = Cuts[i];
+                if (string.IsNullOrWhiteSpace(c.SubjectIdentity) || string.Equals(c.SubjectIdentity, previous, StringComparison.Ordinal))
+                    c.SubjectIdentity = anchor;
+            }
+        }
+        finally { _suppress = false; }
+        _subjectIdentity = anchor;
+        OnPropertyChanged(nameof(SubjectIdentity));
+        if (slot.Seed is int s && s > 0) { _masterSeed = s; OnPropertyChanged(nameof(MasterSeed)); }
+        AppliedCharacterSlot = slot.Name;
+        OnPropertyChanged(nameof(AppliedCharacterSlot));
+        Repropagate();
+        return true;
+    }
 
     /// <summary>"대본 자동 생성" 수신 — 대본을 컷 카드로 즉시 전개(기존 컷 교체). 빈 대본이면 false(상태 불변).</summary>
     public bool ReceiveGeneratedScript(string? script)

@@ -32,6 +32,7 @@
 @inject PromptFlowStudio.Services.Video.VideoTrimService Trimmer
 @inject PromptFlowStudio.Services.ProcessBridge.StockSuiteProcessMonitor StockMon
 @inject PromptFlowStudio.Services.Prompt.PresetManagerService Presets
+@inject PromptFlowStudio.Services.Prompt.CharacterSeedVaultService Vault
 @inject PromptFlowStudio.Services.Render.MediaProbeService Probe
 @inject PromptFlowStudio.Services.Export.StockSuiteWatchlistService Watchlist
 @inject PromptFlowStudio.Services.Prompt.PromptHistoryService History
@@ -645,7 +646,28 @@
             <div class="ws-insp-bar">
                 <button class="ws-insp-open" @onclick="OpenInspiration" disabled="@State.IsBusy" title="장르별 완성 스토리 · 레고식 조합기">💡 스토리 레시피 & 영감 모음</button>
                 <button class="ws-preset-save" @onclick="ToggleUserPresetForm" disabled="@State.IsBusy" title="프롬프트 · 네거티브 · 카메라 모션 · 스타일 · 듀레이션을 user_presets.json 에 영구 저장">⭐ 현재 설정을 프리셋으로 저장</button>
+                <button class="ws-preset-save @(_vaultOpen ? "on" : null)" data-character-vault="1" @onclick="ToggleVault" disabled="@State.IsBusy"
+                        title="주인공 외모 앵커 · 고정 시드 · 첫 프레임 이미지를 캐릭터 슬롯(최대 20)으로 저장하거나 1클릭으로 다시 주입합니다">🎭 캐릭터 뱅크@(_vaultActive is null ? "" : " · " + _vaultActive)</button>
             </div>
+            @if (_vaultOpen)
+            {
+                var vaultSlots = Vault.GetAll();
+                <div class="ws-preset-form" data-character-vault-pop="1">
+                    <select class="ws-preset-in" @bind="_vaultPick" @bind:after="ApplyVaultSlotAsync" disabled="@(State.IsBusy || vaultSlots.Count == 0)" title="슬롯 선택 → 외모 앵커 · 시드 · 첫 프레임(🎯) 즉시 주입">
+                        <option value="">@(vaultSlots.Count == 0 ? "저장된 캐릭터 없음" : "🎭 캐릭터 불러오기 (" + vaultSlots.Count.ToString(System.Globalization.CultureInfo.InvariantCulture) + "/" + PromptFlowStudio.Services.Prompt.CharacterSeedVaultService.MaxSlots.ToString(System.Globalization.CultureInfo.InvariantCulture) + ")")</option>
+                        @foreach (var vs in vaultSlots) { <option value="@(vs.Id.ToString("N"))">@(vs.Name)@(vs.PinnedSeed is int vsSeed ? " · 🎲" + vsSeed.ToString(System.Globalization.CultureInfo.InvariantCulture) : "")@(vs.ReferenceImagePath is null ? "" : " · 🎯")</option> }
+                    </select>
+                    @if (_vaultActiveId is Guid delId) { <button class="ws-btn ghost sm" @onclick="() => DeleteVaultSlot(delId)" title="현재 적용한 슬롯 삭제">🗑</button> }
+                </div>
+                <div class="ws-preset-form" data-character-vault-save="1">
+                    <input class="ws-preset-in" @bind="_vaultName" @bind:event="oninput" maxlength="@PromptFlowStudio.Services.Prompt.CharacterSeedVaultService.MaxNameLength" placeholder="슬롯 이름 (예: 노란 우비 하린)" />
+                    <input class="ws-preset-in" @bind="_vaultAnchor" @bind:event="oninput" maxlength="@PromptFlowStudio.Services.Prompt.CharacterSeedVaultService.MaxAnchorLength" placeholder="외모 앵커 — 얼굴·헤어·의상·핵심 특징" />
+                    <input class="ws-preset-in" @bind="_vaultCue" maxlength="@PromptFlowStudio.Services.Prompt.CharacterSeedVaultService.MaxCueLength" placeholder="(선택) 조명·렌즈 무드" />
+                    <button class="ws-btn sm" @onclick="SaveVaultSlot" disabled="@(string.IsNullOrWhiteSpace(_vaultName) || string.IsNullOrWhiteSpace(_vaultAnchor))"
+                            title="이름 · 외모 앵커 · 무드 + 고정 시드(📌 시 저장) + 첫 프레임(참조 이미지 또는 원격 첫 화면 미리보기)을 슬롯에 저장">💾 슬롯 저장</button>
+                </div>
+            }
+            @if (_vaultMsg is not null) { <div class="ws-hint" data-character-vault-msg="1">@_vaultMsg</div> }
             @if (_upFormOpen)
             {
                 <div class="ws-preset-form">
@@ -6499,6 +6521,95 @@
         }
         catch (ArgumentException ex) { _upMsg = "⚠ " + PromptFlowStudio.Services.Pluto.PlutoAutonomousActivityFeedService.Redact(ex.Message); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Program.Log("Workspace.SavePreset", ex); _upMsg = "⚠ 프리셋 저장 실패: " + PromptFlowStudio.Services.Pluto.PlutoAutonomousActivityFeedService.Redact(ex.Message); }
+    }
+
+    // 🎭 캐릭터 & 시리즈 시드 뱅크(character_seed_vault.json · _vault_refs)
+    private bool _vaultOpen;
+    private string _vaultPick = "";
+    private string? _vaultName, _vaultAnchor, _vaultCue, _vaultMsg, _vaultActive, _vaultInjectedAnchor;
+    private Guid? _vaultActiveId;
+
+    private void ToggleVault()
+    {
+        _vaultOpen = !_vaultOpen;
+        _vaultMsg = null;
+        // 저장 폼 기본값 — 직전 적용 슬롯 앵커 → 없으면 현재 프롬프트(앵커 상한 절삭)
+        if (_vaultOpen && string.IsNullOrWhiteSpace(_vaultAnchor))
+            _vaultAnchor = PromptFlowStudio.Services.Prompt.CharacterSeedVaultService.Sanitize(_prompt, PromptFlowStudio.Services.Prompt.CharacterSeedVaultService.MaxAnchorLength);
+    }
+
+    /// <summary>현재 첫 프레임 후보 — 사용자 참조 이미지 우선, 없으면 원격(검증된) 첫 화면 미리보기. 로컬 구도 폴백은 제외.</summary>
+    private string? VaultFirstFrameCandidate()
+        => !string.IsNullOrEmpty(_imagePath) ? _imagePath : (_ffpPath is not null && !_ffpLocal ? _ffpPath : null);
+
+    private void SaveVaultSlot()
+    {
+        try
+        {
+            var seed = PromptFlowStudio.Services.Prompt.CharacterSeedVaultService.ToPinnedSeed(_canvas.EffectiveSeed);
+            var r = Vault.Save(_vaultName, _vaultAnchor, _vaultCue, seed, VaultFirstFrameCandidate());
+            if (!r.Ok || r.Slot is not { } saved) { _vaultMsg = "⚠ " + r.Message; return; }
+            _vaultActive = saved.Name;
+            _vaultActiveId = saved.Id;
+            _vaultMsg = r.Message + (saved.PinnedSeed is int ps ? " · 🎲 " + ps.ToString(System.Globalization.CultureInfo.InvariantCulture) : _canvas.SeedPinned ? " · ⚠ 시드 범위 밖(저장 제외)" : "")
+                      + (saved.ReferenceImagePath is null ? "" : " · 🎯 첫 프레임 보관");
+            _vaultName = null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Program.Log("Workspace.VaultSave", ex);
+            _vaultMsg = "⚠ 캐릭터 저장 실패: " + PromptFlowStudio.Services.Pluto.PlutoAutonomousActivityFeedService.Redact(ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// 슬롯 1클릭 주입 — 외모 앵커를 프롬프트 선두에 멱등 삽입(직전 슬롯 앵커 교체) · 시드 핀 · 첫 프레임은 작업 사본으로 바인딩
+    /// (ClearImage 가 볼트 원본을 지우지 않게). 참조 이미지가 삭제/이동됐으면 앵커·시드만 적용하고 안내.
+    /// </summary>
+    private async Task ApplyVaultSlotAsync()
+    {
+        var raw = _vaultPick;
+        _vaultPick = "";   // 같은 슬롯 재선택 허용
+        if (State.IsBusy || !Guid.TryParseExact(raw, "N", out var id) || Vault.Find(id) is not { } slot) return;
+        try
+        {
+            var app = PromptFlowStudio.Services.Prompt.CharacterSeedVaultService.Resolve(slot);
+            _prompt = PromptFlowStudio.Services.Prompt.CharacterSeedVaultService.InjectAnchor(_prompt, app.Anchor, _vaultInjectedAnchor);
+            _vm.UserInput = _prompt;
+            _vaultInjectedAnchor = app.Anchor;
+            if (app.Seed is int seed) { _canvas.SeedPinned = true; _canvas.Seed = seed; }
+            var imgNote = app.ReferenceMissing ? " · ⚠ 첫 프레임 파일이 없어 텍스트 앵커만 적용" : "";
+            if (app.ReferenceImagePath is { } vaultRef)
+            {
+                if (PromptFlowStudio.Services.Prompt.CharacterSeedVaultService.StageWorkingCopy(vaultRef, Path.Combine(Media.MediaRoot, "_uploads")) is { } staged)
+                {
+                    await BindStartFrameAsync(staged, _mediaCts.Token);
+                    imgNote = " · 🎯 첫 프레임 I2V 바인딩";
+                }
+                else imgNote = " · ⚠ 첫 프레임 복사 실패(텍스트 앵커만)";
+            }
+            _vaultActive = slot.Name;
+            _vaultActiveId = slot.Id;
+            _vaultAnchor = slot.SubjectAppearanceAnchor;
+            _vaultCue = slot.StyleMoodCue;
+            _vaultMsg = "🎭 " + slot.Name + " 적용" + (app.Seed is int s2 ? " · 🎲 " + s2.ToString(System.Globalization.CultureInfo.InvariantCulture) : "") + imgNote;
+        }
+        catch (OperationCanceledException) { /* 페이지 이탈 */ }
+        catch (Exception ex)
+        {
+            Program.Log("Workspace.VaultApply", ex);
+            _vaultMsg = "⚠ 캐릭터 적용 실패: " + PromptFlowStudio.Services.Pluto.PlutoAutonomousActivityFeedService.Redact(ex.Message);
+        }
+    }
+
+    private void DeleteVaultSlot(Guid id)
+    {
+        try
+        {
+            _vaultMsg = Vault.Delete(id) ? "🗑 캐릭터 슬롯 삭제됨" : "⚠ 이미 삭제된 슬롯";
+            if (_vaultActiveId == id) { _vaultActiveId = null; _vaultActive = null; }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Program.Log("Workspace.VaultDelete", ex); _vaultMsg = "⚠ 삭제 실패: " + PromptFlowStudio.Services.Pluto.PlutoAutonomousActivityFeedService.Redact(ex.Message); }
     }
 
     private void DeleteUserPreset(Guid id)

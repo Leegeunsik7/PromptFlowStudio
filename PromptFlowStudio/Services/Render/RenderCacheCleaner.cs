@@ -143,8 +143,26 @@ public sealed class RenderCacheCleaner
     {
         var ext = f.Extension.ToLowerInvariant();
         if (Array.IndexOf(PrunableExt, ext) < 0 || IsTempArtifact(f.Name)) return false;
+        if (IsVaultReference(f.FullName)) return false;   // 🎭 캐릭터 뱅크 초상(_vault_refs) — 메타 없어도 영구 보호
         try { return !File.Exists(GalleryMediaService.MetaPathFor(f.FullName)); }
         catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException) { return false; }
+    }
+
+    /// <summary>경로에 <c>_vault_refs</c> 폴더 세그먼트가 있는지(캐릭터 뱅크 소유 참조 이미지).</summary>
+    public static bool IsVaultReference(string? fullPath)
+    {
+        if (string.IsNullOrEmpty(fullPath)) return false;
+        var seg = PromptFlowStudio.Services.Prompt.CharacterSeedVaultService.RefsFolderName;
+        var i = fullPath.IndexOf(seg, StringComparison.OrdinalIgnoreCase);
+        while (i >= 0)
+        {
+            var before = i == 0 || fullPath[i - 1] is '\\' or '/';
+            var end = i + seg.Length;
+            var after = end == fullPath.Length || fullPath[end] is '\\' or '/';
+            if (before && after) return true;
+            i = fullPath.IndexOf(seg, end, StringComparison.OrdinalIgnoreCase);
+        }
+        return false;
     }
 
     private static DateTime LastUse(FileInfo f) => f.LastAccessTimeUtc > f.LastWriteTimeUtc ? f.LastAccessTimeUtc : f.LastWriteTimeUtc;

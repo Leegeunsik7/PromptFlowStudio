@@ -40,6 +40,7 @@
 @inject PromptFlowStudio.Services.Ui.StudioNavigationService StudioNav
 @inject PromptFlowStudio.Services.Ui.StoryboardToShortsFactoryBridge ShotBridge
 @inject PromptFlowStudio.ViewModels.StoryboardViewModel Vm
+@inject PromptFlowStudio.Services.Prompt.CharacterSeedVaultService Vault
 @inject PromptFlowStudio.Services.Gallery.GalleryMediaService GalleryMedia
 @inject PromptFlowStudio.Services.Render.IRenderQueueService RenderQueue
 @inject PromptFlowStudio.Services.Render.FFmpegVideoStitchService Stitcher
@@ -96,6 +97,18 @@
                 <span class="sb-style-chip" title="@(PromptFlowStudio.ViewModels.StoryboardViewModel.StyleSuffixOf(appliedStyle))">🧬 @(appliedStyle.SourceTitle) · @(appliedStyle.AspectRatio)</span>
                 <button class="sb-tbtn" @onclick="ClearClonedStyle" disabled="@(Jobs.IsRunning || Jobs.IsMerging)" title="적용한 스타일 접미를 전 컷에서 걷어냅니다(컷 본문 보존)">✕ 스타일 해제</button>
             }
+        </div>
+
+        @* 🎭 캐릭터 뱅크 — 공유 주인공·의상·장소 앵커(전 컷) 직접 편집 + 저장된 캐릭터/시리즈 슬롯 1클릭 주입(앵커 · 고정 시드 → MasterSeed · 첫 프레임 → 프로젝트 앵커) *@
+        @{ var sbVaultSlots = Vault.GetAll(); }
+        <div class="sb-style-clone" data-storyboard-character-vault="@(Vm.AppliedCharacterSlot is null ? "off" : "on")">
+            <select class="sb-ms-sel" @bind="_vaultPick" @bind:after="ApplyVaultSlot" disabled="@(Jobs.IsRunning || Jobs.IsMerging || sbVaultSlots.Count == 0)" title="워크스페이스에서 저장한 🎭 캐릭터 뱅크 슬롯 — 전 컷 공유 앵커 · 시드 · 첫 프레임을 한 번에 적용">
+                <option value="">@(sbVaultSlots.Count == 0 ? "🎭 캐릭터 뱅크 (저장된 슬롯 없음)" : "🎭 캐릭터 뱅크…")</option>
+                @foreach (var vs in sbVaultSlots) { <option value="@(vs.Id.ToString("N"))">@(vs.Name)@(vs.PinnedSeed is int vsSeed ? " · 🎲" + vsSeed.ToString(System.Globalization.CultureInfo.InvariantCulture) : "")@(vs.ReferenceImagePath is null ? "" : " · 🎯")</option> }
+            </select>
+            <input class="sb-ms-feat" @bind="Vm.SubjectIdentity" @bind:after="FlushSubjectAnchor" maxlength="@(PromptFlowStudio.Services.Prompt.CharacterSeedVaultService.MaxAnchorLength)"
+                   placeholder="주인공·의상·장소 앵커 (전 컷 공유) — 예) toddler girl, yellow raincoat, red boots, rainy park" disabled="@(Jobs.IsRunning || Jobs.IsMerging)" />
+            @if (Vm.AppliedCharacterSlot is { } sbApplied) { <span class="sb-style-chip">🎭 @(sbApplied)@(Vm.MasterSeed is long sbSeed ? " · 🎲" + sbSeed.ToString(System.Globalization.CultureInfo.InvariantCulture) : "")</span> }
         </div>
 
         <div class="sb-milestone" aria-label="아기 성장 다이어리 4컷 프리셋">
@@ -3460,6 +3473,43 @@
             ShowToast("🧬 '" + style.SourceTitle + "' 스타일을 " + n.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷에 적용 · " + style.AspectRatio + " → " + res);
         }
         catch (Exception ex) { Program.Log("Storyboard.ImportStyle", ex); ShowToast("스타일 적용 실패"); }
+    }
+
+    private string _vaultPick = "";
+
+    /// <summary>
+    /// 🎭 캐릭터 뱅크 슬롯 → 전 컷 공유 앵커 · MasterSeed · (앵커 미등록 시) 첫 프레임을 프로젝트 앵커로.
+    /// 참조 이미지는 작업 사본(_uploads/anchor)으로 복제 — 저장 프로젝트가 볼트 슬롯 삭제에 끊기지 않게. 이미지 부재 시 텍스트 앵커만.
+    /// </summary>
+    private void ApplyVaultSlot()
+    {
+        var raw = _vaultPick;
+        _vaultPick = "";   // 같은 슬롯 재선택 허용
+        if (Jobs.IsRunning || Jobs.IsMerging) { ShowToast("생성/병합 중에는 사용할 수 없습니다."); return; }
+        if (!Guid.TryParseExact(raw, "N", out var id) || Vault.Find(id) is not { } slot) return;
+        try
+        {
+            if (ReferenceEquals(Vm.Project, _project)) Vm.PullFromProject();
+            var app = PromptFlowStudio.Services.Prompt.CharacterSeedVaultService.Resolve(slot);
+            if (!Vm.ApplyCharacterSlot(app)) { ShowToast("슬롯 앵커가 비어 있습니다"); return; }
+            var imgNote = app.ReferenceMissing ? " · ⚠ 참조 이미지 없음(텍스트 앵커만)" : "";
+            if (app.ReferenceImagePath is { } vaultRef && !Anchor.HasAnchor(_project)
+                && PromptFlowStudio.Services.Prompt.CharacterSeedVaultService.StageWorkingCopy(vaultRef, System.IO.Path.Combine(Media.MediaRoot, "_uploads", "anchor")) is { } staged)
+            {
+                _project.AnchorImagePath = staged;
+                _anchorThumb = Anchor.ThumbUrl(_project);
+                imgNote = " · 🎯 첫 프레임 앵커 등록";
+            }
+            if (ReferenceEquals(Vm.Project, _project)) Vm.FlushToProject();
+            ShowToast("🎭 '" + slot.Name + "' 캐릭터를 전 컷 공유 앵커로 적용" + (app.Seed is int sd ? " · 🎲 " + sd.ToString(System.Globalization.CultureInfo.InvariantCulture) : "") + imgNote);
+        }
+        catch (Exception ex) { Program.Log("Storyboard.VaultApply", ex); ShowToast("캐릭터 슬롯 적용 실패"); }
+    }
+
+    private void FlushSubjectAnchor()
+    {
+        try { if (ReferenceEquals(Vm.Project, _project)) Vm.FlushToProject(); }
+        catch (Exception ex) { Program.Log("Storyboard.SubjectAnchor", ex); }
     }
 
     private void ClearClonedStyle()

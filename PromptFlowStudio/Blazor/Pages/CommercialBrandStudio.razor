@@ -9,6 +9,7 @@
 @inject PromptFlowStudio.Services.Studio.StudioFolderLinkService FolderLink
 @inject NavigationManager Nav
 @inject PromptFlowStudio.ViewModels.CommercialStudioViewModel Vm
+@inject PromptFlowStudio.Services.Prompt.CharacterSeedVaultService Vault
 
 @* [PromptFlow Studio v16.19.0] 🛍️ 커머셜 브랜드 스튜디오 — 협찬 제품 누끼 + 테마 장면 합성 + 로고/PPL/CTA 오버레이 + Gemini CM 카피 → 1-Click 광고 비디오.
    상태는 CommercialBrandCampaignService(싱글턴) 소유 — 이 페이지는 OnChange 구독 + InvokeAsync(StateHasChanged) 로만 갱신, 이탈 시 CTS 취소·해제. *@
@@ -52,6 +53,15 @@
             <label class="cb-opt">🔒 아이덴티티 앵커(전 샷 고정)</label>
             <input class="cb-in" @bind="Vm.ProductColorMaterial" placeholder="제품 컬러/소재 (예: matte white ceramic)" />
             <input class="cb-in" @bind="Vm.LightingTone" placeholder="조명 톤 (예: soft warm daylight)" />
+            @* 🎭 캐릭터 뱅크 — 저장된 캐릭터/시리즈 슬롯 → 피사체·제품 앵커 · 조명 무드 · 고정 시드 · 첫 프레임 1클릭 주입 *@
+            @{ var vaultSlots = Vault.GetAll(); }
+            <div class="cb-row" data-commercial-character-vault="1">
+                <select class="cb-in" @bind="_vaultPick" @bind:after="OnVaultSlotPicked" disabled="@(vaultSlots.Count == 0)" title="워크스페이스에서 저장한 🎭 캐릭터 뱅크 슬롯을 피사체/제품 앵커로 불러옵니다">
+                    <option value="">@(vaultSlots.Count == 0 ? "🎭 캐릭터 뱅크 (저장된 슬롯 없음)" : "🎭 캐릭터 뱅크에서 불러오기…")</option>
+                    @foreach (var vs in vaultSlots) { <option value="@(vs.Id.ToString("N"))">@(vs.Name)@(vs.PinnedSeed is int vsSeed ? " · 🎲" + vsSeed.ToString(CultureInfo.InvariantCulture) : "")@(vs.ReferenceImagePath is null ? "" : " · 🎯")</option> }
+                </select>
+                @if (Vm.AppliedCharacterSlot is { } appliedSlot) { <span class="cb-note">🎭 @(appliedSlot)@(Vm.PinnedSeed is int cps ? " · 🎲" + cps.ToString(CultureInfo.InvariantCulture) : "")</span> }
+            </div>
             @* 💾 브랜드 아이덴티티 프리셋 — 반복 캠페인 1클릭 복원(로고/제품 사진/표기사항은 캠페인별이라 제외) *@
             <label class="cb-opt">💾 브랜드 프리셋</label>
             <div class="cb-row" data-brand-preset-save="1">
@@ -386,6 +396,25 @@
     };
 
     private void SelectFormat(CommercialAdFormat f) => Vm.SelectedFormat = f;
+
+    private string _vaultPick = "";
+
+    /// <summary>🎭 캐릭터 뱅크 슬롯 적용 — 참조 이미지는 작업 사본(_uploads)으로 복제해 볼트 원본을 보호, 부재 시 텍스트 앵커만.</summary>
+    private void OnVaultSlotPicked()
+    {
+        _vmError = null;
+        try
+        {
+            var raw = _vaultPick;
+            _vaultPick = "";   // 같은 슬롯 재선택 허용(선택 상자 초기화)
+            if (!Guid.TryParseExact(raw, "N", out var id) || Vault.Find(id) is not { } slot) return;
+            var app = PromptFlowStudio.Services.Prompt.CharacterSeedVaultService.Resolve(slot);
+            if (app.ReferenceImagePath is { } vaultRef)
+                app = app with { ReferenceImagePath = PromptFlowStudio.Services.Prompt.CharacterSeedVaultService.StageWorkingCopy(vaultRef, System.IO.Path.Combine(Media.MediaRoot, "_uploads")) };
+            if (!Vm.ApplyCharacterSlot(app)) _vmError = "⚠ 슬롯 앵커가 비어 있습니다.";
+        }
+        catch (Exception ex) { _vmError = "⚠ 캐릭터 슬롯 적용 실패: " + ex.Message; Program.Log("CommercialStudio.VaultApply", ex); }
+    }
 
     private string? _vmError;   // 합성/전송 실패는 버튼 바로 아래에 표시(기존엔 ③ 카드 토스트로 가서 보이지 않았음)
 
