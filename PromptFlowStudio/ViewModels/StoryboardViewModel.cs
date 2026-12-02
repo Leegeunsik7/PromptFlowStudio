@@ -167,11 +167,72 @@ public sealed class StoryboardViewModel : INotifyPropertyChanged, IDisposable
         }
     }
 
-    private sealed record SeriesUndoState(StoryboardCut[] Cuts, long? MasterSeed, string? SubjectIdentity, string? AppliedSlot, bool Chain);
+    private sealed record SeriesUndoState(StoryboardCut[] Cuts, long? MasterSeed, string? SubjectIdentity, string? AppliedSlot, bool Chain, Dictionary<StoryboardCut, string> Refs);
     private SeriesUndoState? _seriesUndo;
 
-    /// <summary>직전 시리즈 자동 구성으로 교체된 덱을 되돌릴 수 있는지.</summary>
+    /// <summary>직전 시리즈 자동 구성 · 🎞️ 하이라이트 리믹스로 교체된 덱을 되돌릴 수 있는지.</summary>
     public bool CanUndoSeries => _seriesUndo is not null;
+
+    // 🎞️ 컷별 I2V 참조(하이라이트 리믹스 키프레임) — 컷 인스턴스 키 · 공유 앵커보다 우선.
+    private readonly Dictionary<StoryboardCut, string> _cutRefs = new();
+
+    /// <summary>컷 전용 참조 이미지(없으면 null).</summary>
+    public string? CutReferenceImage(StoryboardCut? cut) => cut is not null && _cutRefs.TryGetValue(cut, out var p) ? p : null;
+
+    private void SnapshotForUndo()
+    {
+        var undo = new StoryboardCut[Cuts.Count];
+        Cuts.CopyTo(undo, 0);
+        _seriesUndo = new SeriesUndoState(undo, _masterSeed, _subjectIdentity, AppliedCharacterSlot, _chainLastFrame, new Dictionary<StoryboardCut, string>(_cutRefs));
+    }
+
+    /// <summary>
+    /// 🎞️ 15초 하이라이트 리믹스 적용 — 3컷 × 5초 덱 교체(원문 · 캡션 · 컷별 키프레임 I2V 참조) · 기존 덱 되돌리기 보관.
+    /// 컷마다 자기 키프레임이 시작 이미지이므로 🔗 체이닝은 끔(되돌리면 복원). 시드: 기존 MasterSeed → 제목+원문 결정적 시드. 실패 계획이면 false(상태 불변).
+    /// </summary>
+    public bool ApplyHighlightRemix(HighlightRemixPlan? plan)
+    {
+        if (plan is not { Ok: true } || plan.Cuts.Length == 0) return false;
+        SnapshotForUndo();
+        var master = _masterSeed is > 0 ? _masterSeed.Value : StableSeed(plan.Title + "|" + plan.Cuts[0].Prompt);
+        var subject = string.IsNullOrWhiteSpace(plan.Title) ? null : plan.Title.Trim();
+        var list = new List<StoryboardCut>(plan.Cuts.Length);
+        for (var i = 0; i < plan.Cuts.Length; i++)
+        {
+            var p = plan.Cuts[i];
+            list.Add(new StoryboardCut
+            {
+                CutIndex = i + 1,
+                RawPrompt = p.Prompt,
+                Caption = p.Caption,
+                DurationSec = VideoHighlightRemixService.CutSeconds,
+                CameraMotion = StoryboardSequencerService.PickCameraMotion(i, plan.Cuts.Length),
+            });
+        }
+        _sequencer.PropagateConsistency(list, master, subject);
+
+        _suppress = true;
+        try
+        {
+            Cuts.Clear();
+            foreach (var c in list) Cuts.Add(c);
+        }
+        finally { _suppress = false; }
+        _cutRefs.Clear();
+        for (var i = 0; i < list.Count; i++)
+            if (plan.Cuts[i].ReferenceImagePath is { Length: > 0 } r) _cutRefs[list[i]] = r;
+        _masterSeed = master;
+        _subjectIdentity = subject;
+        AppliedCharacterSlot = null;
+        _chainLastFrame = false;
+        OnPropertyChanged(nameof(MasterSeed));
+        OnPropertyChanged(nameof(SubjectIdentity));
+        OnPropertyChanged(nameof(AppliedCharacterSlot));
+        OnPropertyChanged(nameof(ChainLastFrame));
+        OnPropertyChanged(nameof(CanUndoSeries));
+        AfterStructureChanged();
+        return true;
+    }
 
     /// <summary>
     /// 🎬 시리즈 자동 구성 1클릭 — 앵커(슬롯 → 직접 입력 → 현재 공유 앵커 순) + 전제로 기승전결 컷 전 덱 교체:
@@ -186,9 +247,8 @@ public sealed class StoryboardViewModel : INotifyPropertyChanged, IDisposable
         var plan = SeriesAutopilotPlanner.Plan(anchor, premise, cutCount);
         if (!plan.Ok) return plan;
 
-        var undo = new StoryboardCut[Cuts.Count];
-        Cuts.CopyTo(undo, 0);
-        _seriesUndo = new SeriesUndoState(undo, _masterSeed, _subjectIdentity, AppliedCharacterSlot, _chainLastFrame);
+        SnapshotForUndo();
+        _cutRefs.Clear();   // 새 시리즈 컷은 키프레임 참조 없음(공유 앵커 사용)
 
         var master = slot is { Seed: int ps } && ps > 0 ? ps
                    : _masterSeed is > 0 ? _masterSeed.Value
@@ -245,6 +305,8 @@ public sealed class StoryboardViewModel : INotifyPropertyChanged, IDisposable
         _subjectIdentity = u.SubjectIdentity;
         AppliedCharacterSlot = u.AppliedSlot;
         _chainLastFrame = u.Chain;
+        _cutRefs.Clear();
+        foreach (var kv in u.Refs) _cutRefs[kv.Key] = kv.Value;
         OnPropertyChanged(nameof(MasterSeed));
         OnPropertyChanged(nameof(SubjectIdentity));
         OnPropertyChanged(nameof(AppliedCharacterSlot));
@@ -487,7 +549,7 @@ public sealed class StoryboardViewModel : INotifyPropertyChanged, IDisposable
                 StartSec = start,
                 TransitionFx = cut.TransitionType.ToString(),
                 SubjectAnchor = anchor,
-                ReferenceImagePath = refImage,
+                ReferenceImagePath = _cutRefs.TryGetValue(cut, out var cutRef) ? cutRef : refImage,   // 🎞️ 리믹스 키프레임 우선
                 Metadata = MultiCutContinuity.WithCutPrompt(chain ? MultiDurationPlanner.WithTransition(null, CutTransitionMode.LastFrameChain) : MultiCutContinuity.WithHardCut(null), cut.RawPrompt,
                     MultiCutContinuity.EncodeAnchors(shared, i + 1, guidance, Cuts.Count)),   // 독립 T2V + 하드 컷 기본 · ✏️ 인라인 수정용 원문/앵커
             };

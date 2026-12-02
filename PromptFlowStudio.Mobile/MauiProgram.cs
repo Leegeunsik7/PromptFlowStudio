@@ -469,6 +469,7 @@ public static class MauiProgram
         builder.Services.AddSingleton(sp => new PromptFlowStudio.Services.Render.RenderCacheCleaner(() => new[] { sp.GetRequiredService<PromptFlowStudio.Services.Media.ILocalMediaService>().MediaRoot, System.IO.Path.Combine(AppContext.BaseDirectory, "_renders") }, () => sp.GetService<PromptFlowStudio.Services.Ui.UserPreferenceService>()?.RenderCacheMaxGb ?? PromptFlowStudio.Services.Render.RenderCacheCleaner.DefaultMaxCacheGb));   // 🧹 렌더 캐시 자동 정리(임시 회수 + LRU 상한)
         builder.Services.AddSingleton<PromptFlowStudio.Services.Prompt.PresetManagerService>();   // ⭐ 작업실 커스텀 프리셋(user_presets.json)
         builder.Services.AddSingleton<PromptFlowStudio.Services.Prompt.CharacterSeedVaultService>();   // 🎭 캐릭터 & 시리즈 시드 뱅크(character_seed_vault.json · _vault_refs)
+        builder.Services.AddSingleton(_ => new PromptFlowStudio.Services.Render.VideoHighlightRemixService());   // 🎞️ 영상/유튜브 15초 하이라이트 리믹스(모바일 = yt-dlp · ffmpeg 부재 → 썸네일 폴백)
         builder.Services.AddSingleton<PromptFlowStudio.Services.Storyboard.StoryboardSequencerService>();   // 2번 워크플로우 스토리보드 시퀀서
         builder.Services.AddSingleton<PromptFlowStudio.Services.Render.RenderCostEstimatorService>();   // 3번 워크플로우 렌더 비용 추산
         builder.Services.AddSingleton<PromptFlowStudio.Services.Batch.BatchMassProductionService>();    // 3번 워크플로우 배치 디스패처

@@ -1,20 +1,20 @@
-# STATUS (2026-12-02) — Phase 7 · Step 7.2 📣 원클릭 출판 키트(썸네일 · 제목 · 해시태그)
+# STATUS (2026-12-02) — Phase 7 · Step 7.3 🎞️ 영상/유튜브 15초 하이라이트 리믹스
 
 ## Phase 요약
 - P1–P6: Pluto·QC 자가치유·렌더 큐·엔진 우회·자막·🎭 캐릭터 뱅크·💰 호출 상한·16.4.0 릴리스 클로저
-- P7.1 🎬 시리즈 자동 구성 + 🔗 연속 프레임 체이닝 / P7.2 📣 출판 키트
+- P7.1 🎬 시리즈 + 🔗 체이닝 / P7.2 📣 출판 키트 / P7.3 🎞️ 하이라이트 리믹스(요청서 표기 "7.2")
 
-## Step 7.2 변경
-- `FFmpegVideoStitchService.ExtractBestThumbnailAsync`: `thumbnail=90` 대표 프레임 → (빈/실패) 중앙 프레임 폴백(길이 미상·0.2s 이하 = 시크 없음) · `.thumb.jpg.part` 기록 후 원자 교체 · 실패/취소 시 `.part` 삭제 · 기존 썸네일 보존
-- `SocialPublishKitBuilder`(신규 · 오프라인 · 결정적): 원문 프롬프트 · 🧬 학습 스타일 단서 · `.srt` → 한/영 훅 제목 · 설명 · 해시태그 5~8(세로 #Shorts/#Reels/#쇼츠 · 가로 #YouTube) · `.publish.txt` 원자 저장
-- `GalleryViewModel.BuildPublishKitAsync` + 미디어 앨범 인스펙터 `📣 출판 키트(썸네일·해시태그)` · 썸네일 미리보기 · 항목별/전체 📋 복사
-- 자율 발견 보강: 렌더 지시어(4k·cinematic·seed N·--ar·가중치·URL) 공개 문구 제거 · `.thumb.jpg`/`.lastframe.png` 갤러리 카드 오염 차단 · 삭제 시 썸네일/출판 키트/체인 프레임/`.srt` 동반 삭제 · 정리 도구가 동일 체인 프레임을 중복 미디어로 지우던 결함 → 고아 사이드카만 · 키트 중복 클릭 차단
-- `.part` 출력은 확장자 추론 불가 → `-f image2 -c:v mjpeg` 명시
+## Step 7.3 변경
+- `VideoHighlightRemixService`(신규 · DI 양쪽 팩토리 등록): ffprobe 길이 → 320px 축소 `select='gt(scene,0.28)'`(≤60초 창) → 15/50/85% 근접 전환점 → 균등 → 첫 프레임 폴백 · 항상 3장 `remix_refs\<batch>\key_N.jpg`(.part 원자)
+- 유튜브: 엄격 파서(허용 호스트 · 사용자정보/포트 거부 · 11자 ID · t/start/#t) → yt-dlp(`--ignore-config` · ≤1080p mp4 · ≤60초 창 · 300M · 정규 URL 은 `--` 뒤) → 임시 폴더 즉시 삭제 / 부재·실패 → oEmbed 제목 + maxres→hq 썸네일 → 텍스트 전용
+- 덱: 3컷 × 5초 = 15초 · 컷별 키프레임 I2V 참조 · 한/영 캡션 · 원문 ≤480자(앵커 후 800자 내)
+- `StoryboardViewModel.ApplyHighlightRemix` · 컷별 참조(`_cutRefs`) · 공용 ↩ 되돌리기 / `/storyboard` 🎞️ 패널(📂 로컬 · URL · 시작 초 · 프리셋 3칩 · ✨ 자동 구성 · 취소)
+- 자율 발견 보강: 리믹스 참조 7일 보호(RenderCacheCleaner) + 경과 배치 자동 정리 · HTTP 허용 호스트/리다이렉트 금지/크기 상한/지수 백오프 · 체이닝 자동 OFF(키프레임 보존) · 타임스탬프 int 오버플로 수정
 
 ## 검증
-- 실행 중 앱 없음(bin/Release 잠금 없음) · Desktop/Tests Release `-m:2 -p:BuildInParallel=false -warnaserror` 0W/0E
-- 지정 필터(GalleryQueueRefinement·FFmpegStitch·MultiCutTransitionMode·TitanRelease) 214/214 PASS(신규 13) · 인접 갤러리 25/25
-- Pluto 9/6/2 · DI 미변경(신규 서비스 없음 · 기존 스티처 주입) · 실 ffmpeg 썸네일 · UI 육안 확인 미실행
+- 실행 중 앱 없음 · Desktop/Tests Release `-m:2 -p:BuildInParallel=false -warnaserror` 0W/0E
+- 지정 필터(MultiCutTransitionMode·FFmpegStitch·RenderQueueResilience·TitanRelease) 261/261 PASS(신규 31) · 인접 89/89
+- Pluto 9/6/2 · 실 yt-dlp/ffmpeg/네트워크 · 모바일 빌드 · UI 육안 확인 미실행
 
 ## 다음
-- 실 앱에서 1~3초 클립 썸네일 실추출 확인 · 모바일 빌드
+- 실 영상/URL 로 키프레임 품질 확인 · 컷별 참조 프로젝트 저장(재로드 시 유실)

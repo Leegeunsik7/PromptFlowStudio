@@ -128,6 +128,31 @@
             @if (Vm.CanUndoSeries) { <button class="sb-tbtn" @onclick="UndoSeries" disabled="@(Jobs.IsRunning || Jobs.IsMerging)" title="시리즈 자동 구성 전 컷 · 시드 · 앵커로 복원">↩ 되돌리기</button> }
         </div>
 
+        @* 🎞️ 영상/유튜브 15초 리믹스 — 로컬 영상 또는 유튜브 URL → 키프레임 3장(없으면 썸네일/텍스트) + 업그레이드 방향 → 3컷 × 5초 *@
+        <details class="sb-style-clone" data-storyboard-remix="@(_remixBusy ? "busy" : _remixSummary is null ? "idle" : "done")">
+            <summary>🎞️ 영상/유튜브 15초 리믹스</summary>
+            <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-top:6px;">
+                <button class="sb-tbtn" @onclick="PickRemixVideo" disabled="@(_remixBusy || Jobs.IsRunning || Jobs.IsMerging)" title="mp4 · mov · mkv · webm">📂 로컬 영상</button>
+                <input class="sb-ms-feat" @bind="_remixUrl" @bind:after="ClearRemixFile" placeholder="또는 유튜브 URL — youtube.com/watch?v=… · youtu.be/… · shorts/… (&t=90 지원)" disabled="@_remixBusy" />
+                @if (_remixFile is { } rf) { <span class="sb-style-chip" title="@rf">📂 @(System.IO.Path.GetFileName(rf))</span> }
+                <input class="sb-ms-feat" style="max-width:90px" @bind="_remixStart" placeholder="시작 초" title="로컬 영상 하이라이트 시작(초 · 1m30s) — 유튜브는 URL 의 t= 사용" disabled="@_remixBusy" />
+            </div>
+            <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-top:6px;">
+                <input class="sb-ms-feat" @bind="_remixDirection" maxlength="@(PromptFlowStudio.Services.Render.VideoHighlightRemixService.MaxDirectionLength)"
+                       placeholder="업그레이드 방향 — 예) 블루아워 드론 야경 & 라이트 트레일 업그레이드" disabled="@_remixBusy" />
+                @foreach (var rp in PromptFlowStudio.Services.Render.VideoHighlightRemixService.Presets)
+                {
+                    <button class="sb-tbtn" @onclick="() => _remixDirection = rp.Direction" disabled="@_remixBusy" title="@rp.Direction">@rp.Label</button>
+                }
+            </div>
+            <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-top:6px;">
+                <button class="sb-tbtn" data-storyboard-remix-apply="1" @onclick="RunHighlightRemix" disabled="@(_remixBusy || Jobs.IsRunning || Jobs.IsMerging)">@(_remixBusy ? "⏳ 키프레임 추출 중…" : "✨ 15초 하이라이트 자동 구성")</button>
+                @if (_remixBusy) { <button class="sb-tbtn" @onclick="CancelRemix">취소</button> }
+                @if (Vm.CanUndoSeries && !_remixBusy) { <button class="sb-tbtn" @onclick="UndoSeries" title="리믹스/시리즈 적용 전 덱으로 복원">↩ 되돌리기</button> }
+                @if (_remixSummary is { } rs) { <span class="sb-style-chip" role="status">@rs</span> }
+            </div>
+        </details>
+
         <div class="sb-milestone" aria-label="아기 성장 다이어리 4컷 프리셋">
             @foreach (var mp in PromptFlowStudio.Services.Storyboard.StoryboardDirectorService.Presets)
             {
@@ -2176,6 +2201,7 @@
         try { _shortsCts?.Cancel(); } catch (ObjectDisposedException) { }
         _shortsCts?.Dispose();
         try { _stitchCts?.Cancel(); } catch (ObjectDisposedException) { }   // 수동 합본 중 화면 이탈 → ffmpeg 취소(소유 해제는 합본 finally)
+        try { _remixCts?.Cancel(); } catch (ObjectDisposedException) { }    // 🎞️ 리믹스 중 이탈 → ffmpeg/yt-dlp 취소 · 임시 다운로드 삭제(소유 해제는 리믹스 finally)
         StudioNav.Requested -= OnStudioRequested;
         Jobs.OnChange -= OnStateChanged;
         Jobs.OnCompleted -= OnJobsCompleted;
@@ -3569,6 +3595,66 @@
             ShowToast("🎬 " + plan.Message + (app is { } a ? " · 🎭 " + a.Name : "") + (Vm.MasterSeed is long ms ? " · 🎲 " + ms.ToString(System.Globalization.CultureInfo.InvariantCulture) : "") + note);
         }
         catch (Exception ex) { Program.Log("Storyboard.SeriesAutopilot", ex); ShowToast("시리즈 자동 구성 실패"); }
+    }
+
+    // 🎞️ 영상/유튜브 15초 리믹스
+    private string? _remixFile;
+    private string _remixUrl = "";
+    private string _remixStart = "";
+    private string _remixDirection = "";
+    private string? _remixSummary;
+    private bool _remixBusy;
+    private CancellationTokenSource? _remixCts;
+
+    private void PickRemixVideo()
+    {
+        try
+        {
+            if (SbServices.GetService(typeof(PromptFlowStudio.Services.Platform.IFilePickerService)) is not PromptFlowStudio.Services.Platform.IFilePickerService picker) { ShowToast("파일 선택기를 사용할 수 없습니다"); return; }
+            var p = picker.PickFile("리믹스할 동영상 선택", "동영상 파일 (*.mp4;*.mov;*.mkv;*.webm)|*.mp4;*.mov;*.mkv;*.webm");
+            if (string.IsNullOrWhiteSpace(p)) return;
+            if (!PromptFlowStudio.Services.Render.VideoHighlightRemixService.IsLocalVideo(p)) { ShowToast("지원 형식: mp4 · mov · mkv · webm"); return; }
+            _remixFile = p;
+            _remixUrl = "";
+        }
+        catch (Exception ex) { Program.Log("Storyboard.RemixPick", ex); ShowToast("파일 선택 실패"); }
+    }
+
+    private void ClearRemixFile() { if (!string.IsNullOrWhiteSpace(_remixUrl)) _remixFile = null; }
+
+    private void CancelRemix() { try { _remixCts?.Cancel(); } catch (ObjectDisposedException) { } }
+
+    private async Task RunHighlightRemix()
+    {
+        if (_remixBusy || Jobs.IsRunning || Jobs.IsMerging) return;
+        var useFile = _remixFile is { Length: > 0 };
+        if (!useFile && string.IsNullOrWhiteSpace(_remixUrl)) { ShowToast("📂 로컬 영상을 고르거나 유튜브 URL 을 입력하세요"); return; }
+        if (SbServices.GetService(typeof(PromptFlowStudio.Services.Render.VideoHighlightRemixService)) is not PromptFlowStudio.Services.Render.VideoHighlightRemixService remix) { ShowToast("리믹스 서비스를 사용할 수 없습니다"); return; }
+        _remixBusy = true;
+        _remixSummary = null;
+        var cts = new CancellationTokenSource();
+        _remixCts = cts;
+        StateHasChanged();
+        try
+        {
+            var plan = useFile
+                ? await remix.FromLocalVideoAsync(_remixFile, PromptFlowStudio.Services.Render.VideoHighlightRemixService.ParseTimestamp(_remixStart), _remixDirection, cts.Token)
+                : await remix.FromYouTubeAsync(_remixUrl, _remixDirection, cts.Token);
+            if (!plan.Ok) { _remixSummary = "⚠ " + plan.Message; ShowToast(plan.Message); return; }
+            if (ReferenceEquals(Vm.Project, _project)) Vm.PullFromProject();
+            if (!Vm.ApplyHighlightRemix(plan)) { ShowToast("리믹스 덱 적용 실패"); return; }
+            if (ReferenceEquals(Vm.Project, _project)) Vm.FlushToProject();
+            _remixSummary = plan.ModeLabel + " · " + plan.Message;
+            ShowToast("✨ " + plan.Message + " — ↩ 되돌리기 가능");
+        }
+        catch (Exception ex) { Program.Log("Storyboard.HighlightRemix", ex); _remixSummary = "⚠ 리믹스 실패"; ShowToast("리믹스 실패"); }
+        finally
+        {
+            _remixBusy = false;
+            if (ReferenceEquals(_remixCts, cts)) _remixCts = null;
+            cts.Dispose();
+            StateHasChanged();
+        }
     }
 
     private void UndoSeries()

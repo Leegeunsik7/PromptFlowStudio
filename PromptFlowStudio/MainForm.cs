@@ -133,6 +133,7 @@ public sealed class MainForm : Form
         services.AddSingleton(sp => new PromptFlowStudio.Services.Render.RenderCacheCleaner(() => new[] { sp.GetRequiredService<PromptFlowStudio.Services.Media.ILocalMediaService>().MediaRoot, System.IO.Path.Combine(AppContext.BaseDirectory, "_renders") }, () => sp.GetService<PromptFlowStudio.Services.Ui.UserPreferenceService>()?.RenderCacheMaxGb ?? PromptFlowStudio.Services.Render.RenderCacheCleaner.DefaultMaxCacheGb));   // 🧹 렌더 캐시 자동 정리(임시 회수 + LRU 상한)
         services.AddSingleton<PromptFlowStudio.Services.Prompt.PresetManagerService>();   // ⭐ 작업실 커스텀 프리셋(user_presets.json)
         services.AddSingleton<PromptFlowStudio.Services.Prompt.CharacterSeedVaultService>();   // 🎭 캐릭터 & 시리즈 시드 뱅크(character_seed_vault.json · _vault_refs)
+        services.AddSingleton(_ => new PromptFlowStudio.Services.Render.VideoHighlightRemixService());   // 🎞️ 영상/유튜브 15초 하이라이트 리믹스(remix_refs · yt-dlp → 썸네일 폴백)
         services.AddSingleton<PromptFlowStudio.Services.Storyboard.StoryboardSequencerService>();   // 2번 워크플로우 스토리보드 시퀀서(대본 → N컷 분할 · 시드/피사체 일관성 전파)
         services.AddSingleton<PromptFlowStudio.ViewModels.StoryboardViewModel>();   // 2번 워크플로우 컷 덱 상태(Workspace → Storyboard 대본 인계 · 화면 간 공유)
         services.AddSingleton<PromptFlowStudio.Services.Render.RenderCostEstimatorService>();   // 3번 워크플로우 렌더 비용/VRAM 사전 추산
