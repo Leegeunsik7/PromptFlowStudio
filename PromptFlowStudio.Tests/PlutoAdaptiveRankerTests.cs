@@ -73,7 +73,7 @@ public sealed class PlutoAdaptiveRankerTests : IDisposable
         Assert.Equal(new[] { "babyreels", "#plain" }, tags);
 
         // 재적재(새 인스턴스) 후에도 동일 랭킹 — 영속 가중치를 읽음
-        using var reloaded = new PlutoLearningService(Path.Combine(_dir, "trend.json"));
+        using var reloaded = new PlutoLearningService(Path.Combine(_dir, "trend.json")) { UtcNowProvider = learning.UtcNowProvider };   // ⏳ 같은 고정 시계 — 실시계면 기록 후 경과일만큼 반감기 감쇠(날짜 의존 실패)
         var ranker2 = new PlutoAdaptivePatternRanker(reloaded, notebook);
         await ranker2.EnsureLoadedAsync();
         Assert.Equal(hook, ranker2.GetCurrentRecommendations().TopHook.DisplayLabel);

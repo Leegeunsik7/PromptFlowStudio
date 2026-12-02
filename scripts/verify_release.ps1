@@ -24,7 +24,9 @@ param(
     [switch]$InstallCycle,
     [string]$ReportPath,
     # 서명 전 퍼블리시 폴더만 검증(ISCC·서명 키 없는 개발 PC) — setup.exe/BOM 불요. -PublishDir 필수.
-    [switch]$PreSign
+    [switch]$PreSign,
+    # -PreSign 기대 버전(미지정 시 PromptFlowStudio.csproj <Version>) — ProductVersion 이 다르면 FAIL.
+    [string]$ExpectedVersion
 )
 
 Set-StrictMode -Version Latest
@@ -85,7 +87,15 @@ if ($PreSign) {
     $kind = Get-PeKind $appExe
     Assert-That 'PE' 'PromptFlowStudio.exe' ($kind -eq 'PE32+/AMD64') ("" + $kind)
     $pv = ("" + (Get-Item -LiteralPath $appExe).VersionInfo.ProductVersion) -replace '[\s\x00]+$', ''
-    Assert-That 'PE' 'ProductVersion' ($pv -match '^\d+\.\d+\.\d+') $pv
+    if (-not $ExpectedVersion) {
+        $csprojPath = Join-Path $root 'PromptFlowStudio\PromptFlowStudio.csproj'
+        if (Test-Path -LiteralPath $csprojPath) {
+            $vm = [regex]::Match([System.IO.File]::ReadAllText($csprojPath), '<Version>([^<]+)</Version>')
+            if ($vm.Success) { $ExpectedVersion = $vm.Groups[1].Value.Trim() }
+        }
+    }
+    $pvCore = ($pv -split '\+')[0]   # SourceLink '+<sha>' 접미 제거
+    Assert-That 'PE' 'ProductVersion' (($pv -match '^\d+\.\d+\.\d+') -and ((-not $ExpectedVersion) -or ($pvCore -eq $ExpectedVersion))) ("{0} (expected {1})" -f $pv, $(if ($ExpectedVersion) { $ExpectedVersion } else { 'n/a' }))
     foreach ($req in @('PromptFlowStudio.dll', 'wwwroot')) {
         Assert-That 'PUBLISH' $req (Test-Path -LiteralPath (Join-Path $PublishDir $req)) $PublishDir
     }

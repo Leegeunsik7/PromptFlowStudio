@@ -36,6 +36,23 @@ public class ReleaseClosureAuditTests : IDisposable
     }
 
     [Fact]
+    public void AppVersion_CsprojMatchesReleaseScript_AndPreSignPinsIt()
+    {
+        var root = RepoRoot();
+        var csproj = File.ReadAllText(Path.Combine(root, "PromptFlowStudio", "PromptFlowStudio.csproj"));
+        var ps = File.ReadAllText(Path.Combine(root, "build_titan_release.ps1"));
+        var app = Regex.Match(ps, @"\[string\]\$AppVersion\s*=\s*'([^']+)'");
+        Assert.True(app.Success, "build_titan_release.ps1 의 $AppVersion 기본값을 찾을 수 없다");
+        var v = app.Groups[1].Value;
+        Assert.Contains("<Version>" + v + "</Version>", csproj);
+        Assert.Contains("<AssemblyVersion>" + v + ".0</AssemblyVersion>", csproj);
+        Assert.Contains("<FileVersion>" + v + ".0</FileVersion>", csproj);
+        var verify = File.ReadAllText(Path.Combine(root, "scripts", "verify_release.ps1"));
+        Assert.Contains("[string]$ExpectedVersion", verify);
+        Assert.Contains("$pvCore -eq $ExpectedVersion", verify);   // -PreSign 은 형식만이 아니라 버전 일치까지 검증
+    }
+
+    [Fact]
     public void ReleaseScript_FailsFastOnMissingRuntimeAssets_OrLeakedDevArtifacts()
     {
         var ps = File.ReadAllText(Path.Combine(RepoRoot(), "build_titan_release.ps1"));

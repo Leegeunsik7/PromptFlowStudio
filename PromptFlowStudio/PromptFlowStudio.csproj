@@ -13,9 +13,9 @@
     <AssemblyName>PromptFlowStudio</AssemblyName>
     <ApplicationIcon>app.ico</ApplicationIcon>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
-    <Version>1.1.0</Version>
-    <AssemblyVersion>1.1.0.0</AssemblyVersion>
-    <FileVersion>1.1.0.0</FileVersion>
+    <Version>16.4.0</Version>
+    <AssemblyVersion>16.4.0.0</AssemblyVersion>
+    <FileVersion>16.4.0.0</FileVersion>
     <Company>ANG Technology</Company>
     <Product>PromptFlow Studio · 프롬프트→영상 생성 워크플로우</Product>
 
