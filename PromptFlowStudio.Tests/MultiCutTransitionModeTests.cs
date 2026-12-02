@@ -195,7 +195,7 @@ public partial class MultiCutTransitionModeTests : IDisposable
         Assert.Contains("_fullVideoPath = null;   // 이전 합본은 새 전송과 무관", reels, StringComparison.Ordinal);
         Assert.Contains("data-cut-regen", reels, StringComparison.Ordinal);
         Assert.Contains("try { _stitchCts?.Cancel(); }", reels, StringComparison.Ordinal);
-        Assert.Contains("ScriptTts, Subtitles, cts.Token)", reels, StringComparison.Ordinal);
+        Assert.Contains("ScriptTts, Subtitles, null, burnSubs, cts.Token)", reels, StringComparison.Ordinal);   // 나레이션 TTS + SRT(+📝 선택 번인)
     }
 
     [Fact]

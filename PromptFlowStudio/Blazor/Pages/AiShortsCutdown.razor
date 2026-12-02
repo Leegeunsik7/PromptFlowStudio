@@ -97,6 +97,24 @@
             <span class="acd-hint">전송 @(Vm.DispatchedCount)건@(Vm.StatusMessage is null ? "" : " · " + Vm.StatusMessage)</span>
             @if (_stitchTotal > 0)
             {
+                @* 📝 자동 자막 입히기 — 기본 OFF · 캡션 → 대본 → 프롬프트 요약(지시어 제거) · 하단 중앙 번인 + .srt 보존 *@
+                <div class="ash-subs" data-shorts-subs="1">
+                    <label class="ash-sub-tg" title="합본에 컷별 자막을 하단 중앙에 입히고 같은 이름의 .srt 도 함께 저장합니다(Shorts/Reels 업로드용)">
+                        <input type="checkbox" @bind="Vm.AutoSubtitles" disabled="@_stitching" /> 📝 자동 자막 입히기
+                    </label>
+                    @if (Vm.AutoSubtitles)
+                    {
+                        @foreach (var cut in Vm.Cuts)
+                        {
+                            var cix = cut.CutIndex;
+                            <div class="ash-cap-row">
+                                <span>#@(cix)</span>
+                                <input class="ash-cap-in" maxlength="200" value="@(Vm.CutCaption(cix))" disabled="@_stitching" placeholder="자막 문구(비우면 대본 → 프롬프트 요약)"
+                                       @onchange="e => Vm.SetCutCaption(cix, e.Value?.ToString())" />
+                            </div>
+                        }
+                    }
+                </div>
                 <button class="acd-btn go" disabled="@(_stitching || inFlight || _stitchDone < _stitchTotal)" @onclick="ExportFullVideoAsync">@(_stitching ? "⏳ 합치는 중…" : "🎬 최종 완성본 1개로 합치기 (Export Full Video)")</button>
                 <span class="acd-hint">렌더 큐 @(_stitchDone)/@(_stitchTotal) 완료@(_stitchMessage is null ? "" : " · " + _stitchMessage)</span>
             }
@@ -259,6 +277,10 @@
     .ash-cut-p{font-size:10.5px; color:var(--text-muted); display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden}
     /* 컷별 QC 배지 + 단건 재생성 */
     .ash-cut-qc{display:flex; align-items:center; justify-content:space-between; gap:6px}
+    .ash-subs{display:flex; flex-direction:column; gap:5px; margin:4px 0}
+    .ash-sub-tg{display:inline-flex; align-items:center; gap:6px; font-size:12.5px; font-weight:700; cursor:pointer}
+    .ash-cap-row{display:flex; align-items:center; gap:6px; font-size:11.5px}
+    .ash-cap-in{flex:1; min-width:0; padding:4px 8px; border-radius:8px; border:1px solid rgba(255,255,255,.15); background:rgba(0,0,0,.25); color:inherit; font-size:12px}
     .mc-qc{font:800 10px var(--mono); padding:2px 7px; border-radius:999px; border:1px solid var(--line); color:var(--text-secondary)}
     .mc-qc.ok{color:#22c55e; border-color:color-mix(in srgb,#22c55e 45%,var(--line))}
     .mc-qc.warn{color:#f59e0b; border-color:color-mix(in srgb,#f59e0b 45%,var(--line))}
@@ -424,7 +446,9 @@
         try
         {
             var name = string.IsNullOrWhiteSpace(Vm.TopicInput) ? "shorts" : "shorts_" + Vm.TopicInput.Trim();
-            var r = await Stitcher.StitchCutsAsync(cuts, PromptFlowStudio.Services.Render.FFmpegVideoStitchService.BuildFullOutputPath(Media.MediaRoot, name), ScriptTts, Subtitles, cts.Token);   // 나레이션 AAC 믹싱 + SRT
+            var burnSubs = Vm.AutoSubtitles;
+            if (burnSubs) cuts = Vm.ApplyStitchCaptions(cuts);   // 📝 컷 번호별 캡션 부착
+            var r = await Stitcher.StitchCutsAsync(cuts, PromptFlowStudio.Services.Render.FFmpegVideoStitchService.BuildFullOutputPath(Media.MediaRoot, name), ScriptTts, Subtitles, null, burnSubs, cts.Token);   // 나레이션 AAC 믹싱 + 📝 자막 번인 + SRT
             _stitchMessage = r.Message;
             if (r.Ok && !r.IsVirtual && r.OutputPath is not null)
             {

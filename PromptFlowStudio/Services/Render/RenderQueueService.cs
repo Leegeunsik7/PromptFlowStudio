@@ -538,7 +538,7 @@ public sealed partial class RenderQueueService : IRenderQueueService
 
     /// <summary>
     /// 임시 렌더 캐시 비우기 — 완료된 중간 조각만 삭제(완성 영상·갤러리 원본 보존):
-    /// <paramref name="mediaRoot"/> 하위 <c>*.concat.txt · *.mux.mp4 · *.tmp</c>, %TEMP% 의 <c>pfs_tts_*</c> 폴더 · <c>pfs_disclaimer_*.txt</c>.
+    /// <paramref name="mediaRoot"/> 하위 <c>*.concat.txt · *.mux.mp4 · *.mp4.bgm.mp4 · *.mp4.sub.mp4 · *.tmp</c>, %TEMP% 의 <c>pfs_tts_*</c> 폴더 · <c>pfs_disclaimer_*.txt</c>.
     /// 사용 중(잠김) 파일은 건너뜀. (삭제 파일 수, 확보 바이트) 반환.
     /// </summary>
     public static (int Files, long Bytes) CleanRenderCache(string? mediaRoot, string? tempRoot = null)
@@ -558,6 +558,8 @@ public sealed partial class RenderQueueService : IRenderQueueService
         {
             Sweep(mediaRoot, "*.concat.txt", SearchOption.AllDirectories);
             Sweep(mediaRoot, "*.mux.mp4", SearchOption.AllDirectories);
+            Sweep(mediaRoot, "*.mp4" + FFmpegVideoStitchService.BgmTempSuffix, SearchOption.AllDirectories);        // 🎵 BGM 믹싱 강제 종료 잔존물
+            Sweep(mediaRoot, "*.mp4" + FFmpegVideoStitchService.SubtitleTempSuffix, SearchOption.AllDirectories);   // 📝 자막 번인 강제 종료 잔존물
             Sweep(mediaRoot, "*.tmp", SearchOption.AllDirectories);
         }
         var temp = string.IsNullOrWhiteSpace(tempRoot) ? Path.GetTempPath() : tempRoot;

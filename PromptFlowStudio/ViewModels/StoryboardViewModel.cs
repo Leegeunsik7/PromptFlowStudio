@@ -413,6 +413,30 @@ public sealed class StoryboardViewModel : INotifyPropertyChanged, IDisposable
     /// <summary>합본용 BGM 옵션 — 미지정 null.</summary>
     public StitchBgm? BuildStitchBgm() => _stitchBgmPath is { } p ? new StitchBgm(p, _stitchBgmVolumePct) : null;
 
+    // ── 📝 자동 자막 입히기 ──
+    private bool _autoSubtitles;
+
+    /// <summary>📝 자동 자막 입히기(기본 OFF — 기존 합본 흐름 불변).</summary>
+    public bool AutoSubtitles
+    {
+        get => _autoSubtitles;
+        set { if (value == _autoSubtitles) return; _autoSubtitles = value; OnPropertyChanged(nameof(AutoSubtitles)); }
+    }
+
+    /// <summary>
+    /// 덱 컷 캡션을 합본 컷(이미 <see cref="ApplyStitchOrder{T}"/> 로 현재 덱 순서)에 부착. 순서 맵이 없으면(전송 이력 없음 · 컷 추가/삭제)
+    /// 잘못된 컷에 캡션이 붙지 않도록 원본 유지 → 대본/프롬프트 요약 폴백.
+    /// </summary>
+    public StitchCut[] ApplyStitchCaptions(StitchCut[] orderedCuts)
+    {
+        ArgumentNullException.ThrowIfNull(orderedCuts);
+        if (BuildStitchOrder() is null || orderedCuts.Length != Cuts.Count) return orderedCuts;
+        var r = new StitchCut[orderedCuts.Length];
+        for (var p = 0; p < r.Length; p++)
+            r[p] = MultiCutSubtitles.ClampCaption(Cuts[p].Caption) is { } cap ? orderedCuts[p] with { Caption = cap } : orderedCuts[p];
+        return r;
+    }
+
     /// <summary>프로세스 간 결정적 양수 시드(FNV-1a) — string.GetHashCode 는 실행마다 달라짐.</summary>
     private static long StableSeed(string text)
     {

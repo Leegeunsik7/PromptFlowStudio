@@ -65,6 +65,7 @@ public sealed class AiShortsViewModel
     {
         var seq = _shorts.GenerateShortsSequence(new ShortsRequest(TopicInput, SelectedHook, SelectedBgm, SelectedCaption, TargetResolution));
         Cuts.Clear();
+        _captions.Clear();   // 새 시퀀스 — 이전 컷 캡션이 다른 장면에 붙지 않게
         foreach (var cut in seq) Cuts.Add(cut);
         StatusMessage = "15초 3컷 시퀀스 생성 완료 · " + seq[0].Resolution;
         Raise();
@@ -104,6 +105,33 @@ public sealed class AiShortsViewModel
         StatusMessage = added > 0 ? "숏폼 " + added + "컷 렌더 큐 적재 (9:16)" : "렌더 큐 적재 실패";
         Raise();
         return added;
+    }
+
+    // ── 📝 자동 자막 입히기 ──
+    private readonly System.Collections.Generic.Dictionary<int, string> _captions = new();
+
+    /// <summary>📝 자동 자막 입히기(기본 OFF — 기존 합본 흐름 불변).</summary>
+    public bool AutoSubtitles { get; set; }
+
+    /// <summary>컷 번호별 캡션 덮어쓰기(없으면 빈 문자열).</summary>
+    public string CutCaption(int cutIndex) => _captions.TryGetValue(cutIndex, out var c) ? c : "";
+
+    /// <summary>컷 캡션 지정 — 공백이면 해제(대본 → 프롬프트 요약 폴백), 최대 200자.</summary>
+    public void SetCutCaption(int cutIndex, string? caption)
+    {
+        if (MultiCutSubtitles.ClampCaption(caption) is { } c) _captions[cutIndex] = c;
+        else _captions.Remove(cutIndex);
+    }
+
+    /// <summary>합본 컷에 캡션 부착 — 렌더 작업 컷 번호(<see cref="StitchCut.CutIndex"/>)로 매핑(번호 없는 컷은 원본 유지).</summary>
+    public StitchCut[] ApplyStitchCaptions(StitchCut[] cuts)
+    {
+        ArgumentNullException.ThrowIfNull(cuts);
+        if (_captions.Count == 0) return cuts;
+        var r = new StitchCut[cuts.Length];
+        for (var i = 0; i < r.Length; i++)
+            r[i] = cuts[i].CutIndex is { } k && _captions.TryGetValue(k, out var c) ? cuts[i] with { Caption = c } : cuts[i];
+        return r;
     }
 
     private void Raise()

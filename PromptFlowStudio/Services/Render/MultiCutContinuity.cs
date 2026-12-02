@@ -367,3 +367,216 @@ public static class MultiCutContinuity
 
     private static string Clip(string s) => s.Length <= MaxClauseLength ? s : s[..MaxClauseLength].TrimEnd();
 }
+
+/// <summary>
+/// 📝 멀티 컷 자동 자막 — 컷별 캡션 해석(사용자 캡션 → 대본 → 프롬프트 요약) · 기술 태그 제거 · 한글/라틴 줄바꿈.
+///   ▸ 프롬프트 요약은 <c>4k · cinematic · establishing wide shot · same subject as cut 1:</c> 같은 렌더 지시어를 걷어내 화면에 새지 않게 함.
+///   ▸ 줄 폭: 한글/CJK ~24자 · 라틴 ~42자(가중치 7:4, 한도 168) — 공백 경계 우선, 공백 없는 긴 어절은 글자 단위 분할.
+/// </summary>
+public static class MultiCutSubtitles
+{
+    /// <summary>한 줄 폭 한도(라틴 4 · 한글/CJK 7 단위 → 라틴 42자 / 한글 24자).</summary>
+    public const int LineUnits = 168, LatinUnits = 4, WideUnits = 7;
+    /// <summary>프롬프트 요약 최대 줄 수(초과 시 말줄임).</summary>
+    public const int SummaryMaxLines = 2;
+    /// <summary>사용자 캡션 최대 길이.</summary>
+    public const int MaxCaptionLength = 200;
+
+    // 렌더 지시어(긴 구 먼저 — "slow dolly in" 이 "dolly" 보다 먼저 제거되도록 길이 내림차순 정렬).
+    private static readonly string[] Jargon = BuildJargon();
+    // 지시어 제거 후 이것만 남으면 절 전체 폐기.
+    private static readonly HashSet<string> Filler = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "a", "an", "the", "of", "with", "and", "in", "on", "at", "to", "by", "from", "slow", "fast", "soft", "hard", "shot", "view",
+        "style", "angle", "light", "lights", "camera", "very", "ultra", "super", "highly", "quality", "focus", "motion", "movement", "&", "+", "-",
+    };
+    private static readonly string[] LeadingConnectors = { "of ", "with ", "and ", "in ", "at ", "on ", "featuring " };
+
+    private static string[] BuildJargon()
+    {
+        var arr = new[]
+        {
+            "4k", "8k", "16k", "uhd", "fhd", "hdr", "1080p", "720p", "2160p", "cinematic", "cinematography", "photorealistic", "hyperrealistic", "hyper-realistic",
+            "ultra realistic", "ultra-realistic", "realistic", "high quality", "best quality", "masterpiece", "highly detailed", "ultra detailed", "detailed",
+            "sharp focus", "depth of field", "shallow depth of field", "bokeh", "film grain", "lighting", "volumetric", "rim light",
+            "soft light", "studio light", "backlit", "dolly", "dolly in", "dolly out", "slow dolly in", "pan", "panning", "tilt", "tracking", "tracking shot",
+            "orbit", "orbit around subject", "push in", "slow push in", "pull back", "slow pull back", "wide reveal", "zoom", "zoom in", "zoom out",
+            "slow motion", "slow-motion", "handheld", "gimbal", "steadicam", "35mm", "50mm", "85mm", "24mm", "lens", "anamorphic", "aspect ratio",
+            "unreal engine", "octane render", "render", "trending on artstation", "artstation", "dslr", "raw photo", "color graded", "color grading",
+            "establishing wide shot", "medium close-up shot", "medium-wide resolution shot", "wide establishing shot", "medium tracking shot",
+            "close-up", "closeup", "close up", "wide shot", "wide-shot", "wide angle", "wide-angle", "medium shot", "medium-wide", "medium wide",
+            "long shot", "full shot", "full body", "full-body", "establishing", "extreme close-up", "extreme close", "extreme wide", "aerial", "bird's-eye",
+            "birds-eye", "overhead shot", "macro", "cowboy shot", "two-shot", "two shot", "over-the-shoulder", "point of view", "pov shot", "pov",
+            "headshot", "bust shot",
+            "시네마틱", "고화질", "초고화질", "고해상도", "조명", "카메라", "렌즈", "슬로우모션", "슬로모션", "줌인", "줌아웃", "패닝", "트래킹", "실사", "극사실",
+            "클로즈업", "클로즈 업", "와이드샷", "와이드 샷", "풀샷", "풀 샷", "미디엄샷", "미디엄 샷", "바스트샷", "롱샷", "항공샷",
+        };
+        Array.Sort(arr, static (a, b) => b.Length.CompareTo(a.Length));
+        return arr;
+    }
+
+    /// <summary>캡션 해석 — 사용자 캡션(공백 아님) → 대본 → 프롬프트 요약(최대 2줄). 모두 비면 빈 문자열. 줄 구분 <c>\n</c>.</summary>
+    public static string ResolveCaption(string? caption, string? script, string? prompt)
+    {
+        if (ClampCaption(caption) is { } c) return Wrap(c);
+        if (!string.IsNullOrWhiteSpace(script)) return Wrap(script);
+        var summary = CleanPromptForCaption(prompt);
+        return summary.Length == 0 ? "" : Wrap(summary, SummaryMaxLines);
+    }
+
+    /// <summary>사용자 캡션 정규화 — 앞뒤 공백 제거 · 최대 길이 절단(null/공백 → null).</summary>
+    public static string? ClampCaption(string? caption)
+    {
+        if (string.IsNullOrWhiteSpace(caption)) return null;
+        var t = caption.Trim();
+        return t.Length <= MaxCaptionLength ? t : t[..MaxCaptionLength].TrimEnd();
+    }
+
+    /// <summary>
+    /// 프롬프트 → 시청자용 짧은 요약. 앵커 절(<c>same … as cut 1:</c>)·<c>--ar</c> 파라미터·가중치 괄호·렌더 지시어 제거,
+    /// 의미 있는 절 최대 2개를 <c>", "</c> 로 연결. 지시어뿐인 프롬프트는 빈 문자열.
+    /// </summary>
+    public static string CleanPromptForCaption(string? prompt)
+    {
+        if (string.IsNullOrWhiteSpace(prompt)) return "";
+        var sb = new System.Text.StringBuilder(prompt.Length);
+        var kept = 0;
+        foreach (var raw in prompt.Split(ClauseSeparators, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var clause = CleanClause(raw);
+            if (clause.Length == 0) continue;
+            if (sb.Length > 0) sb.Append(", ");
+            sb.Append(clause);
+            if (++kept >= 2) break;
+        }
+        return sb.ToString();
+    }
+
+    private static readonly char[] ClauseSeparators = { ',', '，', ';', '|', '\n', '\r' };
+
+    private static string CleanClause(string raw)
+    {
+        var c = raw.Trim();
+        if (c.Length == 0) return "";
+        if (c.StartsWith("same ", StringComparison.OrdinalIgnoreCase) && c.Contains(" as cut ", StringComparison.OrdinalIgnoreCase)) return "";   // 연속성 앵커
+        var dd = c.IndexOf("--", StringComparison.Ordinal);
+        if (dd >= 0) c = c[..dd];                                                                                                                  // --ar 9:16 등
+        c = StripWeights(c);
+        for (var i = 0; i < Jargon.Length; i++) c = RemoveWord(c, Jargon[i]);
+        c = CollapseSpaces(c).Trim(' ', '.', '-', ':', '!', '?');
+        for (var changed = true; changed;)
+        {
+            changed = false;
+            foreach (var lc in LeadingConnectors)
+                if (c.StartsWith(lc, StringComparison.OrdinalIgnoreCase)) { c = c[lc.Length..].TrimStart(); changed = true; }
+        }
+        if (c.Length < 2) return "";
+        foreach (var tok in c.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            if (!Filler.Contains(tok) && !IsNumberLike(tok)) return c;
+        return "";
+    }
+
+    // "(masterpiece:1.2)" → " masterpiece " · 괄호류 제거.
+    private static string StripWeights(string s)
+    {
+        var sb = new System.Text.StringBuilder(s.Length);
+        for (var i = 0; i < s.Length; i++)
+        {
+            var ch = s[i];
+            if (ch is '(' or ')' or '[' or ']' or '{' or '}') { sb.Append(' '); continue; }
+            if (ch == ':' && i + 1 < s.Length && (char.IsAsciiDigit(s[i + 1]) || s[i + 1] == '.'))
+            {
+                while (i + 1 < s.Length && (char.IsAsciiDigit(s[i + 1]) || s[i + 1] == '.')) i++;
+                continue;
+            }
+            sb.Append(ch);
+        }
+        return sb.ToString();
+    }
+
+    // 단어 경계 일치만 제거 — "pan" 이 "Japan"/"panda" 를, "카메라" 가 "카메라를 든 소녀" 를 깨뜨리지 않게.
+    private static string RemoveWord(string s, string word)
+    {
+        var from = 0;
+        while (from < s.Length)
+        {
+            var at = s.IndexOf(word, from, StringComparison.OrdinalIgnoreCase);
+            if (at < 0) break;
+            var end = at + word.Length;
+            var okL = at == 0 || !char.IsLetterOrDigit(s[at - 1]);
+            var okR = end >= s.Length || (!char.IsLetterOrDigit(s[end]) && s[end] != '\'');
+            if (okL && okR) s = string.Concat(s.AsSpan(0, at), " ", s.AsSpan(end));
+            from = at + 1;
+        }
+        return s;
+    }
+
+    private static bool IsNumberLike(string t)
+    {
+        for (var i = 0; i < t.Length; i++) if (char.IsLetter(t[i])) return false;
+        return true;
+    }
+
+    private static string CollapseSpaces(string s)
+    {
+        var sb = new System.Text.StringBuilder(s.Length);
+        var sp = false;
+        foreach (var ch in s)
+        {
+            if (char.IsWhiteSpace(ch)) { sp = true; continue; }
+            if (sp && sb.Length > 0) sb.Append(' ');
+            sp = false;
+            sb.Append(ch);
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>글자 폭 단위 — 한글/CJK/전각 <see cref="WideUnits"/>, 그 외 <see cref="LatinUnits"/>.</summary>
+    public static int UnitsOf(char ch)
+        => ch is (>= 'ᄀ' and <= 'ᅟ') or (>= '⺀' and <= '꓏') or (>= '가' and <= '힣') or (>= '豈' and <= '﫿')
+                or (>= '︰' and <= '﹏') or (>= '＀' and <= '｠') or (>= '￠' and <= '￦')
+            ? WideUnits : LatinUnits;
+
+    /// <summary>
+    /// 줄바꿈 — 원문 줄은 유지하고 각 줄을 <see cref="LineUnits"/> 폭으로 탐욕 분할(공백 경계 · 긴 어절은 글자 단위).
+    /// <paramref name="maxLines"/> &gt; 0 이면 초과분을 잘라 마지막 줄 끝에 <c>…</c>. 줄 구분은 <c>\n</c>.
+    /// </summary>
+    public static string Wrap(string? text, int maxLines = 0)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "";
+        var lines = new List<string>(4);
+        var cur = new System.Text.StringBuilder(64);
+        foreach (var para in text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n').Split('\n'))
+        {
+            var p = CollapseSpaces(para);
+            if (p.Length == 0) continue;
+            cur.Clear();
+            var curUnits = 0;
+            foreach (var word in p.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var wu = 0;
+                foreach (var ch in word) wu += UnitsOf(ch);
+                var need = curUnits == 0 ? wu : curUnits + LatinUnits + wu;
+                if (need <= LineUnits) { if (curUnits > 0) cur.Append(' '); cur.Append(word); curUnits = need; continue; }
+                if (curUnits > 0) { lines.Add(cur.ToString()); cur.Clear(); curUnits = 0; }
+                foreach (var ch in word)   // 한 줄보다 긴 어절 → 글자 단위
+                {
+                    var u = UnitsOf(ch);
+                    if (curUnits + u > LineUnits) { lines.Add(cur.ToString()); cur.Clear(); curUnits = 0; }
+                    cur.Append(ch); curUnits += u;
+                }
+            }
+            if (curUnits > 0) lines.Add(cur.ToString());
+        }
+        if (maxLines > 0 && lines.Count > maxLines)
+        {
+            lines.RemoveRange(maxLines, lines.Count - maxLines);
+            var last = lines[^1];
+            var units = 0;
+            foreach (var ch in last) units += UnitsOf(ch);
+            while (last.Length > 0 && units + LatinUnits > LineUnits) { units -= UnitsOf(last[^1]); last = last[..^1]; }
+            lines[^1] = last.TrimEnd(' ', ',', '.') + "…";
+        }
+        return string.Join('\n', lines);
+    }
+}

@@ -15,7 +15,7 @@ namespace PromptFlowStudio.Services.Render;
 
 /// <summary>합본/후처리 결과 — IsVirtual=true 면 ffmpeg 부재로 실제 인코딩 없이 가상 처리(매니페스트 기록 또는 원본 유지).
 /// SubtitlePath = 합본 옆 <c>.srt</c>(없으면 null) · AudioMuxed = 대본 음성 AAC 트랙 믹싱 완료.</summary>
-public sealed record VideoStitchResult(bool Ok, bool IsVirtual, string? OutputPath, int PartCount, string Message, string? SubtitlePath = null, bool AudioMuxed = false, bool BgmMixed = false);
+public sealed record VideoStitchResult(bool Ok, bool IsVirtual, string? OutputPath, int PartCount, string Message, string? SubtitlePath = null, bool AudioMuxed = false, bool BgmMixed = false, bool SubtitlesBurned = false);
 
 /// <summary>🎵 최종 합본 BGM — 로컬 mp3/wav/m4a · 음량 % (<see cref="MinVolumePct"/>~<see cref="MaxVolumePct"/>, 기본 <see cref="DefaultVolumePct"/>).</summary>
 public sealed record StitchBgm(string Path, int VolumePct = StitchBgm.DefaultVolumePct)
@@ -58,8 +58,10 @@ public sealed record StitchBgm(string Path, int VolumePct = StitchBgm.DefaultVol
     }
 }
 
-/// <summary>합본 컷 1개 — 로컬 영상 경로 · 재생 길이(초) · 대본(TTS/자막 원천).</summary>
-public sealed record StitchCut(string VideoPath, double DurationSec, string? Script);
+/// <summary>합본 컷 1개 — 로컬 영상 경로 · 재생 길이(초) · 대본(TTS/자막 원천).
+/// 📝 자동 자막: <paramref name="Caption"/> = 사용자 캡션(최우선) · <paramref name="Prompt"/> = 원문 프롬프트(대본·캡션 없을 때 지시어 제거 요약) ·
+/// <paramref name="CutIndex"/> = 렌더 작업 컷 번호(캡션 매핑용, 없으면 null).</summary>
+public sealed record StitchCut(string VideoPath, double DurationSec, string? Script, string? Caption = null, string? Prompt = null, int? CutIndex = null);
 
 /// <summary>ffmpeg 실행기(테스트 주입) — 정상 종료(코드 0) 여부. 취소 시 프로세스 트리 종료 후 false.</summary>
 public delegate Task<bool> FfmpegRunner(string ffmpegExe, IReadOnlyList<string> args, CancellationToken ct);
@@ -204,7 +206,7 @@ public sealed class FFmpegVideoStitchService
         {
             var j = picked[i];
             var script = j.Metadata is { } m && m.TryGetValue(MetaScript, out var sc) ? sc : null;
-            cuts[i] = new StitchCut(LocalOutputOf(j)!, j.DurationSec, script);
+            cuts[i] = new StitchCut(LocalOutputOf(j)!, j.DurationSec, script, null, MultiCutContinuity.EditablePromptOf(j), j.CutIndex);   // 원문 프롬프트 = 자동 자막 폴백
         }
         return true;
     }
@@ -592,9 +594,18 @@ public sealed class FFmpegVideoStitchService
     /// 🎵 BGM 믹싱 — 나레이션 믹싱 후 BGM 을 합본 길이에 맞춰 루프/트림 · 1.0초 페이드 인 · 1.5초 페이드 아웃.
     /// BGM 누락/형식 오류/ffmpeg 실패는 BGM 없는 합본 유지(Ok 유지 · 메시지에 생략 사유).
     /// </summary>
-    public async Task<VideoStitchResult> StitchCutsAsync(IReadOnlyList<StitchCut> cuts, string outputPath, ITtsSynthesisService? tts, SubtitleGeneratorService? subtitles, StitchBgm? bgm, CancellationToken ct = default)
+    public Task<VideoStitchResult> StitchCutsAsync(IReadOnlyList<StitchCut> cuts, string outputPath, ITtsSynthesisService? tts, SubtitleGeneratorService? subtitles, StitchBgm? bgm, CancellationToken ct = default)
+        => StitchCutsAsync(cuts, outputPath, tts, subtitles, bgm, burnSubtitles: false, ct);
+
+    /// <summary>
+    /// 📝 자동 자막 입히기 — <paramref name="burnSubtitles"/>=true 면 컷별 캡션(사용자 캡션 → 대본 → 지시어 제거 프롬프트 요약 · 한글 24자/라틴 42자 줄바꿈)으로
+    /// 합본 옆 <c>.srt</c> 를 기록하고 나레이션·BGM 믹싱이 끝난 합본에 하단 중앙(반투명 검은 박스 + 흰 글씨 · 한글 폰트) 번인.
+    /// 번인 실패는 자막 없는 합본 + <c>.srt</c> 유지(Ok 유지 · 메시지에 사유). 가상 병합은 <c>.srt</c> 만.
+    /// </summary>
+    public async Task<VideoStitchResult> StitchCutsAsync(IReadOnlyList<StitchCut> cuts, string outputPath, ITtsSynthesisService? tts, SubtitleGeneratorService? subtitles, StitchBgm? bgm, bool burnSubtitles, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(cuts);
+        SweepStaleIntermediates(outputPath);   // 🧯 강제 종료로 남은 .mux/.bgm/.sub 임시본 정리
         var parts = new string[cuts.Count];
         for (var i = 0; i < parts.Length; i++) parts[i] = cuts[i].VideoPath;
         var r = await StitchAsync(parts, outputPath, ct).ConfigureAwait(false);
@@ -619,18 +630,155 @@ public sealed class FFmpegVideoStitchService
         }
 
         string? srt = null;
-        if (subtitles is not null)
+        if (subtitles is not null || burnSubtitles)
         {
-            var subCuts = new SubtitleCut[cuts.Count];
-            for (var i = 0; i < subCuts.Length; i++) subCuts[i] = new SubtitleCut(cuts[i].DurationSec, cuts[i].Script);
-            srt = subtitles.WriteSrt(subCuts, SubtitleGeneratorService.SrtPathFor(Path.GetFullPath(outputPath)));
+            var srtPath = SubtitleGeneratorService.SrtPathFor(Path.GetFullPath(outputPath));
+            srt = (subtitles ?? new SubtitleGeneratorService()).WriteSrt(BuildSubtitleCuts(cuts, burnSubtitles), srtPath);
+            if (srt is null) TryDelete(srtPath);   // 🧹 이번 합본에 자막이 없으면 이전 실행의 낡은 .srt 가 새 영상과 함께 발행되지 않게
+        }
+        var burned = false;
+        string? burnSkip = null;
+        if (burnSubtitles)
+        {
+            if (srt is null) burnSkip = "자막 문구 없음";
+            else if (r.IsVirtual || r.OutputPath is null) burnSkip = "ffmpeg 부재 — .srt 만 기록";
+            else
+            {
+                burned = await BurnSubtitlesAsync(r.OutputPath, srt, ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
+                if (!burned) burnSkip = "ffmpeg 자막 번인 실패";
+            }
         }
         var msg = r.Message;
         if (muxed) msg += " · 대본 음성 믹싱(AAC)";
         if (bgmMixed) msg += " · BGM 믹싱(" + StitchBgm.ClampVolume(bgm!.VolumePct).ToString(System.Globalization.CultureInfo.InvariantCulture) + "%)";
         else if (bgmSkip is not null) msg += " · BGM 생략(" + bgmSkip + ")";
+        if (burned) msg += " · 📝 자막 번인";
+        else if (burnSkip is not null) msg += " · 자막 번인 생략(" + burnSkip + ")";
         if (srt is not null) msg += " · 자막 " + Path.GetFileName(srt);
-        return r with { Message = msg, SubtitlePath = srt, AudioMuxed = muxed, BgmMixed = bgmMixed };
+        return r with { Message = msg, SubtitlePath = srt, AudioMuxed = muxed, BgmMixed = bgmMixed, SubtitlesBurned = burned };
+    }
+
+    /// <summary>
+    /// 합본 컷 → SRT 자막 컷. 길이는 <see cref="TotalDurationOf"/> 와 같은 규칙(0 이하/NaN 컷 = <see cref="MultiDurationPlanner.ShotSeconds"/>)으로
+    /// 실제 영상 구간과 타임코드 정렬. <paramref name="auto"/>=false 면 대본만(기존 동작), true 면 캡션 → 대본 → 프롬프트 요약 + 줄바꿈.
+    /// </summary>
+    public static SubtitleCut[] BuildSubtitleCuts(IReadOnlyList<StitchCut> cuts, bool auto)
+    {
+        ArgumentNullException.ThrowIfNull(cuts);
+        var r = new SubtitleCut[cuts.Count];
+        for (var i = 0; i < r.Length; i++)
+        {
+            var c = cuts[i];
+            var d = c.DurationSec > 0 && double.IsFinite(c.DurationSec) ? c.DurationSec : MultiDurationPlanner.ShotSeconds;
+            r[i] = new SubtitleCut(d, auto ? MultiCutSubtitles.ResolveCaption(c.Caption, c.Script, c.Prompt) : c.Script);
+        }
+        return r;
+    }
+
+    /// <summary>자막 번인 임시 산출물 접미사(합본 옆, 성공 시 원본 자리로 이동).</summary>
+    public const string SubtitleTempSuffix = ".sub.mp4";
+    /// <summary>나레이션 믹싱 임시 산출물 접미사.</summary>
+    public const string MuxTempSuffix = ".mux.mp4";
+    /// <summary>번인 기본 한글 폰트 패밀리.</summary>
+    public const string DefaultSubtitleFont = "Malgun Gothic";
+
+    /// <summary>
+    /// libass <c>force_style</c> — 하단 중앙(<c>Alignment=2</c>) · 흰 글씨 · 반투명 검은 박스(<c>BorderStyle=3</c>, 알파 0x80).
+    /// </summary>
+    public static string BuildSubtitleForceStyle(string fontFamily)
+        => "FontName=" + SanitizeStyleValue(fontFamily) + ",FontSize=16,Bold=0,PrimaryColour=&H00FFFFFF,OutlineColour=&H80000000,BackColour=&H80000000,"
+         + "BorderStyle=3,Outline=1,Shadow=0,Alignment=2,MarginV=24,WrapStyle=0";
+
+    // 스타일 값에는 ASS 구분자(, : ' \ =)가 들어가면 안 됨.
+    private static string SanitizeStyleValue(string v)
+    {
+        var sb = new StringBuilder(v.Length);
+        foreach (var ch in v) if (ch is not (',' or ':' or '\'' or '\\' or '=' or ';' or '[' or ']')) sb.Append(ch);
+        var s = sb.ToString().Trim();
+        return s.Length == 0 ? DefaultSubtitleFont : s;
+    }
+
+    /// <summary>
+    /// FFmpeg 필터그래프용 경로 값 — 2단계 이스케이프. 역슬래시 → <c>/</c>, 옵션 단계에서 <c>:</c>·<c>'</c> 를 <c>\</c> 이스케이프,
+    /// 그래프 단계에서 작은따옴표로 감싸 <c>, ; [ ]</c> 를 보호(내부 <c>'</c> 는 <c>'\''</c> 로 닫고 다시 엶).
+    /// 예: <c>C:\a\b.srt</c> → <c>'C\:/a/b.srt'</c>.
+    /// </summary>
+    public static string EscapeFilterPath(string path)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        var lvl2 = path.Replace('\\', '/').Replace(":", "\\:", StringComparison.Ordinal).Replace("'", "\\'", StringComparison.Ordinal);
+        return "'" + lvl2.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
+    }
+
+    /// <summary>폰트 파일 → libass 패밀리명(알려진 한글 폰트) · 모르면 <see cref="DefaultSubtitleFont"/>.</summary>
+    public static string SubtitleFontFamilyFor(string? fontPath)
+    {
+        var n = Path.GetFileNameWithoutExtension(fontPath ?? "").ToLowerInvariant();
+        return n.StartsWith("nanumgothic", StringComparison.Ordinal) ? "NanumGothic"
+             : n.StartsWith("notosanskr", StringComparison.Ordinal) || n.StartsWith("notosanscjk", StringComparison.Ordinal) ? "Noto Sans KR"
+             : n.StartsWith("gulim", StringComparison.Ordinal) ? "Gulim"
+             : n.StartsWith("batang", StringComparison.Ordinal) ? "Batang"
+             : DefaultSubtitleFont;
+    }
+
+    /// <summary>
+    /// 📝 자막 번인 인자 — <c>-vf subtitles=filename='…':charenc=UTF-8[:fontsdir='…']:force_style='…'</c> ·
+    /// 영상 <c>libx264</c> 재인코딩 · 오디오 <c>-c:a copy</c>(나레이션/BGM 믹싱 결과 보존 · 무음 영상은 <c>0:a?</c> 로 생략).
+    /// </summary>
+    public static string[] BuildSubtitleBurnArgs(string videoPath, string srtPath, string? fontPath, string outputPath)
+    {
+        var f = new StringBuilder(320);
+        f.Append("subtitles=filename=").Append(EscapeFilterPath(srtPath)).Append(":charenc=UTF-8");
+        var fontDir = string.IsNullOrWhiteSpace(fontPath) ? null : Path.GetDirectoryName(fontPath);
+        if (!string.IsNullOrEmpty(fontDir)) f.Append(":fontsdir=").Append(EscapeFilterPath(fontDir));
+        f.Append(":force_style='").Append(BuildSubtitleForceStyle(SubtitleFontFamilyFor(fontPath))).Append('\'');
+        return new[]
+        {
+            "-y", "-hide_banner", "-loglevel", "error", "-i", videoPath, "-vf", f.ToString(),
+            "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-c:a", "copy", "-movflags", "+faststart", outputPath,
+        };
+    }
+
+    /// <summary>번인용 폰트 경로 조회(테스트 주입 가능) — 기본 <see cref="PromptFlowStudio.Services.Media.FontResolver.FindKoreanFont"/>.</summary>
+    public Func<string?>? SubtitleFontResolver { get; init; }
+
+    /// <summary>자막 번인 → 합본 자리 교체. 실패·취소 시 임시 파일 정리 · 원본 유지.</summary>
+    private async Task<bool> BurnSubtitlesAsync(string videoPath, string srtPath, CancellationToken ct)
+    {
+        var ffmpeg = SafeResolve();
+        if (ffmpeg is null) return false;
+        var tmp = videoPath + SubtitleTempSuffix;
+        try
+        {
+            string? font;
+            try { font = (SubtitleFontResolver ?? (static () => PromptFlowStudio.Services.Media.FontResolver.FindKoreanFont(bold: false)))(); }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("Stitch.SubtitleFont", ex); font = null; }
+            var ran = await _run(ffmpeg, BuildSubtitleBurnArgs(Path.GetFullPath(videoPath), Path.GetFullPath(srtPath), font, tmp), ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested || !ran || !File.Exists(tmp) || new FileInfo(tmp).Length == 0) return false;
+            File.Move(tmp, videoPath, overwrite: true);
+            return true;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return false; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Program.Log("Stitch.SubtitleBurn", ex);
+            return false;
+        }
+        finally { TryDelete(tmp); }   // 🧯 실패/취소 시 부분 .sub.mp4 잔존 방지
+    }
+
+    /// <summary>이전 실행이 강제 종료돼 합본 옆에 남은 임시본(<c>.mux.mp4</c> · <c>.bgm.mp4</c> · <c>.sub.mp4</c>) 제거 — 다음 실행 파일 잠금·디스크 누수 방지.</summary>
+    public static void SweepStaleIntermediates(string? outputPath)
+    {
+        if (string.IsNullOrWhiteSpace(outputPath)) return;
+        string full;
+        try { full = Path.GetFullPath(outputPath); }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { return; }
+        TryDelete(full + MuxTempSuffix);
+        TryDelete(full + BgmTempSuffix);
+        TryDelete(full + SubtitleTempSuffix);
     }
 
     /// <summary>합본 총 길이(초) — 컷 길이 합(0 이하 컷은 <see cref="MultiDurationPlanner.ShotSeconds"/>).</summary>
@@ -806,7 +954,7 @@ public sealed class FFmpegVideoStitchService
         var ffmpeg = SafeResolve();
         if (ffmpeg is null) return false;
         var tmpDir = Path.Combine(Path.GetTempPath(), TtsTempPrefix + Guid.NewGuid().ToString("N"));
-        var muxOut = videoPath + ".mux.mp4";
+        var muxOut = videoPath + MuxTempSuffix;
         try
         {
             Directory.CreateDirectory(tmpDir);

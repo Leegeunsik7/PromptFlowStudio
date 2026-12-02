@@ -919,6 +919,22 @@
                             </div>
                         }
                     </div>
+                    @* 📝 자동 자막 입히기 — 기본 OFF · 캡션 → 대본 → 프롬프트 요약(지시어 제거) · 하단 중앙 번인 + .srt 보존 *@
+                    <div class="sb-actions sb-stsub" data-stitch-subs="1">
+                        <label class="sb-sub-tg" title="합본에 컷별 자막을 하단 중앙에 입히고 같은 이름의 .srt 도 함께 저장합니다(YouTube/Shorts 업로드용)">
+                            <input type="checkbox" @bind="Vm.AutoSubtitles" disabled="@_stitching" /> 📝 자동 자막 입히기
+                        </label>
+                        @if (Vm.AutoSubtitles)
+                        {
+                            @foreach (var cut in Vm.Cuts)
+                            {
+                                <div class="sb-cap-row">
+                                    <span>컷 @(cut.CutIndex)</span>
+                                    <input class="sb-cap-in" maxlength="200" @bind="cut.Caption" disabled="@_stitching" placeholder="자막 문구(비우면 대본 → 프롬프트 요약)" />
+                                </div>
+                            }
+                        }
+                    </div>
                     @* 컷별 QC/자가 복구 배지 + 결함 컷 단건 재생성(합본 전) *@
                     <div class="sb-cutqc" data-cut-qc-strip="1">
                         @foreach (var cs in PromptFlowStudio.Services.Render.MultiCutContinuity.GroupStatuses(RenderQueue.Snapshot(), Vm.LastDispatchGroupId))
@@ -1442,6 +1458,10 @@
     .sb-cd-dchip { font: 700 10px/1 var(--mono); padding: 4px 7px; border-radius: 999px; border: 1px solid var(--line); background: var(--card-2); color: var(--text-secondary); cursor: pointer; }
     .sb-cd-dchip.on { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
     .sb-stbgm { flex-wrap: wrap; align-items: center; gap: 10px; }
+    .sb-stsub { flex-direction: column; align-items: stretch; gap: 6px; }
+    .sb-sub-tg { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 700; cursor: pointer; }
+    .sb-cap-row { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--text-secondary); }
+    .sb-cap-in { flex: 1; min-width: 0; background: var(--card-2); border: 1px solid var(--line); border-radius: 8px; padding: 4px 8px; color: inherit; font-size: 12px; }
     .sb-cd-ta { width: 100%; box-sizing: border-box; resize: vertical; background: var(--card-2); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; color: var(--text-primary); font: 13px/1.5 inherit; }
     .sb-cd-ta:focus { outline: none; border-color: var(--accent); }
     .sb-cd-f { display: flex; gap: 6px; flex-wrap: wrap; }
@@ -3385,7 +3405,9 @@
         {
             var output = PromptFlowStudio.Services.Render.FFmpegVideoStitchService.BuildFullOutputPath(Media.MediaRoot, _project.Title);
             cuts = PromptFlowStudio.ViewModels.StoryboardViewModel.ApplyStitchOrder(cuts, Vm.BuildStitchOrder());   // 🔀 전송 후 ◀/▶ 재배치 반영(재렌더 없음)
-            var r = await Stitcher.StitchCutsAsync(cuts, output, ScriptTts, Subtitles, Vm.BuildStitchBgm(), cts.Token);   // 대본 TTS AAC 믹싱 + 🎵 BGM 페이드 믹싱 + {project}_full.srt
+            var burnSubs = Vm.AutoSubtitles;
+            if (burnSubs) cuts = Vm.ApplyStitchCaptions(cuts);   // 📝 덱 컷 캡션(현재 순서) 부착
+            var r = await Stitcher.StitchCutsAsync(cuts, output, ScriptTts, Subtitles, Vm.BuildStitchBgm(), burnSubs, cts.Token);   // 대본 TTS AAC 믹싱 + 🎵 BGM 페이드 믹싱 + 📝 자막 번인 + {project}_full.srt
             _stitchMessage = r.Message;
             if (r.Ok && !r.IsVirtual && r.OutputPath is not null) _project.FinalVideoPath = r.OutputPath;
             ShowToast(r.Ok ? "🎬 " + r.Message : "합본 실패 — " + r.Message);

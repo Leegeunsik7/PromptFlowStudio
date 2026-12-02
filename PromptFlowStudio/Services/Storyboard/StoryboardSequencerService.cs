@@ -43,6 +43,9 @@ public sealed class StoryboardCut : INotifyPropertyChanged
     public string? SubjectIdentity { get => _subjectIdentity; set => Set(ref _subjectIdentity, value); }
     /// <summary>컷 대본(나레이션/대사) — 프로젝트 씬 VoiceText 와 동기화.</summary>
     public string Script { get => _script; set => Set(ref _script, value ?? ""); }
+    private string _caption = "";
+    /// <summary>📝 자동 자막 캡션 덮어쓰기(빈 값 = 대본 → 프롬프트 요약 폴백) — 합본 시에만 사용, 렌더 프롬프트 무관.</summary>
+    public string Caption { get => _caption; set => Set(ref _caption, value ?? ""); }
 
     private void Set<T>(ref T field, T value, [CallerMemberName] string? name = null)
     {
