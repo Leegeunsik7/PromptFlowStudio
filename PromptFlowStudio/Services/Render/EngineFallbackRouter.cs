@@ -215,6 +215,26 @@ public sealed class EngineFallbackRouter
         lock (_gate) { RollUsageLocked(); return !IsCappedLocked(); }
     }
 
+    /// <summary>
+    /// 오늘 남은 유료 호출 수 — 무제한(상한 0) · 강제 OFF 면 null. 상한 초과 카운트는 0 으로 바닥 처리.
+    /// 멀티 컷 유료 시리즈 전송 전 사전 경고용(예약 없음).
+    /// </summary>
+    public int? RemainingPaidCalls
+    {
+        get
+        {
+            bool rolled;
+            int? left;
+            lock (_gate)
+            {
+                rolled = RollUsageLocked();
+                left = _dailyLimit <= 0 || !_enforceCap ? null : Math.Max(0, _dailyLimit - _todayTotal);
+            }
+            if (rolled) Raise();
+            return left;
+        }
+    }
+
     /// <summary>오늘 카운터 수동 초기화(설정 화면).</summary>
     public void ResetTodayCounter()
     {

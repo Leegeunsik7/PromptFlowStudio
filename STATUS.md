@@ -1,20 +1,20 @@
-# STATUS (2026-12-02) — Phase 6 · Step 6.4 릴리스 버전 정렬 · 서명 전 패키지 검증 · 전체 회귀
+# STATUS (2026-12-02) — Phase 7 · Step 7.1 🎬 시리즈 자동 구성 · 🔗 연속 프레임 체이닝
 
 ## Phase 요약
-- P1–P5: Pluto 앵커·QC 자가치유 · 렌더 큐 복구 · 스타일 복제 · 멀티 엔진 우회 · 합본 BGM · 릴리스 회귀 클로저
-- P6.1 멀티 컷 자동 자막 / P6.2 🎭 캐릭터 뱅크 / P6.3 💰 일일 호출 상한 / P6.4 릴리스 클로저
+- P1–P5 Pluto·QC 자가치유·렌더 큐·엔진 우회·합본 BGM / P6 자막·🎭 캐릭터 뱅크·💰 호출 상한·16.4.0 릴리스 클로저
+- P7.1 시리즈 오토파일럿(캐릭터 뱅크 → 기승전결 3/4컷) + 마지막 프레임 체이닝
 
-## Step 6.4 변경
-- `PromptFlowStudio.csproj` Version/Assembly/File `16.4.0` — `build_titan_release.ps1 $AppVersion` 와 정렬
-- `verify_release.ps1 -PreSign`: `-ExpectedVersion`(미지정 시 csproj `<Version>`) · ProductVersion(`+sha` 제거) 불일치 FAIL
-- `ReleaseClosureAuditTests`: csproj ↔ 릴리스 스크립트 버전 · PreSign 버전 고정 회귀 잠금
-- `PlutoAdaptiveRankerTests`: 재적재 인스턴스에 고정 시계 공유 — 실시계 반감기 감쇠로 날짜 경과 후 실패하던 시한폭탄 수정
+## Step 7.1 변경
+- `SeriesAutopilotPlanner`(MultiCutContinuity.cs): 앵커+한 줄 전제(한/영) → 기·승·전·결(3컷=기·전·결) · 한/영 캡션 · 컷 원문 ≤480자(Apply 후 Wan 800자 내) · 결정적 · 제어문자 정리
+- `StoryboardViewModel`: `ApplySeriesAutopilot`(슬롯 시드 → 기존 MasterSeed → 결정적 시드) · `UndoSeriesAutopilot` · `ChainLastFrame` → `LastFrameChain` 메타
+- `RenderQueueService.ChainStoryboardCutAsync`: 스토리보드 그룹 완료 컷 마지막 프레임 → 다음 Queued 컷 I2V 참조(듀레이션 그룹 경로와 분리)
+- `/storyboard`: 전제 입력 · 3/4컷 · `🎬 시리즈 자동 구성`(작성 컷 있으면 2단 확인) · `🔗 연속 프레임 체이닝` · `↩ 되돌리기`
+- 자율 발견 보강: 💰 `RemainingPaidCalls` + 전송 시 남은 호출 < 컷 수 경고 · 🎯 지워진 앵커 이미지 T2V 전송(경고) · 기존 컷 덮어쓰기 확인/되돌리기
 
 ## 검증
 - Desktop/Tests Release `-m:2 -p:BuildInParallel=false -warnaserror` 0W/0E
-- 전체 xUnit 3청크(클래스 접두 A–L / M–P / Q–Z·ZzCrowdProbe, 상호 배타) 386 + 820 + 664 = 1870 = 목록 전체(중복 0)
-- 청크 2 의 1건(Pluto 시한폭탄) 수정 후 해당 클래스 재실행 PASS → 전량 통과
-- 리포 로컬 퍼블리시(win-x64) + `verify_release.ps1 -PreSign` exit 0 · ProductVersion 16.4.0 일치
+- 지정 필터(MultiCutTransitionMode·WorkspaceCompact·RenderQueueResilience·TitanRelease) 252/252 PASS(신규 13건) · 인접 StoryboardSync 등 25/25
+- Pluto 9/6/2 · DI 등록 미변경(신규 서비스 없음) · 모바일 빌드/UI 육안 확인 미실행
 
 ## 다음
-- Phase 7 · Step 7.1 🎬 시리즈 자동 구성 + 🔗 연속 프레임 체이닝
+- 실 앱에서 체이닝 I2V 실렌더 확인 · 모바일 빌드

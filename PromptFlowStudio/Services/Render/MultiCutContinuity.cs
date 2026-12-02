@@ -263,6 +263,27 @@ public static class MultiCutContinuity
     }
 
     /// <summary>
+    /// 🔗 스토리보드 체인 대상 판정 — 합본 그룹 메타(<see cref="FFmpegVideoStitchService.MetaGroup"/>)가 있고 듀레이션 그룹(StitchGroupId) 이 아니며
+    /// 전환이 <see cref="CutTransitionMode.LastFrameChain"/> 인 컷. 듀레이션 그룹은 기존 <c>ChainDurationCutAsync</c> 경로가 담당(중복 주입 방지).
+    /// </summary>
+    public static bool ShouldChainStoryboardCut(BatchRenderJob? job)
+        => job is { CutIndex: not null } && job.StitchGroupId is not { Length: > 0 }
+           && MultiDurationPlanner.MetaOf(job, FFmpegVideoStitchService.MetaGroup) is { Length: > 0 }
+           && MultiDurationPlanner.TransitionOf(job) == CutTransitionMode.LastFrameChain;
+
+    /// <summary>같은 합본 그룹에서 CutIndex 가 바로 다음인 작업(없으면 null).</summary>
+    public static BatchRenderJob? FindNextGroupCut(IReadOnlyList<BatchRenderJob>? jobs, BatchRenderJob? done)
+    {
+        if (jobs is null || done?.CutIndex is not int c || MultiDurationPlanner.MetaOf(done, FFmpegVideoStitchService.MetaGroup) is not { Length: > 0 } g) return null;
+        for (var i = 0; i < jobs.Count; i++)
+        {
+            var j = jobs[i];
+            if (j.CutIndex == c + 1 && !ReferenceEquals(j, done) && InGroup(j, g)) return j;
+        }
+        return null;
+    }
+
+    /// <summary>
     /// 그룹 컷 상태 지문(무할당) — 컷 상태/재생성 횟수가 바뀔 때만 값이 바뀜. 진행률 틱에는 불변 → UI 렌더 폭주 방지.
     /// </summary>
     public static int StatusSignature(IReadOnlyList<BatchRenderJob>? jobs, string? groupId)
@@ -578,5 +599,114 @@ public static class MultiCutSubtitles
             lines[^1] = last.TrimEnd(' ', ',', '.') + "…";
         }
         return string.Join('\n', lines);
+    }
+}
+
+/// <summary>시리즈 서사 비트 — 기(Setup) → 승(Escalation) → 전(Climax) → 결(Resolution). 3컷은 승을 생략.</summary>
+public enum SeriesBeat : byte { Setup, Escalation, Climax, Resolution }
+
+/// <summary>시리즈 컷 1건 계획 — 렌더 원문(앵커 선두) · 한/영 시청자 캡션 · 합성 캡션(한 줄 KO + 한 줄 EN).</summary>
+public readonly record struct SeriesCutPlan(int CutIndex, SeriesBeat Beat, string Prompt, string CaptionKo, string CaptionEn, string Caption);
+
+/// <summary>시리즈 자동 구성 결과 — 실패 시 <see cref="Cuts"/> 는 빈 배열.</summary>
+public readonly record struct SeriesPlan(bool Ok, string Message, string Anchor, string Premise, bool PremiseIsKorean, SeriesCutPlan[] Cuts);
+
+/// <summary>
+/// 🎬 시리즈 자동 구성 — 캐릭터 뱅크 슬롯(또는 직접 입력 앵커) + 한 줄 전제(한/영) + 3·4컷 → 기승전결 순차 컷.
+/// 결정적(같은 입력 = 같은 출력) · 오프라인 · 순수 BCL · throw 없음. 컷 원문은 앵커를 선두에 두고 <see cref="MaxCutPromptChars"/> 이내 —
+/// <see cref="MultiCutContinuity.Apply"/> 의 샷 리듬 · 의상/장소 앵커 절을 붙여도 Wan 800자 상한 안에 머문다. 샷 스케일은 넣지 않는다(리듬은 Apply 몫).
+/// </summary>
+public static class SeriesAutopilotPlanner
+{
+    public const int MinCuts = 3, MaxCuts = 4;
+    /// <summary>전제 최대 길이(문자) — 초과분은 어절 경계에서 절단.</summary>
+    public const int MaxPremiseLength = 160;
+    /// <summary>컷 원문에 들어가는 앵커 최대 길이(문자).</summary>
+    public const int MaxAnchorChars = 200;
+    /// <summary>컷 원문 상한 — Wan 800자에서 연속성 앵커 절(최대 3×(접두+80)) · 샷 리듬 자리를 뺀 값.</summary>
+    public const int MaxCutPromptChars = 480;
+    /// <summary>Wan 프롬프트 하드 상한.</summary>
+    public const int WanPromptLimit = 800;
+    /// <summary>캡션 안 전제 인용 최대 길이.</summary>
+    public const int MaxCaptionPremiseChars = 40;
+
+    private static readonly SeriesBeat[] FourBeats = { SeriesBeat.Setup, SeriesBeat.Escalation, SeriesBeat.Climax, SeriesBeat.Resolution };
+    private static readonly SeriesBeat[] ThreeBeats = { SeriesBeat.Setup, SeriesBeat.Climax, SeriesBeat.Resolution };
+
+    /// <summary>컷 수에 맞는 비트 배열(3 → 기·전·결, 4 → 기·승·전·결). 범위 밖은 클램프.</summary>
+    public static SeriesBeat[] BeatsFor(int cutCount) => NormalizeCutCount(cutCount) == MinCuts ? ThreeBeats : FourBeats;
+
+    /// <summary>3 미만 → 3, 4 초과 → 4.</summary>
+    public static int NormalizeCutCount(int cutCount) => cutCount <= MinCuts ? MinCuts : MaxCuts;
+
+    /// <summary>한글 음절/자모 포함 여부.</summary>
+    public static bool ContainsHangul(string? s)
+    {
+        if (string.IsNullOrEmpty(s)) return false;
+        foreach (var ch in s)
+            if (ch is >= '가' and <= '힣' or >= 'ㄱ' and <= 'ㆎ') return true;
+        return false;
+    }
+
+    /// <summary>
+    /// 계획 생성. 앵커 또는 전제가 비면 실패(Ok=false · 상태 불변용 메시지). 컷 수는 3/4 로 클램프.
+    /// </summary>
+    public static SeriesPlan Plan(string? anchor, string? premise, int cutCount)
+    {
+        var a = Clip(PromptFlowStudio.Services.Prompt.CharacterSeedVaultService.Sanitize(anchor, MaxAnchorChars * 2).Trim().TrimEnd(',', '.', ' '), MaxAnchorChars);
+        var p = Clip(PromptFlowStudio.Services.Prompt.CharacterSeedVaultService.Sanitize(premise, MaxPremiseLength * 2).Trim().TrimEnd(',', '.', ' '), MaxPremiseLength);
+        if (a.Length == 0) return new SeriesPlan(false, "캐릭터 앵커가 비어 있습니다 — 🎭 캐릭터 뱅크 슬롯을 고르거나 앵커를 입력하세요.", "", p, false, Array.Empty<SeriesCutPlan>());
+        if (p.Length == 0) return new SeriesPlan(false, "시리즈 전제(한 줄 줄거리)를 입력하세요.", a, "", false, Array.Empty<SeriesCutPlan>());
+
+        var ko = ContainsHangul(p);
+        var beats = BeatsFor(cutCount);
+        var cuts = new SeriesCutPlan[beats.Length];
+        var quoted = Clip(p, MaxCaptionPremiseChars);
+        for (var i = 0; i < beats.Length; i++)
+        {
+            var b = beats[i];
+            var body = a + ", " + p + ", " + BeatDirection(b);
+            var prompt = Clip(body, MaxCutPromptChars);
+            var capKo = CaptionKo(b, quoted, ko);
+            var capEn = CaptionEn(b, quoted, ko);
+            var cap = MultiCutSubtitles.ClampCaption(capKo + "\n" + capEn) ?? capKo;
+            cuts[i] = new SeriesCutPlan(i + 1, b, prompt, capKo, capEn, cap);
+        }
+        return new SeriesPlan(true, beats.Length.ToString(CultureInfo.InvariantCulture) + "컷 시리즈 구성", a, p, ko, cuts);
+    }
+
+    /// <summary>비트별 연출 지시(영문 — 렌더 엔진 친화). 샷 스케일 단어는 의도적으로 제외.</summary>
+    public static string BeatDirection(SeriesBeat beat) => beat switch
+    {
+        SeriesBeat.Setup => "opening scene introducing the character in a calm everyday moment, curious expression, soft natural light",
+        SeriesBeat.Escalation => "an unexpected challenge appears and tension rises, the character reacts with growing determination, dynamic movement",
+        SeriesBeat.Climax => "the decisive peak moment of the story, emotional turning point, intense expression, dramatic lighting",
+        _ => "warm resolution after the challenge, the character smiles in relief, peaceful mood, golden hour light",
+    };
+
+    private static string CaptionKo(SeriesBeat beat, string premise, bool premiseKo) => beat switch
+    {
+        SeriesBeat.Setup => premiseKo ? premise : "이야기가 시작된다",
+        SeriesBeat.Escalation => "그런데, 예상치 못한 위기가 찾아온다",
+        SeriesBeat.Climax => "모든 것을 건 결정적인 순간",
+        _ => "그리고 마침내, 따뜻한 결말",
+    };
+
+    private static string CaptionEn(SeriesBeat beat, string premise, bool premiseKo) => beat switch
+    {
+        SeriesBeat.Setup => premiseKo ? "It all begins here" : premise,
+        SeriesBeat.Escalation => "But then, trouble arrives",
+        SeriesBeat.Climax => "The moment that changes everything",
+        _ => "And finally, a warm ending",
+    };
+
+    /// <summary>어절 경계 절단(경계 없으면 글자 절단) — 끝 구두점 정리.</summary>
+    public static string Clip(string? s, int max)
+    {
+        if (string.IsNullOrEmpty(s)) return "";
+        if (s.Length <= max) return s;
+        var cut = s.LastIndexOf(' ', max);
+        var t = cut > max / 2 ? s[..cut] : s[..max];
+        return t.TrimEnd(' ', ',', '.', ';');
     }
 }

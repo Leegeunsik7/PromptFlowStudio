@@ -41,6 +41,7 @@
 @inject PromptFlowStudio.Services.Ui.StoryboardToShortsFactoryBridge ShotBridge
 @inject PromptFlowStudio.ViewModels.StoryboardViewModel Vm
 @inject PromptFlowStudio.Services.Prompt.CharacterSeedVaultService Vault
+@inject IServiceProvider SbServices
 @inject PromptFlowStudio.Services.Gallery.GalleryMediaService GalleryMedia
 @inject PromptFlowStudio.Services.Render.IRenderQueueService RenderQueue
 @inject PromptFlowStudio.Services.Render.FFmpegVideoStitchService Stitcher
@@ -109,6 +110,22 @@
             <input class="sb-ms-feat" @bind="Vm.SubjectIdentity" @bind:after="FlushSubjectAnchor" maxlength="@(PromptFlowStudio.Services.Prompt.CharacterSeedVaultService.MaxAnchorLength)"
                    placeholder="주인공·의상·장소 앵커 (전 컷 공유) — 예) toddler girl, yellow raincoat, red boots, rainy park" disabled="@(Jobs.IsRunning || Jobs.IsMerging)" />
             @if (Vm.AppliedCharacterSlot is { } sbApplied) { <span class="sb-style-chip">🎭 @(sbApplied)@(Vm.MasterSeed is long sbSeed ? " · 🎲" + sbSeed.ToString(System.Globalization.CultureInfo.InvariantCulture) : "")</span> }
+        </div>
+
+        @* 🎬 시리즈 자동 구성 — 캐릭터 앵커 + 한 줄 전제 → 기승전결 3/4컷(원문 · 한/영 캡션 · 공유 앵커 · 고정 시드) · 🔗 연속 프레임 체이닝 *@
+        <div class="sb-style-clone" data-storyboard-series="@(Vm.CanUndoSeries ? "applied" : "idle")">
+            <input class="sb-ms-feat" @bind="Vm.SeriesPremise" maxlength="@(PromptFlowStudio.Services.Render.SeriesAutopilotPlanner.MaxPremiseLength)"
+                   placeholder="시리즈 전제 한 줄 — 예) 비 오는 날 잃어버린 강아지를 찾아 나선 꼬마" disabled="@(Jobs.IsRunning || Jobs.IsMerging)" />
+            <select class="sb-ms-sel" @bind="Vm.SeriesCutCount" disabled="@(Jobs.IsRunning || Jobs.IsMerging)" title="시리즈 컷 수 — 3컷(기·전·결) / 4컷(기·승·전·결)">
+                <option value="3">3컷</option>
+                <option value="4">4컷</option>
+            </select>
+            <button class="sb-tbtn" data-storyboard-series-apply="@(_seriesArmed ? "armed" : "ready")" @onclick="ApplySeries" disabled="@(Jobs.IsRunning || Jobs.IsMerging)"
+                    title="선택한 🎭 캐릭터(없으면 공유 앵커) + 전제로 전 컷 원문 · 한/영 캡션 · 공유 앵커 · 고정 시드를 1클릭 구성 — 기존 컷은 ↩ 되돌리기로 복구">@(_seriesArmed ? "⚠ 기존 컷 덮어쓰기 확인" : "🎬 시리즈 자동 구성")</button>
+            <label class="sb-cardtog" title="완료된 컷의 마지막 프레임을 추출해 다음 컷의 시작 이미지(I2V)로 주입 — 컷 간 동작·구도 연속성(렌더 큐 순차 처리)" data-storyboard-chain="@(Vm.ChainLastFrame ? "on" : "off")">
+                <input type="checkbox" @bind="Vm.ChainLastFrame" disabled="@(Jobs.IsRunning || Jobs.IsMerging)" /> 🔗 연속 프레임 체이닝
+            </label>
+            @if (Vm.CanUndoSeries) { <button class="sb-tbtn" @onclick="UndoSeries" disabled="@(Jobs.IsRunning || Jobs.IsMerging)" title="시리즈 자동 구성 전 컷 · 시드 · 앵커로 복원">↩ 되돌리기</button> }
         </div>
 
         <div class="sb-milestone" aria-label="아기 성장 다이어리 4컷 프리셋">
@@ -3195,11 +3212,16 @@
     {
         try
         {
-            var n = Vm.DispatchToRenderQueue(RenderQueue, _project.ExportResolution);
+            // 🎯 지워진 앵커 이미지 → T2V 로 전송(I2V 업로드 실패로 전 컷 막힘 방지) · 💰 남은 유료 호출 < 컷 수면 사전 경고(전송은 진행)
+            var missingRef = Vm.MissingAnchorImagePath();
+            var budget = SbServices.GetService(typeof(PromptFlowStudio.Services.Render.EngineFallbackRouter)) is PromptFlowStudio.Services.Render.EngineFallbackRouter router
+                ? PromptFlowStudio.ViewModels.StoryboardViewModel.BudgetShortfallWarning(router.RemainingPaidCalls, Vm.Cuts.Count) : null;
+            var n = Vm.DispatchToRenderQueue(RenderQueue, _project.ExportResolution, dropMissingReference: true);
             if (n > 0) { _cutEdits.Clear(); _masterPath = null; }   // 새 그룹 — 이전 그룹 컷 수정 초안·마스터는 무관(낡은 마스터 재생/내보내기 방지)
             _stitchMessage = null;
             RefreshStitchProgress();
-            ShowToast(n > 0 ? "📥 " + n.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷 렌더 큐 적재 — 1번 컷 피사체 앵커 공통 적용" : "렌더 큐 적재 실패(중복 또는 빈 덱)");
+            var extra = (missingRef is null ? "" : " · ⚠ 앵커 이미지 파일 없음(텍스트 앵커로 전송)") + (Vm.ChainLastFrame && n > 1 ? " · 🔗 연속 프레임 체이닝" : "") + (budget is null ? "" : " · " + budget);
+            ShowToast(n > 0 ? "📥 " + n.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷 렌더 큐 적재 — 1번 컷 피사체 앵커 공통 적용" + extra : "렌더 큐 적재 실패(중복 또는 빈 덱)");
         }
         catch (Exception ex) { Program.Log("Storyboard.DispatchDeck", ex); ShowToast("렌더 큐 적재 실패"); }
     }
@@ -3492,6 +3514,7 @@
             if (ReferenceEquals(Vm.Project, _project)) Vm.PullFromProject();
             var app = PromptFlowStudio.Services.Prompt.CharacterSeedVaultService.Resolve(slot);
             if (!Vm.ApplyCharacterSlot(app)) { ShowToast("슬롯 앵커가 비어 있습니다"); return; }
+            _seriesSlotId = slot.Id;   // 🎬 시리즈 자동 구성의 캐릭터 원천
             var imgNote = app.ReferenceMissing ? " · ⚠ 참조 이미지 없음(텍스트 앵커만)" : "";
             if (app.ReferenceImagePath is { } vaultRef && !Anchor.HasAnchor(_project)
                 && PromptFlowStudio.Services.Prompt.CharacterSeedVaultService.StageWorkingCopy(vaultRef, System.IO.Path.Combine(Media.MediaRoot, "_uploads", "anchor")) is { } staged)
@@ -3510,6 +3533,54 @@
     {
         try { if (ReferenceEquals(Vm.Project, _project)) Vm.FlushToProject(); }
         catch (Exception ex) { Program.Log("Storyboard.SubjectAnchor", ex); }
+    }
+
+    // 🎬 시리즈 자동 구성 — 마지막으로 적용한 캐릭터 슬롯(없거나 삭제됐으면 공유 앵커 입력값) · 기존 컷 덮어쓰기 2단 확인
+    private Guid? _seriesSlotId;
+    private bool _seriesArmed;
+
+    private void ApplySeries()
+    {
+        if (Jobs.IsRunning || Jobs.IsMerging) { ShowToast("생성/병합 중에는 사용할 수 없습니다."); return; }
+        try
+        {
+            if (ReferenceEquals(Vm.Project, _project)) Vm.PullFromProject();
+            var overwrite = Vm.SeriesOverwriteCount;
+            if (overwrite > 0 && !_seriesArmed)
+            {
+                _seriesArmed = true;   // 1차 클릭 = 경고만(덱 불변) — 다시 누르면 적용, ↩ 로 복구 가능
+                ShowToast("⚠ 작성된 컷 " + overwrite.ToString(System.Globalization.CultureInfo.InvariantCulture) + "개가 교체됩니다 — 한 번 더 누르면 적용(↩ 되돌리기 가능)");
+                return;
+            }
+            _seriesArmed = false;
+            PromptFlowStudio.Services.Prompt.CharacterSlotApplication? app = null;
+            if (_seriesSlotId is Guid sid && Vault.Find(sid) is { } slot) app = PromptFlowStudio.Services.Prompt.CharacterSeedVaultService.Resolve(slot);
+            var plan = Vm.ApplySeriesAutopilot(app, Vm.SubjectIdentity, Vm.SeriesPremise, Vm.SeriesCutCount);
+            if (!plan.Ok) { ShowToast(plan.Message); return; }
+            var note = app is { ReferenceMissing: true } ? " · ⚠ 캐릭터 참조 이미지 없음(텍스트 앵커만)" : "";
+            if (app is { ReferenceImagePath: { } vaultRef } && !Anchor.HasAnchor(_project)
+                && PromptFlowStudio.Services.Prompt.CharacterSeedVaultService.StageWorkingCopy(vaultRef, System.IO.Path.Combine(Media.MediaRoot, "_uploads", "anchor")) is { } staged)
+            {
+                _project.AnchorImagePath = staged;
+                _anchorThumb = Anchor.ThumbUrl(_project);
+                note = " · 🎯 첫 프레임 앵커 등록";
+            }
+            if (ReferenceEquals(Vm.Project, _project)) Vm.FlushToProject();
+            ShowToast("🎬 " + plan.Message + (app is { } a ? " · 🎭 " + a.Name : "") + (Vm.MasterSeed is long ms ? " · 🎲 " + ms.ToString(System.Globalization.CultureInfo.InvariantCulture) : "") + note);
+        }
+        catch (Exception ex) { Program.Log("Storyboard.SeriesAutopilot", ex); ShowToast("시리즈 자동 구성 실패"); }
+    }
+
+    private void UndoSeries()
+    {
+        if (Jobs.IsRunning || Jobs.IsMerging) return;
+        try
+        {
+            _seriesArmed = false;
+            if (Vm.UndoSeriesAutopilot() && ReferenceEquals(Vm.Project, _project)) Vm.FlushToProject();
+            ShowToast("↩ 시리즈 구성 전 덱으로 되돌렸습니다");
+        }
+        catch (Exception ex) { Program.Log("Storyboard.SeriesUndo", ex); ShowToast("되돌리기 실패"); }
     }
 
     private void ClearClonedStyle()

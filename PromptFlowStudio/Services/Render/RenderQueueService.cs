@@ -386,6 +386,7 @@ public sealed partial class RenderQueueService : IRenderQueueService
                 RecordEngineSuccess(job, DateTimeOffset.Now - startedAt);   // 🛡️ 엔진 성공률 · 평균 지연
                 WriteRenderMeta(job, startedAt);
                 await ChainDurationCutAsync(job, ct).ConfigureAwait(false);
+                await ChainStoryboardCutAsync(job, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -474,6 +475,34 @@ public sealed partial class RenderQueueService : IRenderQueueService
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception ex) { Program.Log("RenderQueue.DurationChain", ex); }
+    }
+
+    /// <summary>
+    /// 🔗 스토리보드 연속 프레임 체이닝 — <see cref="MultiCutContinuity.ShouldChainStoryboardCut"/> 컷이 완료되면 로컬 산출물의 마지막 프레임을 추출해
+    /// 같은 합본 그룹의 다음 컷(아직 Queued)의 <see cref="BatchRenderJob.ReferenceImagePath"/> 로 주입. 산출물 없음 · 추출 실패 · 다음 컷 이미 시작 = 무동작
+    /// (다음 컷은 공유 앵커 이미지/T2V 로 진행). 예외 격리.
+    /// </summary>
+    internal async Task ChainStoryboardCutAsync(BatchRenderJob job, CancellationToken ct)
+    {
+        var stitcher = _stitcher;
+        if (stitcher is null || !MultiCutContinuity.ShouldChainStoryboardCut(job)) return;
+        try
+        {
+            var output = FFmpegVideoStitchService.LocalOutputOf(job);
+            var next = MultiCutContinuity.FindNextGroupCut(Snapshot(), job);
+            if (output is null || next is null || next.Status != BatchJobStatus.Queued) return;
+            var png = MultiDurationPlanner.LastFramePathFor(output);
+            if (!await stitcher.ExtractLastFrameAsync(output, png, ct).ConfigureAwait(false)) return;
+            lock (_gate)
+            {
+                if (next.Status != BatchJobStatus.Queued) return;
+                next.ReferenceImagePath = png;
+                next.Metadata = MultiDurationPlanner.WithMeta(next.Metadata, MultiDurationPlanner.MetaAnchorFrame, png);
+            }
+            Raise();
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex) { Program.Log("RenderQueue.StoryboardChain", ex); }
     }
 
     /// <summary>디스패치 직전 VRAM 점검 — 대기 작업이 있고 사용률 ≥ 임계면 큐 일시정지(Paused · VRAM Warning). 프로브 예외는 격리(통과).</summary>

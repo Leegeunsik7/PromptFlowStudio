@@ -140,6 +140,147 @@ public sealed class StoryboardViewModel : INotifyPropertyChanged, IDisposable
         return true;
     }
 
+    // ── 🎬 시리즈 자동 구성(캐릭터 뱅크 → 기승전결 3/4컷) · 🔗 연속 프레임 체이닝 ──
+
+    private bool _chainLastFrame;
+    /// <summary>
+    /// 🔗 연속 프레임 체이닝 — ON 이면 전송 컷에 <see cref="CutTransitionMode.LastFrameChain"/> 을 기록해 렌더 큐가 완료 컷의 마지막 프레임을
+    /// 다음 컷 I2V 시작 이미지로 주입한다(기본 OFF = 독립 하드 컷). 2컷 이상일 때만 적용.
+    /// </summary>
+    public bool ChainLastFrame { get => _chainLastFrame; set { if (_chainLastFrame == value) return; _chainLastFrame = value; OnPropertyChanged(nameof(ChainLastFrame)); } }
+
+    /// <summary>시리즈 전제(한 줄) — UI 바인딩용 · 계획 시 정규화.</summary>
+    public string SeriesPremise { get; set; } = "";
+
+    private int _seriesCutCount = SeriesAutopilotPlanner.MaxCuts;
+    /// <summary>시리즈 컷 수(3 · 4 클램프).</summary>
+    public int SeriesCutCount { get => _seriesCutCount; set { var v = SeriesAutopilotPlanner.NormalizeCutCount(value); if (v == _seriesCutCount) return; _seriesCutCount = v; OnPropertyChanged(nameof(SeriesCutCount)); } }
+
+    /// <summary>시리즈 적용이 덮어쓸 사용자 컷 수(원문 공백 아닌 컷) — 0 이면 확인 없이 적용.</summary>
+    public int SeriesOverwriteCount
+    {
+        get
+        {
+            var n = 0;
+            for (var i = 0; i < Cuts.Count; i++) if (!string.IsNullOrWhiteSpace(Cuts[i].RawPrompt)) n++;
+            return n;
+        }
+    }
+
+    private sealed record SeriesUndoState(StoryboardCut[] Cuts, long? MasterSeed, string? SubjectIdentity, string? AppliedSlot, bool Chain);
+    private SeriesUndoState? _seriesUndo;
+
+    /// <summary>직전 시리즈 자동 구성으로 교체된 덱을 되돌릴 수 있는지.</summary>
+    public bool CanUndoSeries => _seriesUndo is not null;
+
+    /// <summary>
+    /// 🎬 시리즈 자동 구성 1클릭 — 앵커(슬롯 → 직접 입력 → 현재 공유 앵커 순) + 전제로 기승전결 컷 전 덱 교체:
+    /// 원문 · 한/영 캡션 · 공유 앵커 · 고정 시드(슬롯 시드 → 기존 MasterSeed → 앵커+전제 결정적 시드). 기존 덱은 되돌리기용으로 보관.
+    /// 계획 실패면 상태 불변 · Ok=false.
+    /// </summary>
+    public SeriesPlan ApplySeriesAutopilot(PromptFlowStudio.Services.Prompt.CharacterSlotApplication? slot, string? customAnchor, string? premise, int cutCount)
+    {
+        var anchor = slot is { } s && !string.IsNullOrWhiteSpace(s.Anchor) ? s.Anchor
+                   : !string.IsNullOrWhiteSpace(customAnchor) ? customAnchor
+                   : _subjectIdentity;
+        var plan = SeriesAutopilotPlanner.Plan(anchor, premise, cutCount);
+        if (!plan.Ok) return plan;
+
+        var undo = new StoryboardCut[Cuts.Count];
+        Cuts.CopyTo(undo, 0);
+        _seriesUndo = new SeriesUndoState(undo, _masterSeed, _subjectIdentity, AppliedCharacterSlot, _chainLastFrame);
+
+        var master = slot is { Seed: int ps } && ps > 0 ? ps
+                   : _masterSeed is > 0 ? _masterSeed.Value
+                   : StableSeed(plan.Anchor + "|" + plan.Premise);
+        var list = new List<StoryboardCut>(plan.Cuts.Length);
+        for (var i = 0; i < plan.Cuts.Length; i++)
+        {
+            var p = plan.Cuts[i];
+            list.Add(new StoryboardCut
+            {
+                CutIndex = p.CutIndex,
+                RawPrompt = p.Prompt,
+                Caption = p.Caption,
+                DurationSec = StoryboardCut.DefaultDurationSec,
+                CameraMotion = StoryboardSequencerService.PickCameraMotion(i, plan.Cuts.Length),
+            });
+        }
+        _sequencer.PropagateConsistency(list, master, plan.Anchor);
+
+        _suppress = true;
+        try
+        {
+            Cuts.Clear();
+            foreach (var c in list) Cuts.Add(c);
+        }
+        finally { _suppress = false; }
+        _masterSeed = master;
+        _subjectIdentity = plan.Anchor;
+        SeriesPremise = plan.Premise;
+        _seriesCutCount = plan.Cuts.Length;
+        if (slot is { } applied) AppliedCharacterSlot = applied.Name;
+        OnPropertyChanged(nameof(MasterSeed));
+        OnPropertyChanged(nameof(SubjectIdentity));
+        OnPropertyChanged(nameof(SeriesCutCount));
+        OnPropertyChanged(nameof(AppliedCharacterSlot));
+        OnPropertyChanged(nameof(CanUndoSeries));
+        AfterStructureChanged();
+        return plan;
+    }
+
+    /// <summary>↩ 시리즈 자동 구성 되돌리기 — 교체 전 컷 인스턴스 · 시드 · 앵커 · 체이닝 상태 복원(1회). 이력 없으면 false.</summary>
+    public bool UndoSeriesAutopilot()
+    {
+        if (_seriesUndo is not { } u) return false;
+        _seriesUndo = null;
+        _suppress = true;
+        try
+        {
+            Cuts.Clear();
+            foreach (var c in u.Cuts) Cuts.Add(c);
+        }
+        finally { _suppress = false; }
+        _masterSeed = u.MasterSeed;
+        _subjectIdentity = u.SubjectIdentity;
+        AppliedCharacterSlot = u.AppliedSlot;
+        _chainLastFrame = u.Chain;
+        OnPropertyChanged(nameof(MasterSeed));
+        OnPropertyChanged(nameof(SubjectIdentity));
+        OnPropertyChanged(nameof(AppliedCharacterSlot));
+        OnPropertyChanged(nameof(ChainLastFrame));
+        OnPropertyChanged(nameof(CanUndoSeries));
+        AfterStructureChanged();
+        return true;
+    }
+
+    /// <summary>
+    /// 💰 유료 시리즈 사전 점검 — 남은 오늘 유료 호출(null = 무제한/강제 OFF/비유료)이 렌더할 컷 수보다 적으면 경고 문구, 충분하면 null.
+    /// 순수 함수(테스트 고정).
+    /// </summary>
+    public static string? BudgetShortfallWarning(int? remainingPaidCalls, int cutCount)
+    {
+        if (remainingPaidCalls is not int r || cutCount <= 0 || r >= cutCount) return null;
+        var left = Math.Max(0, r);
+        return "💰 오늘 남은 유료 호출 " + left.ToString(System.Globalization.CultureInfo.InvariantCulture) + "회 < 컷 "
+             + cutCount.ToString(System.Globalization.CultureInfo.InvariantCulture) + "개 — 일부 컷이 상한에 막혀 실패할 수 있습니다(재시도 · QC 재생성 시 추가 소모).";
+    }
+
+    /// <summary>
+    /// 🎯 참조 이미지 실존 점검 — 프로젝트 앵커 이미지 경로가 지정됐지만 파일이 없으면 그 경로(전송 시 I2V 실패 방지용 경고/제거 대상), 아니면 null.
+    /// </summary>
+    public string? MissingAnchorImagePath()
+    {
+        var p = _project?.AnchorImagePath;
+        return string.IsNullOrWhiteSpace(p) || SafeExists(p) ? null : p;
+    }
+
+    private static bool SafeExists(string path)
+    {
+        try { return System.IO.File.Exists(path); }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { return false; }
+    }
+
     /// <summary>
     /// 작업실 단일 콘셉트 → 4컷(기승전결) 확장 — 1번 컷에 원문 주입, 시드는 MasterSeed 로 고정 후 컷별 +1 전개.
     /// 시드 미지정/0 은 콘셉트 기반 결정적 시드로 대체(0 으로 뭉개짐 방지). 빈 콘셉트면 false(상태 불변).
@@ -326,6 +467,7 @@ public sealed class StoryboardViewModel : INotifyPropertyChanged, IDisposable
         try { guidance = _memory?.GetLearnedGuidanceForPrompt(first.RawPrompt); }
         catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("Storyboard.LearnedAnchor", ex); }
 
+        var chain = _chainLastFrame && Cuts.Count > 1;   // 🔗 체이닝 — 큐가 완료 컷 마지막 프레임을 다음 컷 시작 이미지로 주입
         var jobs = new BatchRenderJob[Cuts.Count];
         var start = 0f;
         for (var i = 0; i < jobs.Length; i++)
@@ -346,7 +488,7 @@ public sealed class StoryboardViewModel : INotifyPropertyChanged, IDisposable
                 TransitionFx = cut.TransitionType.ToString(),
                 SubjectAnchor = anchor,
                 ReferenceImagePath = refImage,
-                Metadata = MultiCutContinuity.WithCutPrompt(MultiCutContinuity.WithHardCut(null), cut.RawPrompt,
+                Metadata = MultiCutContinuity.WithCutPrompt(chain ? MultiDurationPlanner.WithTransition(null, CutTransitionMode.LastFrameChain) : MultiCutContinuity.WithHardCut(null), cut.RawPrompt,
                     MultiCutContinuity.EncodeAnchors(shared, i + 1, guidance, Cuts.Count)),   // 독립 T2V + 하드 컷 기본 · ✏️ 인라인 수정용 원문/앵커
             };
             start += jobs[i].DurationSec;
@@ -366,11 +508,15 @@ public sealed class StoryboardViewModel : INotifyPropertyChanged, IDisposable
     /// 스토리보드 씬 생성 단일 경로 — 전 컷을 렌더 큐에 일괄 적재(피사체 앵커 · MasterSeed+Index · 큐 VRAM 가드).
     /// 전송마다 새 합본 그룹 키를 부여 · 컷 대본은 메타(<see cref="FFmpegVideoStitchService.MetaScript"/>)로 동봉. 실제 적재 건수 반환.
     /// </summary>
-    public int DispatchToRenderQueue(IRenderQueueService queue, string resolution = RenderCostEstimatorService.DefaultResolution)
+    /// <param name="dropMissingReference">true 면 실존하지 않는 참조 이미지 경로를 제거(T2V 로 전송) — I2V 업로드 실패로 전 컷이 막히는 것 방지.</param>
+    public int DispatchToRenderQueue(IRenderQueueService queue, string resolution = RenderCostEstimatorService.DefaultResolution, bool dropMissingReference = false)
     {
         ArgumentNullException.ThrowIfNull(queue);
         var jobs = BuildRenderJobs(resolution);
         if (jobs.Length == 0) return 0;
+        if (dropMissingReference)
+            for (var i = 0; i < jobs.Length; i++)
+                if (jobs[i].ReferenceImagePath is { Length: > 0 } rp && !SafeExists(rp)) jobs[i].ReferenceImagePath = null;
         var group = FFmpegVideoStitchService.NewGroupId();
         for (var i = 0; i < jobs.Length; i++) jobs[i].Metadata = FFmpegVideoStitchService.WithGroup(jobs[i].Metadata, group, Cuts[i].Script);   // 대본 → 합본 TTS·SRT
         var added = queue.Enqueue(jobs);
