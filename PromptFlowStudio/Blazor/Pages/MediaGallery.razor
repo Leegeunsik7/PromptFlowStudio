@@ -17,6 +17,7 @@
 @inject PromptFlowStudio.Services.Export.StockSuiteExporter StockSuite
 @inject PromptFlowStudio.Services.Export.StockSuitePlaylistService Playlist
 @inject PromptFlowStudio.Services.Export.AssetBundleService Bundles
+@inject PromptFlowStudio.Services.Render.FFmpegVideoStitchService KitStitcher
 
 @* [PromptFlow Studio] 갤러리 — %LocalAppData%/PromptFlowStudio/Media 의 모든 MP4 를 그리드로 감상/관리/삭제. *@
 
@@ -304,8 +305,27 @@
                         {
                             <button class="gl-btn up" disabled="@si.IsLearned" data-gallery-learn="1" @onclick="() => LearnItem(si)" title="잘 나온 클립을 Pluto 성공 레시피로 학습 등록">@(si.IsLearned ? "🧠 학습 등록됨" : "👍 학습 등록")</button>
                         }
+                        @if (si.IsVideo && !si.IsSample)
+                        {
+                            <button class="gl-btn up" data-gallery-publish-kit="@(Vm.IsPublishKitBusy ? "busy" : "ready")" disabled="@Vm.IsPublishKitBusy" @onclick="() => BuildPublishKit(si)"
+                                    title="베스트 프레임 썸네일(.thumb.jpg) 추출 + 한/영 훅 제목 · 설명 · 해시태그(세로 = #Shorts/#Reels) 오프라인 생성 → .publish.txt 저장">@(Vm.IsPublishKitBusy ? "📣 생성 중…" : "📣 출판 키트(썸네일·해시태그)")</button>
+                        }
                         <button class="gl-btn bad" @onclick="() => DeleteArchive(si)">🗑 삭제</button>
                     </div>
+                    @if (Vm.PublishKit is { } kit && Vm.PublishKitItemId == si.ItemId)
+                    {
+                        <div class="ga-kit" data-gallery-publish-kit-panel="1">
+                            @if (kit.ThumbnailPath is { } kitThumb)
+                            {
+                                <img class="ga-kit-thumb" src="@(Media.ToPlaybackUrl(kitThumb) + "?v=" + _kitVersion.ToString(System.Globalization.CultureInfo.InvariantCulture))" alt="썸네일" />
+                            }
+                            <div class="ga-kit-row"><span>제목 KO</span><b>@kit.TitleKo</b><button class="gl-op" @onclick='() => CopyText(kit.TitleKo, "제목(KO)")' title="복사">📋</button></div>
+                            <div class="ga-kit-row"><span>Title EN</span><b>@kit.TitleEn</b><button class="gl-op" @onclick='() => CopyText(kit.TitleEn, "제목(EN)")' title="복사">📋</button></div>
+                            <div class="ga-kit-row"><span>설명</span><b class="ga-kit-desc">@kit.Description</b><button class="gl-op" @onclick='() => CopyText(kit.Description, "설명")' title="복사">📋</button></div>
+                            <div class="ga-kit-row"><span>태그</span><b>@kit.HashtagLine</b><button class="gl-op" @onclick='() => CopyText(kit.HashtagLine, "해시태그")' title="복사">📋</button></div>
+                            <button class="gl-btn up" @onclick='() => CopyText(kit.ToText(), "출판 키트 전체")'>📋 전체 복사</button>
+                        </div>
+                    }
                 }
                 else
                 {
@@ -664,6 +684,12 @@
     .ga-meta b { font: 700 12px var(--mono); color: var(--text-primary); }
     .ga-acts { display: flex; gap: 8px; flex-wrap: wrap; }
     .ga-msg { font: 600 11px var(--mono); color: var(--accent-2); }
+    .ga-kit { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid rgba(148,163,184,.25); border-radius: 8px; }
+    .ga-kit-thumb { width: 100%; max-height: 180px; object-fit: contain; border-radius: 6px; background: #000; }
+    .ga-kit-row { display: grid; grid-template-columns: 56px 1fr auto; gap: 6px; align-items: start; font-size: 12px; }
+    .ga-kit-row > span { opacity: .7; }
+    .ga-kit-row > b { font-weight: 600; word-break: break-word; }
+    .ga-kit-desc { white-space: pre-line; }
     .ga-none { font-size: 12px; color: var(--text-muted); padding: 14px; text-align: center; }
     .ga-chk { position: absolute; top: 6px; right: 6px; width: 16px; height: 16px; cursor: pointer; accent-color: var(--accent); z-index: 2; }
     .ga-tag { position: absolute; bottom: 6px; left: 6px; font: 800 9.5px var(--mono); color: #fff; border-radius: 6px; padding: 2px 6px; }
@@ -810,6 +836,19 @@
 
     // ── 👍 Pluto 학습 등록 · 🗑️ 중복/실패 파일 일괄 정리 ──
     private void LearnItem(GalleryItem g) => Vm.LearnFromItem(g, PlutoLearn);
+
+    // 📣 출판 키트 — 재생성 시 같은 .thumb.jpg 경로라 캐시 무효화 쿼리(v) 증가
+    private int _kitVersion;
+
+    private async Task BuildPublishKit(GalleryItem g)
+    {
+        try
+        {
+            if (await Vm.BuildPublishKitAsync(g, KitStitcher) is not null) _kitVersion++;
+        }
+        catch (Exception ex) { Program.Log("Gallery.PublishKitUi", ex); }
+        StateHasChanged();
+    }
 
     // 🧬 스타일 복제 — 시드 유지 여부(기본 랜덤 = 새 변주) · 카드/인스펙터/라이트박스 공용
     private bool _cloneKeepSeed;

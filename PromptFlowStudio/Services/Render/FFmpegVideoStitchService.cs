@@ -527,6 +527,102 @@ public sealed class FFmpegVideoStitchService
         }
     }
 
+    // ── 📣 출판 키트 — 베스트 프레임 썸네일 ──
+
+    /// <summary>썸네일 사이드카 접미(<c>{이름}.thumb.jpg</c>) — 갤러리 스캔에서 숨김 · 영상 삭제 시 동반 삭제.</summary>
+    public const string ThumbSuffix = ".thumb.jpg";
+    /// <summary>원자 기록용 임시 접미 — 실패/취소 시 삭제.</summary>
+    public const string PartSuffix = ".part";
+    /// <summary>thumbnail 필터 분석 프레임 수(≈ 30fps 에서 3초) — 짧은 클립은 EOF 에서 가용 프레임 중 선택.</summary>
+    public const int ThumbnailAnalysisFrames = 90;
+    /// <summary>썸네일 최대 긴 변(px) — 소셜 업로드 권장 범위 · 짝수 유지.</summary>
+    public const int ThumbnailMaxEdge = 1280;
+
+    /// <summary><c>{dir}\{이름}.thumb.jpg</c>.</summary>
+    public static string ThumbPathFor(string videoPath) => Path.ChangeExtension(videoPath, null) + ThumbSuffix;
+
+    private static readonly string ThumbScale = "scale='if(gt(iw,ih),min(" + ThumbnailMaxEdge.ToString(System.Globalization.CultureInfo.InvariantCulture) + ",iw),-2)':'if(gt(iw,ih),-2,min("
+        + ThumbnailMaxEdge.ToString(System.Globalization.CultureInfo.InvariantCulture) + ",ih))'";
+
+    /// <summary>
+    /// 1차 — 선두 <see cref="ThumbnailAnalysisFrames"/> 프레임 중 대표(가장 평균에 가까운 = 블러·전환 프레임 회피) 1장.
+    /// 출력이 <c>.part</c> 라 확장자 추론이 불가 → <c>-f image2 -c:v mjpeg -update 1</c> 명시.
+    /// </summary>
+    public static string[] BuildBestThumbnailArgs(string videoPath, string outputPath) =>
+    [
+        "-y", "-hide_banner", "-loglevel", "error",
+        "-i", videoPath,
+        "-vf", "thumbnail=" + ThumbnailAnalysisFrames.ToString(System.Globalization.CultureInfo.InvariantCulture) + "," + ThumbScale,
+        "-frames:v", "1", "-an", "-q:v", "2", "-c:v", "mjpeg", "-f", "image2", "-update", "1", outputPath,
+    ];
+
+    /// <summary>
+    /// 폴백 — 클립 중앙 1프레임. 길이 미상/0 이하면 시크 없이 첫 프레임(고정 초 시크가 1~3초 클립 끝을 넘어 빈 출력이 되는 문제 방지).
+    /// </summary>
+    public static string[] BuildMidFrameThumbnailArgs(string videoPath, string outputPath, double? durationSec)
+    {
+        var list = new List<string>(20) { "-y", "-hide_banner", "-loglevel", "error" };
+        if (MidSeekSeconds(durationSec) is double s)
+        {
+            list.Add("-ss");
+            list.Add(s.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture));
+        }
+        list.AddRange(new[] { "-i", videoPath, "-vf", ThumbScale, "-frames:v", "1", "-an", "-q:v", "2", "-c:v", "mjpeg", "-f", "image2", "-update", "1", outputPath });
+        return list.ToArray();
+    }
+
+    /// <summary>중앙 시크 초 — 유한 양수 길이만(그 외 null = 시크 없음).</summary>
+    public static double? MidSeekSeconds(double? durationSec)
+        => durationSec is double d && double.IsFinite(d) && d > 0.2 ? Math.Round(d / 2, 3) : null;
+
+    /// <summary>
+    /// 📣 베스트 프레임 썸네일 — thumbnail 필터 → (빈/실패) 중앙 프레임 폴백 순으로 <c>{이름}.thumb.jpg.part</c> 에 기록 후 원자 교체.
+    /// 실패 · 취소 · 예외 시 <c>.part</c> 삭제 · 기존 썸네일 보존. ffmpeg 부재 · 입력 없음 = null.
+    /// </summary>
+    public async Task<string?> ExtractBestThumbnailAsync(string videoPath, double? durationSec = null, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(videoPath) || !File.Exists(videoPath)) return null;
+        var ffmpeg = SafeResolve();
+        if (ffmpeg is null) return null;
+        string target, part;
+        try
+        {
+            var src = Path.GetFullPath(videoPath);
+            target = ThumbPathFor(src);
+            part = target + PartSuffix;
+            if (string.Equals(target, src, StringComparison.OrdinalIgnoreCase)) return null;   // 이미 썸네일 파일
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { return null; }
+        try
+        {
+            var full = Path.GetFullPath(videoPath);
+            if (!await TryThumbAsync(ffmpeg, BuildBestThumbnailArgs(full, part), part, ct).ConfigureAwait(false)
+                && !await TryThumbAsync(ffmpeg, BuildMidFrameThumbnailArgs(full, part, durationSec), part, ct).ConfigureAwait(false))
+            {
+                TryDelete(part);
+                return null;
+            }
+            File.Move(part, target, overwrite: true);
+            return target;
+        }
+        catch (OperationCanceledException) { TryDelete(part); return null; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Program.Log("Stitch.Thumbnail", ex);
+            TryDelete(part);
+            return null;
+        }
+    }
+
+    private async Task<bool> TryThumbAsync(string ffmpeg, string[] args, string part, CancellationToken ct)
+    {
+        TryDelete(part);   // 이전 시도의 잔여물이 성공으로 오인되지 않게
+        ct.ThrowIfCancellationRequested();
+        var ok = await _run(ffmpeg, args, ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        return ok && File.Exists(part) && new FileInfo(part).Length > 0;
+    }
+
     /// <summary>파트들을 단일 MP4 로 무손실 병합. ffmpeg 부재면 가상 병합 매니페스트.</summary>
     public async Task<VideoStitchResult> StitchAsync(IReadOnlyList<string> parts, string outputPath, CancellationToken ct = default)
     {

@@ -13,7 +13,7 @@ namespace PromptFlowStudio.Tests;
 /// 자율 발견 결함(재정렬 미렌더 · durationSec 뱃지 누락 · 고아 포스터 · 재생 중 삭제 잠금 · 정리 중복 실행) 회귀 잠금.
 /// </summary>
 [Trait("Category", "FastUnit")]
-public class GalleryQueueRefinementTests : IDisposable
+public partial class GalleryQueueRefinementTests : IDisposable
 {
     private const string Prompt = "golden retriever running on a sunny beach, cinematic slow motion";
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "pfs_gq_" + Guid.NewGuid().ToString("N"));

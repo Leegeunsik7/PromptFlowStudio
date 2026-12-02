@@ -141,7 +141,7 @@ public sealed class GalleryMediaService
                 var exported = ExportedTargetIndex.TryBuild(SafeTargetDir());
                 foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
                 {
-                    if (!IsMediaFile(file) || IsInUploads(root, file) || file.EndsWith(PosterSuffix, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!IsMediaFile(file) || IsInUploads(root, file) || SidecarBaseOf(file) is not null) continue;   // 포스터 · 썸네일 · 체인 프레임은 카드 아님
                     // 🩹 역방향 치유 — StockSuite 산출물과 엄격 일치(출처 마커 경로 · 매니페스트 SHA-256 · 내용 SHA-256)할 때만 메타 보정. 파일명 매칭 금지(오탐).
                     if (exported?.Match(file) is { } target && !Export.ExportMetadata.IsMarkedExported(file)
                         && Export.ExportMetadata.MarkExported(file, new[] { target }, DateTimeOffset.UtcNow)) healed++;
@@ -275,9 +275,8 @@ public sealed class GalleryMediaService
             return false;
         }
         // 미디어가 지워진 뒤의 사이드카 실패는 비치명 — false 를 돌려주면 영상 없는 유령 카드가 목록에 남음(정리 도구가 고아로 회수)
-        TryDeleteSidecar(MetaPathFor(target.FilePath), "GalleryMedia.DeleteMeta");
-        // 🧹 포스터(.poster.jpg)는 스캔에서 숨겨지므로 함께 지우지 않으면 고아 파일로 누적
-        TryDeleteSidecar(PosterPathFor(target.FilePath), "GalleryMedia.DeletePoster");
+        // 🧹 메타 · 포스터 · 📣 썸네일/출판 키트 · 🔗 체인 프레임 · 자막 — 스캔에서 숨겨지므로 함께 지우지 않으면 고아 파일로 누적
+        foreach (var sidecar in SidecarPathsFor(target.FilePath)) TryDeleteSidecar(sidecar, "GalleryMedia.DeleteSidecar");
         return true;
     }
 
@@ -402,6 +401,39 @@ public sealed class GalleryMediaService
     public static string MetaPathFor(string mediaPath) => Path.ChangeExtension(mediaPath, null) + MetaSuffix;
     public const string PosterSuffix = ".poster.jpg";
     public static string PosterPathFor(string mediaPath) => Path.ChangeExtension(mediaPath, null) + PosterSuffix;
+    /// <summary>📣 출판 키트 텍스트 사이드카(<c>{이름}.publish.txt</c>).</summary>
+    public const string PublishSuffix = ".publish.txt";
+    public static string PublishPathFor(string mediaPath) => Path.ChangeExtension(mediaPath, null) + PublishSuffix;
+    public static string ThumbPathFor(string mediaPath) => Render.FFmpegVideoStitchService.ThumbPathFor(mediaPath);
+
+    /// <summary>
+    /// 앱이 만든 이미지 사이드카(포스터 · 📣 썸네일 · 🔗 체인 마지막 프레임) — 미디어 확장자지만 갤러리 카드가 아니다(스캔 제외 · 정리 시 고아 판정).
+    /// 반환: 사이드카면 소유 미디어의 확장자 없는 기준 경로, 아니면 null.
+    /// </summary>
+    internal static string? SidecarBaseOf(string file)
+    {
+        foreach (var s in SidecarSuffixes)
+            if (file.Length > s.Length && file.EndsWith(s, StringComparison.OrdinalIgnoreCase)) return file[..^s.Length];
+        return null;
+    }
+
+    private static readonly string[] SidecarSuffixes =
+    {
+        MetaSuffix, PosterSuffix, Render.FFmpegVideoStitchService.ThumbSuffix, PublishSuffix, Render.MultiDurationPlanner.LastFrameSuffix,
+        Render.FFmpegVideoStitchService.ThumbSuffix + Render.FFmpegVideoStitchService.PartSuffix,
+    };
+
+    /// <summary>미디어 1건의 동반 사이드카 전체(메타 · 포스터 · 썸네일(+.part) · 출판 키트 · 체인 마지막 프레임 · 자막 .srt).</summary>
+    public static string[] SidecarPathsFor(string mediaPath)
+    {
+        var b = Path.ChangeExtension(mediaPath, null);
+        return new[]
+        {
+            b + MetaSuffix, b + PosterSuffix, b + Render.FFmpegVideoStitchService.ThumbSuffix,
+            b + Render.FFmpegVideoStitchService.ThumbSuffix + Render.FFmpegVideoStitchService.PartSuffix,
+            b + PublishSuffix, b + Render.MultiDurationPlanner.LastFrameSuffix, b + ".srt",
+        };
+    }
 
     /// <summary>
     /// ⭐ 즐겨찾기 설정 — 사이드카 <c>.meta.json</c> 의 <c>isFavorite</c> 갱신(기존 필드 보존 · 없으면 생성 · 임시파일 원자 교체).
@@ -544,14 +576,9 @@ public sealed class GalleryMediaService
             foreach (var file in Directory.EnumerateFiles(scanRoot, "*", opts))
             {
                 if (++seen > maxFiles) break;
-                if (file.EndsWith(MetaSuffix, StringComparison.OrdinalIgnoreCase))
+                if (SidecarBaseOf(file) is { } sidecarBase)   // 메타 · 포스터 · 썸네일(+.part) · 출판 키트 · 체인 프레임 — 중복/손상 후보로 오인 금지
                 {
-                    if (!HasMediaSibling(file[..^MetaSuffix.Length])) result.Add(new(file, GalleryCleanupReason.OrphanSidecar, SafeLength(file)));
-                    continue;
-                }
-                if (file.EndsWith(PosterSuffix, StringComparison.OrdinalIgnoreCase))
-                {
-                    if (!HasMediaSibling(file[..^PosterSuffix.Length])) result.Add(new(file, GalleryCleanupReason.OrphanSidecar, SafeLength(file)));
+                    if (!HasMediaSibling(sidecarBase)) result.Add(new(file, GalleryCleanupReason.OrphanSidecar, SafeLength(file)));
                     continue;
                 }
                 if (!IsMediaFile(file) || IsInUploads(scanRoot, file)) continue;
@@ -621,10 +648,7 @@ public sealed class GalleryMediaService
                 if (File.Exists(c.Path)) DeleteWithLockRetry(c.Path);
                 if (c.Reason != GalleryCleanupReason.OrphanSidecar)
                 {
-                    var meta = MetaPathFor(c.Path);
-                    if (File.Exists(meta)) File.Delete(meta);
-                    var poster = PosterPathFor(c.Path);
-                    if (File.Exists(poster)) File.Delete(poster);
+                    foreach (var sidecar in SidecarPathsFor(c.Path)) if (File.Exists(sidecar)) File.Delete(sidecar);
                     removed.Add(Path.GetFullPath(c.Path));
                 }
                 deleted++;

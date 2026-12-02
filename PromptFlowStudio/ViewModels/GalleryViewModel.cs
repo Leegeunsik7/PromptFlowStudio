@@ -564,6 +564,49 @@ public sealed class GalleryViewModel
         return ok;
     }
 
+    // ── 📣 출판 키트(베스트 프레임 썸네일 · 한/영 제목 · 설명 · 해시태그 · .publish.txt) ──
+
+    private int _kitBusy;
+    /// <summary>출판 키트 생성 중(중복 클릭 차단 — 같은 <c>.thumb.jpg.part</c> 에 ffmpeg 2개가 동시에 쓰는 경합 방지).</summary>
+    public bool IsPublishKitBusy => Volatile.Read(ref _kitBusy) != 0;
+    /// <summary>마지막 생성 키트(선택 항목이 바뀌면 화면에서 숨김 — <see cref="PublishKitItemId"/> 비교).</summary>
+    public SocialPublishKit? PublishKit { get; private set; }
+    public Guid? PublishKitItemId { get; private set; }
+
+    /// <summary>
+    /// 📣 출판 키트 — (ffmpeg 가용 시) 베스트 프레임 <c>.thumb.jpg</c> 추출 → 오프라인 제목/설명/해시태그 → <c>.publish.txt</c> 원자 저장.
+    /// 영상 아님 · 샘플 · 진행 중이면 null. 썸네일 실패는 비치명(텍스트 키트는 생성). 예외 격리.
+    /// </summary>
+    public async Task<SocialPublishKit?> BuildPublishKitAsync(GalleryItem? item, PromptFlowStudio.Services.Render.FFmpegVideoStitchService? stitcher, CancellationToken ct = default)
+    {
+        if (item is null || item.IsSample || !item.IsVideo) { SetStatus("📣 출판 키트는 영상 클립에서만 만들 수 있습니다"); return null; }
+        if (Interlocked.CompareExchange(ref _kitBusy, 1, 0) != 0) return null;
+        Raise();
+        try
+        {
+            string? thumb = null;
+            if (stitcher is not null) thumb = await stitcher.ExtractBestThumbnailAsync(item.FilePath, item.DurationSeconds, ct).ConfigureAwait(false);
+            var kit = await Task.Run(() => SocialPublishKitBuilder.ForItem(item, thumb), CancellationToken.None).ConfigureAwait(false);
+            var saved = await Task.Run(() => SocialPublishKitBuilder.SaveText(item.FilePath, kit), CancellationToken.None).ConfigureAwait(false);
+            PublishKit = kit;
+            PublishKitItemId = item.ItemId;
+            SetStatus("📣 출판 키트 생성" + (kit.ThumbnailPath is null ? " · ⚠ 썸네일 없음(ffmpeg 미가용/추출 실패)" : " · 🖼️ 썸네일") + (saved is null ? " · ⚠ .publish.txt 저장 실패" : " · 💾 " + System.IO.Path.GetFileName(saved)));
+            return kit;
+        }
+        catch (OperationCanceledException) { SetStatus("📣 출판 키트 취소됨"); return null; }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Program.Log("Gallery.PublishKit", ex);
+            SetStatus("⚠ 출판 키트 생성 실패");
+            return null;
+        }
+        finally
+        {
+            Volatile.Write(ref _kitBusy, 0);
+            Raise();
+        }
+    }
+
     private int _cleanupBusy;
     /// <summary>정리 계획/실행 진행 중(중복 클릭 · 동시 실행 차단).</summary>
     public bool IsCleanupBusy => Volatile.Read(ref _cleanupBusy) != 0;
