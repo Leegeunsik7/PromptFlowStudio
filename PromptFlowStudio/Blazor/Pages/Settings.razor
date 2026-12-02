@@ -83,6 +83,23 @@ else
     {
         <WanSettingsPanel />
 
+        @* 🩺 시스템·도구 상태 점검 — 출력 드라이브 여유 · FFmpeg · yt-dlp · 오늘 유료 잔여. 프로브는 백그라운드(Task.Run) · 결과 스냅숏만 렌더. *@
+        <section class="sh" data-system-health="@(_health is null ? "pending" : "ready")">
+            <span class="sh-title">@(PromptFlowStudio.Services.Render.SystemHealthProbe.StripTitle)</span>
+            @if (_health is { } hs)
+            {
+                <span class="sh-pill sh-@(hs.LowDisk ? "warn" : "ok")" data-sh-disk="@(hs.LowDisk ? "low" : "ok")" title="출력 드라이브(@(hs.DriveName)) — 5 GB 미만이면 경고">💾 @(hs.DriveName) @(PromptFlowStudio.Services.Render.SystemHealthProbe.FormatFreeSpace(hs.FreeBytes))</span>
+                <span class="sh-pill sh-@(hs.FfmpegFound ? "ok" : "warn")" data-sh-ffmpeg="@(hs.FfmpegFound ? "found" : "missing")">🎬 FFmpeg @(PromptFlowStudio.Services.Render.SystemHealthProbe.FfmpegLabel(hs.FfmpegFound))</span>
+                <span class="sh-pill sh-@(hs.YtDlpFound ? "ok" : "info")" data-sh-ytdlp="@(hs.YtDlpFound ? "found" : "missing")">📥 yt-dlp @(PromptFlowStudio.Services.Render.SystemHealthProbe.YtDlpLabel(hs.YtDlpFound))</span>
+            }
+            else
+            {
+                <span class="sh-pill sh-info">점검 중…</span>
+            }
+            <span class="sh-pill sh-@(BudgetLevelCss())" data-sh-budget="1">💰 @(Budget.RemainingPaidLabel)</span>
+            <button class="dh-btn sh-btn" data-sh-refresh="1" disabled="@_healthBusy" @onclick="RefreshHealthAsync">@(PromptFlowStudio.Services.Render.SystemHealthProbe.RefreshLabel)</button>
+        </section>
+
         @* 💰 일일 유료 API 호출 상한 보호 — 클라우드 제출(재시도 · QC 재생성 · 우회 포함) 건수 · 로컬/Mock 제외 · 자정(로컬) 자동 초기화 *@
         <section class="bdg" data-budget-guard-card="1">
             <div class="bdg-head">
@@ -427,6 +444,14 @@ else
 
 <style>
     /* ── 💰 일일 유료 API 호출 상한 보호(컴팩트 1행) ── */
+    .sh{margin-top:12px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:8px 12px;border-radius:12px;background:var(--card,#111a2e);border:1px solid var(--line,rgba(148,163,184,.18));font-size:12px}
+    .sh-title{font-weight:800;color:var(--ink,#f1f6ff);margin-right:4px}
+    .sh-pill{padding:2px 9px;border-radius:999px;font-weight:700;font-variant-numeric:tabular-nums;border:1px solid rgba(148,163,184,.35);color:#cbd5e1}
+    .sh-ok{color:#86efac;border-color:rgba(134,239,172,.4)}
+    .sh-warn{color:#fbbf24;border-color:rgba(251,191,36,.45)}
+    .sh-cap{color:#f87171;border-color:rgba(248,113,113,.55)}
+    .sh-info{color:var(--sub,#93a3b8)}
+    .sh-btn{margin-left:auto}
     .bdg{margin-top:12px;padding:10px 14px;border-radius:14px;background:var(--card,#111a2e);border:1px solid var(--line,rgba(148,163,184,.18))}
     .bdg-head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px}
     .bdg-title{font-size:14px;font-weight:800;color:var(--ink,#f1f6ff)}
@@ -1065,6 +1090,25 @@ else
         _budgetToast = "↺ 오늘 유료 호출 카운터를 0으로 초기화했습니다.";
     }
 
+    // ── 🩺 시스템·도구 상태 점검 ──
+    private PromptFlowStudio.Services.Render.SystemHealthSnapshot? _health;
+    private bool _healthBusy;
+
+    /// <summary>PATH 순회 · 드라이브 조회를 Task.Run 으로 오프로드(렌더 스레드 비차단) · 중복 클릭 차단 · 예외 격리.</summary>
+    private async Task RefreshHealthAsync()
+    {
+        if (_healthBusy || _disposed) return;
+        _healthBusy = true;
+        try
+        {
+            var snap = await Task.Run(() => PromptFlowStudio.Services.Render.SystemHealthProbe.Probe());
+            if (!_disposed) _health = snap;
+        }
+        catch (Exception ex) { Program.Log("Settings.SystemHealth", ex); }
+        finally { _healthBusy = false; }
+        if (!_disposed) StateHasChanged();
+    }
+
     private void OnBudgetChanged()
     {
         if (_disposed) return;
@@ -1153,6 +1197,7 @@ else
         if (!_brSubscribed) { PlutoLearn.Changed += OnLearningChanged; _brSubscribed = true; }
         if (Budget.DailyPaidCallLimit > 0) _budgetLastLimit = Budget.DailyPaidCallLimit;
         if (!_budgetSubscribed) { Budget.OnChange += OnBudgetChanged; _budgetSubscribed = true; }
+        _ = RefreshHealthAsync();   // 백그라운드 최초 점검(예외는 내부 격리)
     }
 
     // v5.3.2: 쿼리(?tab=) 값이 바뀔 때만 초기 활성 탭을 반영한다(사용자의 이후 탭 클릭은 보존).

@@ -278,6 +278,29 @@ public sealed class EngineFallbackRouter
     public static string FormatUsagePill(int used, int limit)
         => "오늘 호출 " + used.ToString(CultureInfo.InvariantCulture) + "/" + (limit <= 0 ? "∞" : limit.ToString(CultureInfo.InvariantCulture));
 
+    /// <summary>🩺 상태 스트립 문구 — <c>오늘 잔여 88/100회</c> · 무제한/강제 OFF 는 사용량만.</summary>
+    public string RemainingPaidLabel
+    {
+        get
+        {
+            lock (_gate)
+            {
+                RollUsageLocked();
+                return FormatRemainingPaid(_todayTotal, _dailyLimit, _enforceCap);
+            }
+        }
+    }
+
+    /// <summary>순수 포맷터(테스트 고정) — 상한 초과 카운트는 잔여 0 으로 바닥 처리.</summary>
+    public static string FormatRemainingPaid(int used, int limit, bool enforce)
+    {
+        var u = Math.Max(0, used).ToString(CultureInfo.InvariantCulture);
+        if (limit <= 0) return "오늘 " + u + "회 · 무제한";
+        var l = limit.ToString(CultureInfo.InvariantCulture);
+        if (!enforce) return "오늘 " + u + "/" + l + "회 · 상한 강제 OFF";
+        return "오늘 잔여 " + Math.Max(0, limit - used).ToString(CultureInfo.InvariantCulture) + "/" + l + "회";
+    }
+
     /// <summary>순수 단계 판정(테스트 고정).</summary>
     public static PaidCallUsageLevel ComputeLevel(int used, int limit, bool enforce)
     {
@@ -651,5 +674,69 @@ public sealed class EngineFallbackRouter
         [JsonPropertyName("ms")] public int[]? LatencyMs { get; set; }
         [JsonPropertyName("lastFailure")] public byte LastFailure { get; set; }
         [JsonPropertyName("lastFailureAtMs")] public long LastFailureAtMs { get; set; }
+    }
+}
+
+/// <summary>🩺 시스템·도구 상태 점검 결과(불변 스냅숏 · UI 스레드는 이 값만 읽는다).</summary>
+public sealed record SystemHealthSnapshot(string DriveName, long? FreeBytes, bool FfmpegFound, bool YtDlpFound, DateTimeOffset CheckedAt)
+{
+    /// <summary>여유 공간 부족(&lt; 5 GB) — 측정 불가(null)는 경고로 보지 않는다.</summary>
+    public bool LowDisk => FreeBytes is long b && b < SystemHealthProbe.LowDiskBytes;
+}
+
+/// <summary>
+/// [PromptFlowStudio] 🩺 설정 화면 상태 스트립용 환경 점검 — 출력 드라이브 여유 · FFmpeg · yt-dlp 감지. 순수 BCL · 모바일 공유 안전.
+///   ⚠ PATH 순회 · 드라이브 조회는 느릴 수 있어 호출부가 백그라운드(<c>Task.Run</c>)에서 실행하고 결과만 캐시한다. 모든 프로브 예외는 격리(미감지/측정 불가).
+/// </summary>
+public static class SystemHealthProbe
+{
+    public const string StripTitle = "🩺 시스템·도구 상태 점검";
+    public const string RefreshLabel = "🔄 지금 다시 점검";
+    public const long LowDiskBytes = 5L * 1024 * 1024 * 1024;
+    private const double BytesPerGb = 1024d * 1024 * 1024;
+
+    /// <summary>출력 루트 — 렌더 산출물 · 리믹스 키프레임이 쌓이는 %LocalAppData%\PromptFlowStudio.</summary>
+    public static string DefaultOutputRoot => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PromptFlowStudio");
+
+    /// <param name="outputRoot">여유 공간을 잴 경로(null = <see cref="DefaultOutputRoot"/>).</param>
+    /// <param name="resolveFfmpeg">ffmpeg 경로 해결(테스트 주입 · null = <see cref="FfmpegLocator"/>).</param>
+    /// <param name="resolveYtDlp">yt-dlp 경로 해결(테스트 주입 · null = <see cref="PromptFlowStudio.Services.Engines.CliPathResolver"/>).</param>
+    /// <param name="freeBytes">루트 → 여유 바이트(테스트 주입 · null = <see cref="DriveInfo"/>).</param>
+    public static SystemHealthSnapshot Probe(string? outputRoot = null, Func<string?>? resolveFfmpeg = null, Func<string?>? resolveYtDlp = null,
+        Func<string, long?>? freeBytes = null, DateTimeOffset? now = null)
+    {
+        var root = string.IsNullOrWhiteSpace(outputRoot) ? DefaultOutputRoot : outputRoot;
+        string drive;
+        try { drive = Path.GetPathRoot(Path.GetFullPath(root)) ?? ""; }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException or System.Security.SecurityException) { drive = ""; }
+        long? free = null;
+        if (drive.Length > 0)
+        {
+            try { free = (freeBytes ?? DefaultFreeBytes)(drive); }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { free = null; }
+        }
+        var ff = Found(resolveFfmpeg ?? (() => FfmpegLocator.Locate().Path));
+        var yt = Found(resolveYtDlp ?? (() => PromptFlowStudio.Services.Engines.CliPathResolver.GetExecutablePath("yt-dlp", OperatingSystem.IsWindows() ? "yt-dlp.exe" : "yt-dlp")));
+        var name = drive.TrimEnd('\\', '/');   // "C:\" → "C:" · 유닉스 "/" 는 그대로
+        return new SystemHealthSnapshot(name.Length > 0 ? name : drive, free, ff, yt, now ?? DateTimeOffset.Now);
+    }
+
+    /// <summary><c>여유 48.2 GB</c> · 측정 불가는 <c>여유 공간 확인 불가</c>.</summary>
+    public static string FormatFreeSpace(long? bytes)
+        => bytes is long b && b >= 0 ? "여유 " + (b / BytesPerGb).ToString("0.0", CultureInfo.InvariantCulture) + " GB" : "여유 공간 확인 불가";
+
+    public static string FfmpegLabel(bool found) => found ? "감지됨" : "미설치";
+    public static string YtDlpLabel(bool found) => found ? "감지됨" : "미설치 — 썸네일 폴백 활성";
+
+    private static long? DefaultFreeBytes(string driveRoot)
+    {
+        var d = new DriveInfo(driveRoot);
+        return d.IsReady ? d.AvailableFreeSpace : null;
+    }
+
+    private static bool Found(Func<string?> resolve)
+    {
+        try { return !string.IsNullOrEmpty(resolve()); }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { return false; }
     }
 }

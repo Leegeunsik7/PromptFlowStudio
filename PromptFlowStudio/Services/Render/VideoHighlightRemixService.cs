@@ -192,7 +192,7 @@ public sealed class VideoHighlightRemixService
     {
         if (string.IsNullOrWhiteSpace(videoPath) || !File.Exists(videoPath)) return HighlightRemixPlan.Fail("영상 파일을 찾을 수 없습니다.");
         if (!IsLocalVideo(videoPath)) return HighlightRemixPlan.Fail("지원 형식: mp4 · mov · mkv · webm");
-        SweepStaleBatches();
+        await Task.Run(SweepStaleBatches).ConfigureAwait(false);   // 재귀 삭제 IO 를 호출(UI) 스레드에서 분리
         var dir = NewBatchDirectory();
         try
         {
@@ -379,7 +379,7 @@ public sealed class VideoHighlightRemixService
     public async Task<HighlightRemixPlan> FromYouTubeAsync(string? url, string? direction, CancellationToken ct = default)
     {
         if (!TryParseYouTubeUrl(url, out var video)) return HighlightRemixPlan.Fail("유튜브 영상 URL 이 아닙니다(youtube.com/watch · youtu.be · shorts 만 지원).");
-        SweepStaleBatches();
+        await Task.Run(SweepStaleBatches).ConfigureAwait(false);   // 재귀 삭제 IO 를 호출(UI) 스레드에서 분리
         var dir = NewBatchDirectory();
         try
         {

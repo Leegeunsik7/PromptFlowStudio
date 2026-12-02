@@ -86,6 +86,8 @@ public sealed class StoryboardScene
     public float? DurationSec { get; set; }
     /// <summary>컷 덱 전환 효과(이전 컷 → 이 컷).</summary>
     public TransitionType CutTransition { get; set; }
+    /// <summary>🎞️ 컷 전용 I2V 참조 키프레임 경로(하이라이트 리믹스 · 저장/재로드 보존). null 이면 프로젝트 공유 앵커 사용.</summary>
+    public string? CutReferenceImagePath { get; set; }
 
     /// <summary>i2v 참조 이미지 로컬 경로(업로드용). Mode=ImageToVideo 일 때 사용.</summary>
     public string? ImagePath { get; set; }

@@ -770,7 +770,14 @@ public sealed class StoryboardViewModel : INotifyPropertyChanged, IDisposable
         if (IsSameStructure(scenes))
         {
             _syncing = true;
-            try { for (var i = 0; i < scenes.Count; i++) ReadScene(scenes[i], Cuts[i], Cuts[i].CameraMotion); }
+            try
+            {
+                for (var i = 0; i < scenes.Count; i++)
+                {
+                    ReadScene(scenes[i], Cuts[i], Cuts[i].CameraMotion);
+                    RestoreCutReference(scenes[i], Cuts[i]);
+                }
+            }
             finally { _syncing = false; }
             RecalculateTotal();
             return;
@@ -782,10 +789,12 @@ public sealed class StoryboardViewModel : INotifyPropertyChanged, IDisposable
         {
             Cuts.Clear();
             _links.Clear();
+            _cutRefs.Clear();
             for (var i = 0; i < scenes.Count; i++)
             {
                 var cut = new StoryboardCut();
                 ReadScene(scenes[i], cut, StoryboardSequencerService.PickCameraMotion(i, scenes.Count));
+                RestoreCutReference(scenes[i], cut);
                 _links[cut] = scenes[i];
                 Cuts.Add(cut);
             }
@@ -806,6 +815,7 @@ public sealed class StoryboardViewModel : INotifyPropertyChanged, IDisposable
     private void AfterStructureChanged()
     {
         Resubscribe();
+        PruneCutReferences();
         for (var i = 0; i < Cuts.Count; i++) Cuts[i].CutIndex = i + 1;
         Repropagate();
         SyncStructureToProject();
@@ -851,8 +861,28 @@ public sealed class StoryboardViewModel : INotifyPropertyChanged, IDisposable
         return false;
     }
 
-    private static void WriteCut(StoryboardCut cut, StoryboardScene scene)
+    /// <summary>덱에서 빠진 컷의 키프레임 참조 제거(삭제 컷 경로 누적·저장 오염 방지). 되돌리기 스냅숏은 별도 사본이라 영향 없음.</summary>
+    private void PruneCutReferences()
     {
+        if (_cutRefs.Count == 0) return;
+        List<StoryboardCut>? stale = null;
+        foreach (var k in _cutRefs.Keys)
+            if (!Cuts.Contains(k)) (stale ??= new List<StoryboardCut>()).Add(k);
+        if (stale is null) return;
+        foreach (var k in stale) _cutRefs.Remove(k);
+    }
+
+    /// <summary>🎞️ 저장된 컷별 키프레임 복원 — 경로 검증(트래버설·UNC·비이미지 거부) + 실존 확인, 실패 시 컷 참조 없음(공유 앵커 폴백).</summary>
+    private void RestoreCutReference(StoryboardScene scene, StoryboardCut cut)
+    {
+        var r = StoryboardSequencerService.ResolvePersistedCutReference(scene.CutReferenceImagePath);
+        if (r is not null) _cutRefs[cut] = r;
+        else _cutRefs.Remove(cut);
+    }
+
+    private void WriteCut(StoryboardCut cut, StoryboardScene scene)
+    {
+        scene.CutReferenceImagePath = _cutRefs.TryGetValue(cut, out var cutRef) ? cutRef : null;
         scene.Prompt = cut.RawPrompt;
         scene.VoiceText = cut.Script;
         scene.CameraMotion = cut.CameraMotion.Length == 0 ? null : cut.CameraMotion;

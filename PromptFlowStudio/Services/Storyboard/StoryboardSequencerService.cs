@@ -163,6 +163,38 @@ public sealed class StoryboardSequencerService
         return MiddleMotions[(position - 1) % MiddleMotions.Length];
     }
 
+    /// <summary>복원 허용 컷 참조 이미지 확장자.</summary>
+    private static readonly string[] CutReferenceExtensions = { ".jpg", ".jpeg", ".png", ".webp", ".bmp" };
+
+    /// <summary>
+    /// 🎞️ 저장된 컷별 참조 키프레임 경로 검증 — 가져온 프로젝트 JSON 의 임의 경로를 신뢰하지 않는다.
+    /// 로컬 절대 경로(UNC·장치 경로 거부) · <c>..</c> 세그먼트 없음 · 이미지 확장자 · 실존 파일일 때만 정규화 경로, 아니면 null(→ 공유 앵커 폴백).
+    /// </summary>
+    public static string? ResolvePersistedCutReference(string? path, Func<string, bool>? fileExists = null)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return null;
+        var p = path.Trim();
+        if (p.Length > 1024 || p.IndexOfAny(System.IO.Path.GetInvalidPathChars()) >= 0) return null;
+        if (p.StartsWith(@"\\", StringComparison.Ordinal) || p.StartsWith("//", StringComparison.Ordinal)) return null;   // UNC · \\?\ · \\.\
+        try
+        {
+            if (!System.IO.Path.IsPathFullyQualified(p)) return null;
+            foreach (var seg in p.Split('\\', '/'))
+                if (seg == "..") return null;
+            var ext = System.IO.Path.GetExtension(p);
+            var okExt = false;
+            for (var i = 0; i < CutReferenceExtensions.Length; i++)
+                if (string.Equals(ext, CutReferenceExtensions[i], StringComparison.OrdinalIgnoreCase)) { okExt = true; break; }
+            if (!okExt) return null;
+            var full = System.IO.Path.GetFullPath(p);
+            return (fileExists ?? System.IO.File.Exists)(full) ? full : null;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or System.IO.IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return null;
+        }
+    }
+
     private static List<string> SplitLines(string script)
     {
         var list = new List<string>();
