@@ -93,6 +93,28 @@ public sealed class StoryboardStitchService
     public static string BuildOutputPath(string dir, DateTime timestamp) =>
         Path.Combine(dir, FilePrefix + timestamp.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture) + FileSuffix);
 
+    public const string Suffix15 = "_15s.mp4";
+
+    /// <summary>실제 총 길이 기반 접미사 — ≈15초(12.5~17.5)는 <c>_15s.mp4</c>, 그 외는 <see cref="FileSuffix"/>.</summary>
+    public static string DurationSuffix(double totalSec) => totalSec >= 12.5 && totalSec <= 17.5 ? Suffix15 : FileSuffix;
+
+    /// <summary>내보내기 파일명 접미사 — 마스터가 <c>_15s.mp4</c> 면 <c>_15s</c>, 그 외 <c>_full20s</c>.</summary>
+    public static string ExportSuffixOf(string? masterPath) =>
+        masterPath is not null && masterPath.EndsWith(Suffix15, StringComparison.OrdinalIgnoreCase) ? "_15s" : "_full20s";
+
+    /// <summary>컷 길이 합.</summary>
+    public static double TotalSeconds(IReadOnlyList<StoryboardStitchCut>? cuts)
+    {
+        double s = 0;
+        if (cuts is null) return s;
+        for (var i = 0; i < cuts.Count; i++) s += cuts[i].DurationSec;
+        return s;
+    }
+
+    /// <summary><c>{dir}\storyboard_{yyyyMMdd_HHmmss}{_15s|_full20s}.mp4</c> — 실제 총 길이 반영.</summary>
+    public static string BuildOutputPath(string dir, DateTime timestamp, double totalSec) =>
+        Path.Combine(dir, FilePrefix + timestamp.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture) + DurationSuffix(totalSec));
+
     /// <summary>concat 목록 텍스트(<see cref="FFmpegVideoStitchService.BuildConcatList"/> 재사용).</summary>
     public static string BuildConcatList(IReadOnlyList<StoryboardStitchCut> cuts)
     {

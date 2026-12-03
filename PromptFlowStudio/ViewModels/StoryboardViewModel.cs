@@ -668,6 +668,23 @@ public sealed class StoryboardViewModel : INotifyPropertyChanged, IDisposable
         return null;
     }
 
+    /// <summary>🎵 내장 BGM 프리셋 결선 — 경로 지정 + 음량 35% 자동. 성공 시 null, 실패 시 사유(기존 선택 유지).</summary>
+    public string? ApplyBgmPreset(string? presetPath)
+    {
+        if (string.IsNullOrEmpty(presetPath)) return StoryboardQuickStart.BgmPresetFailedMessage;
+        var err = SetStitchBgm(presetPath);
+        if (err is null) StitchBgmVolumePct = StitchBgm.DefaultVolumePct;
+        return err;
+    }
+
+    /// <summary>🖼️ 컷 전용 참조 이미지 지정(빈 경로 = 해제).</summary>
+    public void SetCutReferenceImage(StoryboardCut? cut, string? path)
+    {
+        if (cut is null) return;
+        if (string.IsNullOrWhiteSpace(path)) _cutRefs.Remove(cut);
+        else _cutRefs[cut] = path;
+    }
+
     /// <summary>BGM 해제(파일은 유지).</summary>
     public void ClearStitchBgm()
     {

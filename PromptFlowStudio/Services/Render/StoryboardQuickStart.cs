@@ -250,4 +250,67 @@ public static class StoryboardQuickStart
            || (t.IndexOf(' ') < 0 && t.IndexOfAny(SepChars) < 0);   // 공백 없는 파일명 단독(clip.mp4)
 
     private static readonly char[] SepChars = { ',', ';' };
+
+    // ── 🖼️ 컷 참조 썸네일 — WebView2 가 차단하는 원시 로컬 경로 대신 data URI(깨진 이미지 아이콘 원천 차단) ──
+    public const long MaxThumbBytes = 4L * 1024 * 1024;
+    private const int ThumbCacheCap = 32;
+    private static readonly Dictionary<string, (DateTime Stamp, long Len, string Uri)> ThumbCache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly object ThumbLock = new();
+
+    /// <summary>확장자 → 이미지 MIME(미지원 null).</summary>
+    public static string? ImageMimeOf(string? path) => Path.GetExtension(path ?? "").ToLowerInvariant() switch
+    {
+        ".png" => "image/png",
+        ".jpg" or ".jpeg" => "image/jpeg",
+        ".webp" => "image/webp",
+        ".bmp" => "image/bmp",
+        ".gif" => "image/gif",
+        _ => null,
+    };
+
+    /// <summary>
+    /// 실존 로컬 이미지(≤ 4 MB) → <c>data:image/…;base64,…</c>. 부재 · 읽기 실패 · 과대 · 미지원 형식이면 null(→ <c>&lt;img&gt;</c> 미렌더).
+    /// 경로 + <c>LastWriteTimeUtc</c> + 길이 키 캐시(최대 32건 · 초과 시 비움).
+    /// </summary>
+    public static string? TryGetImageDataUri(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return null;
+        if (ImageMimeOf(path) is not { } mime) return null;
+        try
+        {
+            var fi = new FileInfo(path);
+            if (!fi.Exists || fi.Length == 0 || fi.Length > MaxThumbBytes) return null;
+            var stamp = fi.LastWriteTimeUtc;
+            var len = fi.Length;
+            lock (ThumbLock)
+                if (ThumbCache.TryGetValue(fi.FullName, out var c) && c.Stamp == stamp && c.Len == len) return c.Uri;
+            var uri = "data:" + mime + ";base64," + Convert.ToBase64String(File.ReadAllBytes(fi.FullName));
+            lock (ThumbLock)
+            {
+                if (ThumbCache.Count >= ThumbCacheCap) ThumbCache.Clear();
+                ThumbCache[fi.FullName] = (stamp, len, uri);
+            }
+            return uri;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException)
+        {
+            return null;
+        }
+    }
+
+    // ── 🎵 BGM 프리셋 선택 → 스토리보드 합본 BGM 결선 ──
+    /// <summary>선택 드롭다운 항목(값, 라벨) — 없음(무음) + 내장 4종 + 로컬 파일 직접 선택.</summary>
+    public static IReadOnlyList<KeyValuePair<string, string>> BgmChoices { get; } = BuildBgmChoices();
+
+    private static KeyValuePair<string, string>[] BuildBgmChoices()
+    {
+        var p = BuiltInBgmLibraryService.Presets;
+        var a = new KeyValuePair<string, string>[p.Length + 2];
+        a[0] = new(BuiltInBgmLibraryService.NoneId, "없음 (무음)");
+        for (var i = 0; i < p.Length; i++) a[i + 1] = new(p[i].Id, p[i].Label);
+        a[^1] = new(BuiltInBgmLibraryService.LocalFileId, "📂 로컬 파일 직접 선택");
+        return a;
+    }
+
+    public const string BgmPresetFailedMessage = "BGM 프리셋을 만들지 못했습니다(FFmpeg 확인).";
 }

@@ -164,7 +164,23 @@
                 <label class="sb-sub-tg" title="완성본 하단 중앙에 컷별 자막을 입히고 같은 이름의 .srt 도 저장합니다">
                     <input type="checkbox" @bind="Vm.AutoSubtitles" disabled="@(_stitching || _autoStitching)" /> 📝 자동 자막 입히기
                 </label>
-                @if (Vm.StitchBgmPath is null)
+                <div class="sb-bgm-row">
+                    <select class="sb-bgm-sel" data-bgm-preset="select" value="@BgmChoiceValue" @onchange="OnBgmChoiceChanged"
+                            disabled="@(_stitching || _autoStitching || _stitchBgmBusy || _bgmPresetBusy)" aria-label="무료 BGM 프리셋 선택">
+                        @foreach (var bc in PromptFlowStudio.Services.Render.StoryboardQuickStart.BgmChoices)
+                        {
+                            <option value="@bc.Key">@bc.Value</option>
+                        }
+                    </select>
+                    <button class="sb-tbtn sb-bgm-play" data-bgm-preview="@(_bgmPreviewUri is null ? "stopped" : "playing")" @onclick="ToggleBgmPreview"
+                            disabled="@(Vm.StitchBgmPath is null || _bgmPresetBusy)" title="선택한 BGM을 앱 안에서 바로 들어봅니다">@(_bgmPreviewUri is null ? "▶ 미리듣기" : "⏹ 정지")</button>
+                </div>
+                @if (_bgmPresetBusy) { <p class="sb-adv-d">🎼 무료 BGM 합성 중… (최초 1회 · 수 초)</p> }
+                @if (_bgmPreviewUri is not null)
+                {
+                    <audio src="@_bgmPreviewUri" autoplay @onended="StopBgmPreview"></audio>
+                }
+                @if (Vm.StitchBgmPath is null && _bgmChoice == PromptFlowStudio.Services.Render.BuiltInBgmLibraryService.LocalFileId)
                 {
                     <div class="sb-openbtn @(_stitching || _stitchBgmBusy ? "off" : null)">
                         🎵 BGM 파일 추가
@@ -172,14 +188,14 @@
                                    disabled="@(_stitching || _stitchBgmBusy)" aria-label="배경음악 파일 선택" />
                     </div>
                 }
-                else
+                else if (Vm.StitchBgmPath is not null)
                 {
                     <div class="sb-bgm-chip">
                         <span class="sb-bgm-name" title="@Vm.StitchBgmPath">🎵 @Path.GetFileName(Vm.StitchBgmPath) · @(Vm.StitchBgmVolumePct.ToString(System.Globalization.CultureInfo.InvariantCulture))%</span>
-                        <button class="sb-recent-del" @onclick="Vm.ClearStitchBgm" disabled="@(_stitching || _autoStitching)" title="BGM 제거">✕</button>
+                        <button class="sb-recent-del" @onclick="ClearQuickBgm" disabled="@(_stitching || _autoStitching)" title="BGM 제거">✕</button>
                     </div>
                 }
-                <p class="sb-adv-d">mp3 · wav · m4a — 음량은 대사를 가리지 않게 35%로 자동 조절되고 시작/끝은 부드럽게 페이드됩니다.</p>
+                <p class="sb-adv-d">무료 내장 BGM 4종(오프라인 합성 · 저작권 걱정 없음) 또는 mp3 · wav · m4a — 음량은 대사를 가리지 않게 35%로 자동 조절되고 시작/끝은 부드럽게 페이드됩니다.</p>
             </div>
             <div class="sb-adv-card" data-adv-card="reference">
                 <div class="sb-adv-h">🏢 기준 이미지(사옥·로고) &amp; 프로젝트 저장</div>
@@ -421,8 +437,14 @@
                 </div>
                 <div class="sb-cd-body">
                     <div class="sb-cd-thumb" title="@(cutRef ?? "참조 이미지 없음 — 텍스트→영상")">
-                        @if (QuickThumbUrl(cutRef) is { } cutThumb) { <img src="@cutThumb" alt="컷 참조" loading="lazy" /> }
-                        else { <span>T2V</span> }
+                        @if (QuickThumbUrl(cutRef) is { } cutThumb) { <img src="@cutThumb" alt="컷 참조" loading="lazy" onerror="this.style.display='none'" /> }
+                        else
+                        {
+                            <div class="sb-cd-refadd" data-cut-ref="add">
+                                🖼️ 참조 추가
+                                <InputFile class="sb-openinput" OnChange="e => OnCutRefPicked(cut, e)" accept="image/png,image/jpeg,image/webp,image/bmp" aria-label="컷 참조 이미지 추가" />
+                            </div>
+                        }
                     </div>
                     <textarea class="sb-cd-ta" rows="3" @bind="cut.RawPrompt" placeholder="컷 프롬프트"></textarea>
                 </div>
@@ -1167,7 +1189,7 @@
                     {
                         <div class="sb-actions">
                             <button class="sb-btn go" @onclick="PlayMaster" title="자동 합성된 20초 마스터 영상을 최종 영상 패널에서 재생">▶ 마스터 영상 재생</button>
-                            <button class="sb-btn ghost" @onclick="ExportMasterAsync" disabled="@_exporting" title="전체 결합 파일(storyboard_…_full20s.mp4)을 원하는 위치로 저장">📦 전체 결합 파일 내보내기</button>
+                            <button class="sb-btn ghost" @onclick="ExportMasterAsync" disabled="@_exporting" title="전체 결합 파일(storyboard_…_15s / _full20s.mp4)을 원하는 위치로 저장">📦 전체 결합 파일 내보내기</button>
                             <button class="sb-btn ghost" @onclick="() => ExportToStockSuiteAsync(master)" disabled="@_stockBusy" title="환경설정의 StockSuite 에셋 폴더에 bg_ambient.mp4 로 원자적 덮어쓰기">💼 StockSuite로 내보내기</button>
                             @if (StockCanLaunch) { <button class="sb-btn ghost" @onclick="() => LaunchStockSuite(false)" title="환경설정의 StockSuite.exe 를 즉시 실행해 에셋 적용을 실기 검증">🚀 StockSuite 실행</button> }
                             <span class="sb-sub" title="@master">@(System.IO.Path.GetFileName(master))</span>
@@ -1681,6 +1703,11 @@
     .sb-adv-tog { align-self: flex-start; margin: 0 0 12px; padding: 8px 14px; border-radius: 10px; border: 1px dashed var(--line); background: transparent; color: var(--text-secondary); cursor: pointer; font-size: 13px; font-weight: 700; }
     .sb-adv { display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid var(--line); border-radius: 12px; margin-bottom: 12px; }
     .sb-cd-body { display: flex; gap: 10px; align-items: stretch; }
+    .sb-cd-refadd { position: relative; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; font: 700 11px inherit; color: var(--text-secondary); cursor: pointer; overflow: hidden; }
+    .sb-cd-refadd:hover { color: var(--text-primary, inherit); background: var(--line); }
+    .sb-bgm-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    .sb-bgm-sel { flex: 1 1 180px; min-width: 0; padding: 7px 8px; border-radius: 10px; border: 1px solid var(--line); background: var(--card-2); color: var(--text-secondary); font: 600 12.5px inherit; }
+    .sb-bgm-play { white-space: nowrap; }
     .sb-cd-thumb { flex: 0 0 96px; aspect-ratio: 16 / 9; border-radius: 8px; overflow: hidden; background: var(--card-2); border: 1px solid var(--line); display: flex; align-items: center; justify-content: center; font: 700 11px var(--mono, monospace); color: var(--text-muted); }
     .sb-cd-thumb img { width: 100%; height: 100%; object-fit: cover; }
     .sb-cd-more { align-self: flex-start; background: transparent; border: none; color: var(--text-secondary); font-size: 12px; cursor: pointer; padding: 0; }
@@ -3519,7 +3546,7 @@
             _autoStitchCts = new CancellationTokenSource();
             // ⚙️ 고급 설정 카드 ② — BGM · 자동 자막이 켜져 있으면 FFmpeg 합본(BGM 35% 페이드 · 자막 번인)으로 바로 완성, 실패 시 기본 합본 폴백
             if ((Vm.StitchBgmPath is not null || Vm.AutoSubtitles) && await TryStitchWithExtrasAsync(group, _autoStitchCts.Token)) return;
-            var output = PromptFlowStudio.Services.Render.StoryboardStitchService.BuildOutputPath(Media.MediaRoot, DateTime.Now);
+            var output = PromptFlowStudio.Services.Render.StoryboardStitchService.BuildOutputPath(Media.MediaRoot, DateTime.Now, PromptFlowStudio.Services.Render.StoryboardStitchService.TotalSeconds(cuts));   // ⏱️ 실제 총 길이(≈15초 → _15s)
             var r = await SbStitch.StitchAsync(cuts, output, _autoStitchCts.Token);
             _stitchMessage = r.Message;
             if (r.Ok && r.OutputPath is { } path)
@@ -3575,7 +3602,7 @@
         _exporting = true;
         try
         {
-            var saved = await Export.ExportAsync(_masterPath, string.IsNullOrWhiteSpace(_project.Title) ? System.IO.Path.GetFileNameWithoutExtension(_masterPath) : _project.Title + "_full20s");
+            var saved = await Export.ExportAsync(_masterPath, string.IsNullOrWhiteSpace(_project.Title) ? System.IO.Path.GetFileNameWithoutExtension(_masterPath) : _project.Title + PromptFlowStudio.Services.Render.StoryboardStitchService.ExportSuffixOf(_masterPath));
             ShowToast(saved is not null ? $"✅ 전체 결합 파일 내보내기 — {saved}" : "내보내기를 취소했습니다.");
         }
         catch (Exception ex) { Errors.Show(ex); }
@@ -3664,7 +3691,35 @@
     private string? QuickThumbUrl(string? path)
     {
         if (string.IsNullOrWhiteSpace(path)) return null;
-        try { return Media.ToPlaybackUrl(path); } catch (Exception ex) { Program.Log("Storyboard.QuickThumb", ex); return null; }
+        return PromptFlowStudio.Services.Render.StoryboardQuickStart.TryGetImageDataUri(path);   // 🖼️ WebView2 차단 원시 경로 대신 data URI · 부재 시 null(깨진 아이콘 금지)
+    }
+
+    /// <summary>🖼️ 컷 카드 [참조 추가] — 이미지(≤ 8MB)를 미디어 폴더에 저장 후 컷 전용 I2V 참조로 지정.</summary>
+    private async Task OnCutRefPicked(PromptFlowStudio.Services.Storyboard.StoryboardCut cut, InputFileChangeEventArgs e)
+    {
+        var file = e.File;
+        if (file is null) return;
+        const long maxSize = 8L * 1024 * 1024;
+        if (PromptFlowStudio.Services.Render.StoryboardQuickStart.ImageMimeOf(file.Name) is null) { ShowToast("❌ png / jpg / webp / bmp 이미지만 참조로 쓸 수 있습니다."); return; }
+        if (file.Size <= 0 || file.Size > maxSize) { ShowToast("❌ 참조 이미지는 8MB 이하여야 합니다."); return; }
+        string? savePath = null;
+        try
+        {
+            var dir = Path.Combine(Media.MediaRoot, "_uploads", "cutref");
+            Directory.CreateDirectory(dir);
+            savePath = Path.Combine(dir, Guid.NewGuid().ToString("N") + "_" + SanitizeFileName(file.Name));
+            await using (var src = file.OpenReadStream(maxSize))
+            await using (var dst = new FileStream(savePath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous))
+                await src.CopyToAsync(dst);
+            Vm.SetCutReferenceImage(cut, savePath);
+            ShowToast("🖼️ 컷 참조 이미지 지정 — " + file.Name);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Program.Log("Storyboard.CutRef", ex);
+            if (savePath is not null) try { File.Delete(savePath); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            ShowToast("❌ 참조 이미지 추가 실패: " + ex.Message);
+        }
     }
 
     private void PickQuickStartVideo()
@@ -3759,6 +3814,65 @@
     {
         await OnStitchBgmPicked(e);
         if (Vm.StitchBgmPath is not null) Vm.StitchBgmVolumePct = PromptFlowStudio.Services.Render.StitchBgm.DefaultVolumePct;
+    }
+
+    // ── 🎼 내장 무료 BGM 프리셋 · ▶ 미리듣기 ──
+    private readonly PromptFlowStudio.Services.Render.BuiltInBgmLibraryService _bgmLib = new();
+    private string _bgmChoice = PromptFlowStudio.Services.Render.BuiltInBgmLibraryService.NoneId;
+    private bool _bgmPresetBusy;
+    private string? _bgmPreviewUri;
+
+    /// <summary>드롭다운 표시값 — 활성 BGM 이 내장 프리셋 파일이면 그 ID, 다른 파일이면 로컬, 없으면 사용자 선택(없음/로컬).</summary>
+    private string BgmChoiceValue
+    {
+        get
+        {
+            const string none = PromptFlowStudio.Services.Render.BuiltInBgmLibraryService.NoneId, local = PromptFlowStudio.Services.Render.BuiltInBgmLibraryService.LocalFileId;
+            if (Vm.StitchBgmPath is not { } p) return _bgmChoice == local ? local : none;
+            var presets = PromptFlowStudio.Services.Render.BuiltInBgmLibraryService.Presets;
+            for (var i = 0; i < presets.Length; i++)
+                if (string.Equals(p, _bgmLib.PathOf(presets[i]), StringComparison.OrdinalIgnoreCase)) return presets[i].Id;
+            return local;
+        }
+    }
+
+    private async Task OnBgmChoiceChanged(ChangeEventArgs e)
+    {
+        var id = e.Value as string ?? PromptFlowStudio.Services.Render.BuiltInBgmLibraryService.NoneId;
+        StopBgmPreview();
+        _bgmChoice = id;
+        if (id == PromptFlowStudio.Services.Render.BuiltInBgmLibraryService.NoneId || id == PromptFlowStudio.Services.Render.BuiltInBgmLibraryService.LocalFileId)
+        {
+            Vm.ClearStitchBgm();
+            return;
+        }
+        if (PromptFlowStudio.Services.Render.BuiltInBgmLibraryService.Find(id) is not { } preset || _bgmPresetBusy) return;
+        _bgmPresetBusy = true;
+        try
+        {
+            var path = await _bgmLib.EnsurePresetAsync(id);
+            var err = Vm.ApplyBgmPreset(path);
+            ShowToast(err is null ? "🎵 무료 BGM 적용 — " + preset.Label + " · 35%" : "❌ " + err);
+            if (err is not null) _bgmChoice = PromptFlowStudio.Services.Render.BuiltInBgmLibraryService.NoneId;
+        }
+        catch (Exception ex) { Program.Log("Storyboard.BgmPreset", ex); ShowToast("❌ " + PromptFlowStudio.Services.Render.StoryboardQuickStart.BgmPresetFailedMessage); }
+        finally { _bgmPresetBusy = false; }
+    }
+
+    private void ToggleBgmPreview()
+    {
+        if (_bgmPreviewUri is not null) { StopBgmPreview(); return; }
+        _bgmPreviewUri = PromptFlowStudio.Services.Render.BuiltInBgmLibraryService.ToAudioDataUri(Vm.StitchBgmPath);
+        if (_bgmPreviewUri is null) ShowToast("⚠ 미리듣기 불가 — 파일이 없거나 너무 큽니다(최대 4MB).");
+    }
+
+    private void StopBgmPreview() => _bgmPreviewUri = null;
+
+    private void ClearQuickBgm()
+    {
+        StopBgmPreview();
+        _bgmChoice = PromptFlowStudio.Services.Render.BuiltInBgmLibraryService.NoneId;
+        Vm.ClearStitchBgm();
     }
 
     // ── 🔄 라이브 렌더 상태(1.5초 PeriodicTimer) — 진행 컷 · 엔진 · 경과 · 오류 · 정체 시 워커 깨우기 ──
