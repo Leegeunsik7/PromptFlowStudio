@@ -1114,6 +1114,7 @@ public sealed class MainForm : Form
                 if (engineSel is not null) rq.FallbackCandidates = () => engineSel.All;
                 var appCfg = _services.GetRequiredService<PromptFlowStudio.Services.Configuration.AppSettingsManager>();
                 rq.SuppressFallback = () => appCfg.IsMockMode;
+                rq.ConcurrencyProvider = () => PromptFlowStudio.Services.Render.RenderQueueService.ConcurrencyFor(appCfg.RenderMode);   // ⚡ 클라우드 3 동시 · 로컬 GPU 1
             }
             var chartGen = _services.GetRequiredService<PromptFlowStudio.Services.Chart.ChartStillGeneratorService>();
             _services.GetRequiredService<PromptFlowStudio.Services.ProcessBridge.StockSuiteIpcBridge>().OnQuotePushed += chartGen.PushQuotes;   // 📈 IPC 실시세 → 차트 캐시

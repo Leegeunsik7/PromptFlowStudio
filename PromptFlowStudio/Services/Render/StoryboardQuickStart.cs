@@ -9,7 +9,7 @@ public enum QuickStartInputKind : byte { Empty, YouTubeUrl, LocalVideo, TextProm
 public enum QuickStartBlock : byte { None, Busy, EmptyDeck, EmptyPrompt, EngineNotReady }
 
 /// <summary>전송 그룹 라이브 렌더 상태 — 진행 컷 · 엔진 · 경과 · 오류(1.5초 폴링 스냅샷).</summary>
-public readonly record struct QuickLiveStatus(int Total, int Done, int Failed, int ActiveCut, int ActivePercent, int ElapsedSec, string? Engine, string? Error, string? Notice, bool WaitingOnOther);
+public readonly record struct QuickLiveStatus(int Total, int Done, int Failed, int ActiveCut, int ActivePercent, int ElapsedSec, string? Engine, string? Error, string? Notice, bool WaitingOnOther, int ActiveCount = 0);
 
 /// <summary>
 /// [PromptFlowStudio] 스토리보드 2단계 워크플로우(입력 → ✨ 15초 자동 구성 → 🎬 즉시 생성) 순수 판정기(BCL · 할당 최소).
@@ -193,7 +193,7 @@ public static class StoryboardQuickStart
     public static QuickLiveStatus BuildLiveStatus(IReadOnlyList<PromptFlowStudio.Services.Batch.BatchRenderJob>? snapshot, string? groupId, DateTimeOffset nowUtc)
     {
         if (snapshot is null || string.IsNullOrEmpty(groupId)) return default;
-        int total = 0, done = 0, failed = 0, activeCut = 0, activePct = 0, elapsed = 0, ordinal = 0;
+        int total = 0, done = 0, failed = 0, activeCut = 0, activePct = 0, elapsed = 0, ordinal = 0, active = 0;
         string? engine = null, error = null, notice = null;
         var otherBusy = false;
         for (var i = 0; i < snapshot.Count; i++)
@@ -214,16 +214,17 @@ public static class StoryboardQuickStart
                     error ??= string.IsNullOrWhiteSpace(j.ErrorMessage) ? (j.Status == PromptFlowStudio.Services.Batch.BatchJobStatus.Cancelled ? "컷 렌더가 취소되었습니다" : "컷 렌더 실패(원인 미상)") : j.ErrorMessage;
                     break;
                 case PromptFlowStudio.Services.Batch.BatchJobStatus.Processing:
+                    active++;
                     activeCut = j.CutIndex ?? total;
                     ordinal = total;
                     activePct = j.ProgressPercent;
                     engine = j.EngineKind;
                     notice = string.IsNullOrWhiteSpace(j.ErrorMessage) ? null : j.ErrorMessage;   // 일시 장애 재시도 · OOM 다운스케일 안내
-                    if (j.StartedAtUtc is { } s) elapsed = (int)Math.Max(0, (nowUtc - s).TotalSeconds);
+                    if (j.StartedAtUtc is { } s) elapsed = Math.Max(elapsed, (int)Math.Max(0, (nowUtc - s).TotalSeconds));   // ⚡ 병렬 — 가장 먼저 시작한 컷 기준
                     break;
             }
         }
-        return new QuickLiveStatus(total, done, failed, activeCut > 0 ? activeCut : ordinal, activePct, elapsed, engine, error, notice, otherBusy && activeCut == 0 && ordinal == 0);
+        return new QuickLiveStatus(total, done, failed, activeCut > 0 ? activeCut : ordinal, activePct, elapsed, engine, error, notice, otherBusy && activeCut == 0 && ordinal == 0, active);
     }
 
     /// <summary>라이브 한 줄 — 「[Wan 클라우드] 1/3컷 생성 중... (경과 18초)」.</summary>
@@ -231,6 +232,9 @@ public static class StoryboardQuickStart
     {
         if (s.Total <= 0) return "대기 중";
         var total = s.Total.ToString(CultureInfo.InvariantCulture);
+        if (s.ActiveCount > 1)   // ⚡ 클라우드 병렬 — 「[Wan 클라우드] 3컷 동시 생성 중... (완료 1/3 · 경과 42초)」
+            return "[" + EngineLabel(s.Engine) + "] " + s.ActiveCount.ToString(CultureInfo.InvariantCulture) + "컷 동시 생성 중... (완료 "
+                   + s.Done.ToString(CultureInfo.InvariantCulture) + "/" + total + " · 경과 " + s.ElapsedSec.ToString(CultureInfo.InvariantCulture) + "초)";
         if (s.ActiveCut > 0)
             return "[" + EngineLabel(s.Engine) + "] " + s.ActiveCut.ToString(CultureInfo.InvariantCulture) + "/" + total + "컷 생성 중... (경과 "
                    + s.ElapsedSec.ToString(CultureInfo.InvariantCulture) + "초 · " + s.ActivePercent.ToString(CultureInfo.InvariantCulture) + "%)";
@@ -252,7 +256,7 @@ public static class StoryboardQuickStart
     private static readonly char[] SepChars = { ',', ';' };
 
     // ── 🖼️ 컷 참조 썸네일 — WebView2 가 차단하는 원시 로컬 경로 대신 data URI(깨진 이미지 아이콘 원천 차단) ──
-    public const long MaxThumbBytes = 4L * 1024 * 1024;
+    public const long MaxThumbBytes = 6L * 1024 * 1024;
     private const int ThumbCacheCap = 32;
     private static readonly Dictionary<string, (DateTime Stamp, long Len, string Uri)> ThumbCache = new(StringComparer.OrdinalIgnoreCase);
     private static readonly object ThumbLock = new();
@@ -269,7 +273,7 @@ public static class StoryboardQuickStart
     };
 
     /// <summary>
-    /// 실존 로컬 이미지(≤ 4 MB) → <c>data:image/…;base64,…</c>. 부재 · 읽기 실패 · 과대 · 미지원 형식이면 null(→ <c>&lt;img&gt;</c> 미렌더).
+    /// 실존 로컬 이미지(≤ 6 MB) → <c>data:image/…;base64,…</c>. 부재 · 읽기 실패 · 과대 · 미지원 형식이면 null(→ <c>&lt;img&gt;</c> 미렌더).
     /// 경로 + <c>LastWriteTimeUtc</c> + 길이 키 캐시(최대 32건 · 초과 시 비움).
     /// </summary>
     public static string? TryGetImageDataUri(string? path)
@@ -313,4 +317,37 @@ public static class StoryboardQuickStart
     }
 
     public const string BgmPresetFailedMessage = "BGM 프리셋을 만들지 못했습니다(FFmpeg 확인).";
+
+    // ── ✅ 완성 배너 지속 상태(프로세스 단위) — 페이지 재진입 후에도 닫기 전까지 유지, 새 마스터는 다시 표시 ──
+    private static readonly object FinishedLock = new();
+    private static string? _finishedMaster;
+    private static bool _finishedDismissed;
+
+    /// <summary>완성 마스터 기록 — 다른 경로면 새 알림(닫힘 해제), 같은 경로면 닫힘 상태 유지.</summary>
+    public static void RememberFinished(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return;
+        lock (FinishedLock)
+        {
+            if (string.Equals(_finishedMaster, path, StringComparison.OrdinalIgnoreCase)) return;
+            _finishedMaster = path;
+            _finishedDismissed = false;
+        }
+    }
+
+    /// <summary>표시할 완성 마스터 — 닫힘 · 미기록 · 파일 부재면 null.</summary>
+    public static string? PendingFinished(Func<string, bool>? exists = null)
+    {
+        string? p;
+        lock (FinishedLock) p = _finishedDismissed ? null : _finishedMaster;
+        if (p is null) return null;
+        try { return (exists ?? File.Exists)(p) ? p : null; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { return null; }
+    }
+
+    /// <summary>배너 닫기(✕).</summary>
+    public static void DismissFinished()
+    {
+        lock (FinishedLock) _finishedDismissed = true;
+    }
 }

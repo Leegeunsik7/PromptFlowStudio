@@ -56,7 +56,7 @@ public partial class MultiCutTransitionModeTests
         Assert.Contains("StoryboardQuickStart.TryGetImageDataUri(path)", sb, StringComparison.Ordinal);
         Assert.DoesNotContain("try { return Media.ToPlaybackUrl(path); }", sb, StringComparison.Ordinal);
         Assert.Contains("onerror=\"this.style.display='none'\"", sb, StringComparison.Ordinal);
-        Assert.Contains("🖼️ 참조 추가", sb, StringComparison.Ordinal);
+        Assert.Contains("🖼️ 사진 추가", sb, StringComparison.Ordinal);
         Assert.Contains("OnCutRefPicked(cut, e)", sb, StringComparison.Ordinal);
         Assert.DoesNotContain("else { <span>T2V</span> }", sb, StringComparison.Ordinal);
 

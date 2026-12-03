@@ -85,6 +85,13 @@
                 <button class="sb-hero-pick" @onclick="PickQuickStartVideo" disabled="@qsBusy" title="mp4 · mov · mkv · webm">📂 로컬 영상</button>
             </div>
             <div class="sb-hero-kind" data-qs-kind="@(qsKind.ToString())">@(PromptFlowStudio.Services.Render.StoryboardQuickStart.KindLabel(qsKind))</div>
+            @if (qsKind == PromptFlowStudio.Services.Render.QuickStartInputKind.YouTubeUrl && !YtDlpReady)
+            {
+                <div class="sb-hero-note sb-hero-yt" data-ytdlp="missing" role="status">
+                    <span>ℹ yt-dlp 가 없어 유튜브 저해상도 썸네일(480×360)만 사용됩니다 — 설치하면 원본 영상에서 1080p 키프레임 사진을 추출합니다.</span>
+                    <button class="sb-tbtn" data-ytdlp-install="1" @onclick="InstallYtDlpAsync" disabled="@(_ytDlpInstalling || qsBusy)">@(_ytDlpInstalling ? "⏳ 설치 중…" : "⬇️ yt-dlp 고화질 추출기 설치")</button>
+                </div>
+            }
             <div class="sb-hero-acts">
                 <button class="sb-hero-btn compose" data-qs-compose="1" @onclick="ComposeQuickStartAsync" disabled="@(qsBusy || qsKind == PromptFlowStudio.Services.Render.QuickStartInputKind.Empty)"
                         title="입력을 컷별 프롬프트로 나눠 아래 컷 카드에 채웁니다 — 확인·수정 후 🚀 버튼으로 제작">
@@ -127,14 +134,16 @@
                     @if (RenderQueue.LastWorkerError is { } qsWorkerErr) { <div class="sb-hero-err" role="alert">⚠ 렌더 워커 오류(자동 재기동됨) — @qsWorkerErr</div> }
                 </div>
             }
-            @if (_masterPath is { } qsMaster)
+            @if (BannerMaster is { } qsMaster)
             {
-                <div class="sb-hero-banner ok" data-qs-done="1" role="status">
+                <div class="sb-hero-banner ok" data-qs-done="1" data-qs-done-persist="1" role="status">
                     <b>✅ 15초 영상 완성!</b>
                     <button class="sb-tbtn" @onclick="() => _qsPlay = !_qsPlay">@(_qsPlay ? "■ 닫기" : "▶ 바로 재생")</button>
                     <button class="sb-tbtn" @onclick="() => ApplyMasterAsLoginBg(qsMaster)" title="관리자 설정 › 로그인 배경 탭에서 미리 보고 저장">🖼️ 로그인 배경으로 적용</button>
                     <button class="sb-tbtn" @onclick="() => FolderLink.Reveal(qsMaster)">📂 폴더 열기</button>
+                    <button class="sb-tbtn" @onclick='() => Nav.NavigateTo("gallery")' title="미디어 갤러리에서 완성본 보기">🗂️ 미디어 갤러리</button>
                     <span class="sb-sub" title="@qsMaster">@(System.IO.Path.GetFileName(qsMaster))</span>
+                    <button class="sb-recent-del" data-qs-done-dismiss="1" @onclick="DismissFinishedBanner" title="완성 알림 닫기">✕</button>
                 </div>
                 @if (_qsPlay) { <video class="sb-hero-vid" src="@(Media.ToPlaybackUrl(qsMaster))" controls autoplay preload="metadata"></video> }
             }
@@ -437,11 +446,18 @@
                 </div>
                 <div class="sb-cd-body">
                     <div class="sb-cd-thumb" title="@(cutRef ?? "참조 이미지 없음 — 텍스트→영상")">
-                        @if (QuickThumbUrl(cutRef) is { } cutThumb) { <img src="@cutThumb" alt="컷 참조" loading="lazy" onerror="this.style.display='none'" /> }
+                        @if (QuickThumbUrl(cutRef) is { } cutThumb)
+                        {
+                            <div class="sb-cd-refswap" data-cut-ref="swap" title="클릭해 다른 사진으로 교체">
+                                <img src="@cutThumb" alt="컷 참조" loading="lazy" onerror="this.style.display='none'" />
+                                <span class="sb-cd-refswap-h">🔄 사진 교체</span>
+                                <InputFile class="sb-openinput" OnChange="e => OnCutRefPicked(cut, e)" accept="image/png,image/jpeg,image/webp,image/bmp" aria-label="컷 참조 사진 교체" />
+                            </div>
+                        }
                         else
                         {
                             <div class="sb-cd-refadd" data-cut-ref="add">
-                                🖼️ 참조 추가
+                                🖼️ 사진 추가
                                 <InputFile class="sb-openinput" OnChange="e => OnCutRefPicked(cut, e)" accept="image/png,image/jpeg,image/webp,image/bmp" aria-label="컷 참조 이미지 추가" />
                             </div>
                         }
@@ -1705,6 +1721,11 @@
     .sb-cd-body { display: flex; gap: 10px; align-items: stretch; }
     .sb-cd-refadd { position: relative; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; font: 700 11px inherit; color: var(--text-secondary); cursor: pointer; overflow: hidden; }
     .sb-cd-refadd:hover { color: var(--text-primary, inherit); background: var(--line); }
+    .sb-cd-refswap { position: relative; width: 100%; height: 100%; cursor: pointer; overflow: hidden; }
+    .sb-cd-refswap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .sb-cd-refswap-h { position: absolute; inset: auto 0 0 0; padding: 2px 0; text-align: center; font: 700 10px inherit; color: #fff; background: rgba(0, 0, 0, .55); opacity: 0; transition: opacity .15s; pointer-events: none; }
+    .sb-cd-refswap:hover .sb-cd-refswap-h { opacity: 1; }
+    .sb-hero-yt { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     .sb-bgm-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
     .sb-bgm-sel { flex: 1 1 180px; min-width: 0; padding: 7px 8px; border-radius: 10px; border: 1px solid var(--line); background: var(--card-2); color: var(--text-secondary); font: 600 12.5px inherit; }
     .sb-bgm-play { white-space: nowrap; }
@@ -3694,14 +3715,14 @@
         return PromptFlowStudio.Services.Render.StoryboardQuickStart.TryGetImageDataUri(path);   // 🖼️ WebView2 차단 원시 경로 대신 data URI · 부재 시 null(깨진 아이콘 금지)
     }
 
-    /// <summary>🖼️ 컷 카드 [참조 추가] — 이미지(≤ 8MB)를 미디어 폴더에 저장 후 컷 전용 I2V 참조로 지정.</summary>
+    /// <summary>🖼️ 컷 카드 [사진 추가 / 🔄 교체] — 이미지(≤ 6MB · 썸네일 상한과 동일)를 미디어 폴더에 저장 후 컷 전용 I2V 참조로 지정.</summary>
     private async Task OnCutRefPicked(PromptFlowStudio.Services.Storyboard.StoryboardCut cut, InputFileChangeEventArgs e)
     {
         var file = e.File;
         if (file is null) return;
-        const long maxSize = 8L * 1024 * 1024;
+        const long maxSize = PromptFlowStudio.Services.Render.StoryboardQuickStart.MaxThumbBytes;
         if (PromptFlowStudio.Services.Render.StoryboardQuickStart.ImageMimeOf(file.Name) is null) { ShowToast("❌ png / jpg / webp / bmp 이미지만 참조로 쓸 수 있습니다."); return; }
-        if (file.Size <= 0 || file.Size > maxSize) { ShowToast("❌ 참조 이미지는 8MB 이하여야 합니다."); return; }
+        if (file.Size <= 0 || file.Size > maxSize) { ShowToast("❌ 참조 사진은 6MB 이하여야 합니다."); return; }
         string? savePath = null;
         try
         {
@@ -3978,6 +3999,41 @@
     {
         try { if (PromptFlowStudio.Services.Render.StoryboardQuickStart.EnsureQueueRunning(RenderQueue)) ShowToast(PromptFlowStudio.Services.Render.StoryboardQuickStart.QueueResumedNotice); }
         catch (Exception ex) { Program.Log("Storyboard.ResumeQueue", ex); }
+    }
+
+    // ── ✅ 완성 배너 지속 표시 — 페이지 이동 후 복귀해도 닫기(✕) 전까지 유지 · 새 제작 진행 중엔 숨김 ──
+    private string? BannerMaster
+    {
+        get
+        {
+            if (_masterPath is { } m) PromptFlowStudio.Services.Render.StoryboardQuickStart.RememberFinished(m);
+            return QsInFlight ? null : PromptFlowStudio.Services.Render.StoryboardQuickStart.PendingFinished();
+        }
+    }
+
+    private void DismissFinishedBanner()
+    {
+        PromptFlowStudio.Services.Render.StoryboardQuickStart.DismissFinished();
+        _qsPlay = false;
+    }
+
+    // ── ⬇️ yt-dlp 고화질 추출기(사용자 클릭 시에만 설치) ──
+    private bool? _ytDlpReady;
+    private bool _ytDlpInstalling;
+    private bool YtDlpReady => _ytDlpReady ??= PromptFlowStudio.Services.Render.YtDlpProvisioner.Resolve() is not null;
+
+    private async Task InstallYtDlpAsync()
+    {
+        if (_ytDlpInstalling) return;
+        _ytDlpInstalling = true;
+        try
+        {
+            var r = await PromptFlowStudio.Services.Render.YtDlpProvisioner.EnsureAvailableAsync();
+            _ytDlpReady = r.Ok;
+            ShowToast((r.Ok ? "✅ " : "❌ ") + r.Message);
+        }
+        catch (Exception ex) { Program.Log("Storyboard.YtDlpInstall", ex); ShowToast("❌ yt-dlp 설치 실패"); }
+        finally { _ytDlpInstalling = false; }
     }
 
     /// <summary>🎞️ 완성본 → 관리자 설정 로그인 배경 탭(미리 선택 · 저장은 관리자 게이트 후 명시 클릭).</summary>

@@ -74,6 +74,17 @@ public sealed class VideoHighlightRemixService
     public static readonly string[] LocalVideoExtensions = { ".mp4", ".mov", ".mkv", ".webm" };
     public static readonly double[] UniformFractions = { 0.15, 0.50, 0.85 };
 
+    /// <summary>참조 사진 I2V 정체성 보존(구도는 고정하지 않음 — 다이내믹 카메라 허용).</summary>
+    public const string DynamicIdentitySuffix = "preserve subject identity and architecture of the photo, dynamic cinematic camera, dramatic lighting";
+
+    /// <summary>컷 ①②③ 다이내믹 시네마틱 모션(오프닝 항공 접근 → 측면 건축 글라이드 → 로우앵글 틸트 피날레).</summary>
+    public static readonly string[] DynamicMotion =
+    {
+        "opening, sweeping wide aerial approach, twilight light trails, dramatic reveal",
+        "highlight, smooth lateral architectural glide, volumetric light reflections, depth",
+        "finale, dramatic low-angle upward tilt, golden bokeh, atmospheric glow",
+    };
+
     /// <summary>1클릭 업그레이드 프리셋(칩 라벨, 방향 문구).</summary>
     public static readonly (string Label, string Direction)[] Presets =
     {
@@ -303,12 +314,12 @@ public sealed class VideoHighlightRemixService
         };
     }
 
-    /// <summary>단일 프레임(시크 null = 첫 프레임) · 긴 변 1280 · <c>.part</c> 라 먹서 명시.</summary>
+    /// <summary>단일 프레임(시크 null = 첫 프레임) · 원본 해상도(최대 폭 1920 · 1080p) · <c>.part</c> 라 먹서 명시.</summary>
     public static string[] BuildFrameArgs(string videoPath, double? seekSec, string outputPath)
     {
         var list = new List<string>(22) { "-y", "-hide_banner", "-loglevel", "error", "-nostdin" };
         if (seekSec is double s && s > 0) { list.Add("-ss"); list.Add(s.ToString("0.###", CultureInfo.InvariantCulture)); }
-        list.AddRange(new[] { "-i", videoPath, "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2", "-q:v", "2", "-c:v", "mjpeg", "-f", "image2", "-update", "1", outputPath });
+        list.AddRange(new[] { "-i", videoPath, "-frames:v", "1", "-vf", "scale='min(1920,iw)':-2", "-q:v", "2", "-c:v", "mjpeg", "-f", "image2", "-update", "1", outputPath });
         return list.ToArray();
     }
 
@@ -544,14 +555,9 @@ public sealed class VideoHighlightRemixService
         if (subject.Length == 0) subject = SeriesAutopilotPlanner.Clip(rawTitle, MaxTitleLength);
         subject = SeriesAutopilotPlanner.Clip(subject, MaxTitleLength);
         var anchored = mode != HighlightRemixMode.TextOnly;
-        var keep = anchored ? "keep the composition and subject of the reference frame" : "cohesive subject and setting across cuts";
-
-        string[] motion =
-        {
-            "opening hook, slow push in, establishing atmosphere",
-            "peak highlight moment, dynamic tracking motion, energetic pacing",
-            "finale, smooth pull back reveal, satisfying ending",
-        };
+        // 🎥 정지 슬라이드 방지 — 구도 고정 문구 대신 피사체/건축 정체성만 보존하고 카메라 · 조명은 적극적으로 움직이게.
+        var keep = anchored ? DynamicIdentitySuffix : "cohesive subject and setting across cuts";
+        var motion = DynamicMotion;
         string[] capKo = { "① 시작", "② 하이라이트", "③ 피날레" };
         string[] capEn = { "Opening", "Highlight", "Finale" };
 
@@ -628,7 +634,7 @@ public sealed class VideoHighlightRemixService
     private static string? DefaultFfmpeg() => FfmpegLocator.Locate().Path;
 
     private static string? DefaultYtDlp()
-        => CliPathResolver.GetExecutablePath("yt-dlp", OperatingSystem.IsWindows() ? "yt-dlp.exe" : "yt-dlp");
+        => YtDlpProvisioner.Resolve();   // ⬇️ %LocalAppData%/PromptFlowStudio/Tools/yt-dlp/yt-dlp.exe → PATH
 
     private static Task<ProcessResult> DefaultRunAsync(string exe, IReadOnlyList<string> args, CancellationToken ct)
         => ProcessRunner.RunAsync(exe, args, ct: ct);

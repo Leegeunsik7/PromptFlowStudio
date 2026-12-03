@@ -137,9 +137,9 @@ public sealed partial class RenderQueueService : IRenderQueueService
             var i = IndexOf(jobId);
             if (i < 0) return false;
             var job = Queue[i];
-            if (job.Status == BatchJobStatus.Processing && ReferenceEquals(job, _activeJob))
+            if (job.Status == BatchJobStatus.Processing && _activeJobs.TryGetValue(job, out var running))
             {
-                cts = _activeCts;
+                cts = running;
                 if (cts is null || cts.IsCancellationRequested) return false;   // 이미 취소 진행 중 — 중복 통지 차단
                 job.UserCancelRequested = true;   // 사용자 의도 취소 → 저널 UserCanceled(좀비 회수 차단)
             }
@@ -156,20 +156,22 @@ public sealed partial class RenderQueueService : IRenderQueueService
     public int CancelJobGroup(string stitchGroupId)
     {
         if (string.IsNullOrEmpty(stitchGroupId)) return 0;
-        CancellationTokenSource? cts = null;
+        List<CancellationTokenSource>? toCancel = null;
         var n = 0;
         lock (_gate)
         {
-            // 단일 잠금 하 — 대기 컷을 먼저 Cancelled 로 확정해 워커가 다음 컷을 집어가지 못하게 한 뒤 진행 컷 취소
+            // 단일 잠금 하 — 대기 컷을 먼저 Cancelled 로 확정해 워커가 다음 컷을 집어가지 못하게 한 뒤 진행 컷(병렬 포함) 취소
             for (var i = 0; i < Queue.Count; i++)
             {
                 var job = Queue[i];
                 if (!FFmpegVideoStitchService.IsInGroup(job, stitchGroupId)) continue;   // 스토리보드 전송 그룹(메타) 포함
                 if (job.Status is BatchJobStatus.Queued or BatchJobStatus.Pending) { job.Status = BatchJobStatus.Cancelled; n++; }
-                else if (job.Status == BatchJobStatus.Processing && ReferenceEquals(job, _activeJob) && _activeCts is { IsCancellationRequested: false } a) { job.UserCancelRequested = true; cts = a; n++; }
+                else if (job.Status == BatchJobStatus.Processing && _activeJobs.TryGetValue(job, out var a) && !a.IsCancellationRequested)
+                { job.UserCancelRequested = true; (toCancel ??= new List<CancellationTokenSource>(MaxConcurrentCloudJobs)).Add(a); n++; }
             }
         }
-        if (cts is not null) { try { cts.Cancel(); } catch (ObjectDisposedException) { } }   // 엔진 프로세스 킬 + ComfyUI /interrupt 전파
+        if (toCancel is not null)
+            foreach (var c in toCancel) { try { c.Cancel(); } catch (ObjectDisposedException) { } }   // 엔진 프로세스 킬 + ComfyUI /interrupt 전파
         if (n > 0) { Raise(); PersistCheckpoint(); }
         return n;
     }
@@ -338,34 +340,117 @@ public sealed partial class RenderQueueService : IRenderQueueService
         }
     }
 
+    // ── ⚡ 클라우드 병렬 렌더 — 클라우드/Mock 은 최대 3 동시(원격 API · 로컬 VRAM 무관), 로컬 GPU(ComfyUI)는 1(VRAM 과부하 금지) ──
+    /// <summary>클라우드 렌더 모드 동시 실행 상한.</summary>
+    public const int MaxConcurrentCloudJobs = 3;
+
+    /// <summary>렌더 모드 → 동시 실행 수(Cloud · Mock = <see cref="MaxConcurrentCloudJobs"/>, 그 외 로컬 GPU = 1).</summary>
+    public static int ConcurrencyFor(string? renderMode)
+        => string.Equals(renderMode, RenderEngineKind.Cloud, StringComparison.OrdinalIgnoreCase)
+           || string.Equals(renderMode, RenderEngineKind.Mock, StringComparison.OrdinalIgnoreCase) ? MaxConcurrentCloudJobs : 1;
+
+    /// <summary>동시 실행 수 공급자(null = 1 · 직렬). 호출 예외는 1 로 폴백 · [1, <see cref="MaxConcurrentCloudJobs"/>] 로 고정.</summary>
+    public Func<int>? ConcurrencyProvider { get; set; }
+
+    private readonly Dictionary<BatchRenderJob, CancellationTokenSource> _activeJobs = new();
+    private static readonly TimeSpan DispatchPollInterval = TimeSpan.FromMilliseconds(400);
+
+    /// <summary>현재 처리 중 작업 수.</summary>
+    public int ActiveJobCount { get { lock (_gate) return _activeJobs.Count; } }
+
+    /// <summary>이번 디스패치의 동시 실행 상한.</summary>
+    public int CurrentConcurrency()
+    {
+        int n;
+        try { n = ConcurrencyProvider?.Invoke() ?? 1; }
+        catch (Exception ex) { Program.Log("RenderQueue.Concurrency", ex); n = 1; }
+        return n < 1 ? 1 : n > MaxConcurrentCloudJobs ? MaxConcurrentCloudJobs : n;
+    }
+
+    /// <summary>🔗 마지막 프레임 체인 대상 컷 — 처리 중인 직전 컷의 산출물을 앵커로 받아야 하므로 병렬 시작 금지(잠금 하 호출).</summary>
+    private bool IsChainBlockedLocked(BatchRenderJob candidate)
+    {
+        foreach (var kv in _activeJobs)
+        {
+            var p = kv.Key;
+            if (MultiCutContinuity.ShouldChainStoryboardCut(p) && ReferenceEquals(MultiCutContinuity.FindNextGroupCut(Queue, p), candidate)) return true;
+            if (MultiDurationPlanner.ShouldChainLastFrame(p) && ReferenceEquals(MultiDurationPlanner.FindNextCut(Queue, p), candidate)) return true;
+        }
+        return false;
+    }
+
     public async Task ProcessQueueAsync(CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested)
+        List<Task>? inflight = null;
+        try
         {
-            await WaitIfPausedAsync(ct).ConfigureAwait(false);
-            if (TryVramAutoPause()) continue;   // 위험 수준 — 다음 루프에서 재개 대기
-            if (TryDiskAutoPause()) continue;   // 디스크 부족 — 동일
-
-            BatchRenderJob? job = null;
-            CancellationTokenSource jobCts;
-            lock (_gate)
+            while (!ct.IsCancellationRequested)
             {
-                for (var i = 0; i < Queue.Count; i++)
-                {
-                    if (Queue[i].Status == BatchJobStatus.Queued) { job = Queue[i]; break; }
-                }
-                if (job is null) { _workerRunning = false; return; }
-                job.Status = BatchJobStatus.Processing;
-                job.ProgressPercent = 0;
-                ResetRunInfo(job);
-                job.StartedAtUtc = EtaClock().ToUniversalTime();   // ⏱️ 작업별 경과/남은 시간 기준점
-                jobCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                _activeJob = job;
-                _activeCts = jobCts;
-            }
-            Raise();
-            PersistCheckpoint();   // ♻️ 렌더 시작 기록 — 비정상 종료 시 재기동에서 '중단됨' 판정 근거
+                await WaitIfPausedAsync(ct).ConfigureAwait(false);
+                if (TryVramAutoPause()) continue;   // 위험 수준 — 다음 루프에서 재개 대기
+                if (TryDiskAutoPause()) continue;   // 디스크 부족 — 동일
 
+                if (inflight is not null)
+                    for (var t = inflight.Count - 1; t >= 0; t--) if (inflight[t].IsCompleted) inflight.RemoveAt(t);
+                var limit = CurrentConcurrency();
+                BatchRenderJob? job = null;
+                CancellationTokenSource? jobCts = null;
+                var waitSlot = false;
+                lock (_gate)
+                {
+                    if (_activeJobs.Count >= limit) waitSlot = true;
+                    else
+                    {
+                        for (var i = 0; i < Queue.Count; i++)
+                        {
+                            if (Queue[i].Status == BatchJobStatus.Queued && (_activeJobs.Count == 0 || !IsChainBlockedLocked(Queue[i]))) { job = Queue[i]; break; }
+                        }
+                        if (job is null)
+                        {
+                            if (_activeJobs.Count == 0) { _workerRunning = false; return; }
+                            waitSlot = true;   // 체인 대기 · 진행 중 작업 완료 후 재판정
+                        }
+                        else
+                        {
+                            job.Status = BatchJobStatus.Processing;
+                            job.ProgressPercent = 0;
+                            ResetRunInfo(job);
+                            job.StartedAtUtc = EtaClock().ToUniversalTime();   // ⏱️ 작업별 경과/남은 시간 기준점
+                            jobCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                            _activeJobs[job] = jobCts;
+                            _activeJob = job;
+                            _activeCts = jobCts;
+                        }
+                    }
+                }
+                if (waitSlot)
+                {
+                    // 슬롯/체인 대기 — 진행 작업 완료 또는 짧은 주기(신규 적재 · 상한 변경 반영)
+                    var delay = Task.Delay(DispatchPollInterval, ct);
+                    if (inflight is { Count: > 0 }) { inflight.Add(delay); await Task.WhenAny(inflight).ConfigureAwait(false); inflight.Remove(delay); }
+                    else await delay.ConfigureAwait(false);
+                    continue;
+                }
+                Raise();
+                PersistCheckpoint();   // ♻️ 렌더 시작 기록 — 비정상 종료 시 재기동에서 '중단됨' 판정 근거
+
+                if (limit <= 1 && inflight is not { Count: > 0 }) await RunJobAsync(job!, jobCts!, ct).ConfigureAwait(false);   // 직렬(기존 동작 그대로)
+                else (inflight ??= new List<Task>(MaxConcurrentCloudJobs + 1)).Add(RunJobAsync(job!, jobCts!, ct));
+            }
+        }
+        finally
+        {
+            if (inflight is { Count: > 0 })
+            {
+                try { await Task.WhenAll(inflight).ConfigureAwait(false); }
+                catch (Exception ex) when (ex is OperationCanceledException) { }   // 작업별 예외는 RunJobAsync 내부 격리
+            }
+        }
+    }
+
+    /// <summary>단일 작업 실행 — 엔진/시뮬레이션 · QC 자가 치유 · 완료/취소/격리 판정 · 체인/합본 후처리(예외 격리).</summary>
+    private async Task RunJobAsync(BatchRenderJob job, CancellationTokenSource jobCts, CancellationToken ct)
+    {
             var startedAt = DateTimeOffset.Now;
             try
             {
@@ -375,7 +460,7 @@ public sealed partial class RenderQueueService : IRenderQueueService
                     await guard.RunGatedAsync(async c => { await ExecuteOnEngineAsync(engine, job, c).ConfigureAwait(false); return true; }, jobCts.Token).ConfigureAwait(false);
                 else if (engine is { IsAvailable: true }) await ExecuteOnEngineAsync(engine, job, jobCts.Token).ConfigureAwait(false);
                 else await SimulateAsync(job, jobCts.Token).ConfigureAwait(false);
-                if (await TryQcSelfHealAsync(job, jobCts.Token).ConfigureAwait(false)) continue;   // 🩺 정지/검정/손상 → 학습 기록 + 1회 안정화 재시도(Queued 복귀)
+                if (await TryQcSelfHealAsync(job, jobCts.Token).ConfigureAwait(false)) return;   // 🩺 정지/검정/손상 → 학습 기록 + 1회 안정화 재시도(Queued 복귀)
                 lock (_gate)
                 {
                     job.ProgressPercent = 100;
@@ -417,12 +502,19 @@ public sealed partial class RenderQueueService : IRenderQueueService
             }
             finally
             {
-                lock (_gate) { _activeJob = null; _activeCts = null; }
+                lock (_gate)
+                {
+                    _activeJobs.Remove(job);
+                    if (ReferenceEquals(_activeJob, job))
+                    {
+                        _activeJob = null; _activeCts = null;
+                        foreach (var kv in _activeJobs) { _activeJob = kv.Key; _activeCts = kv.Value; break; }   // 남은 병렬 작업 대표
+                    }
+                }
                 jobCts.Dispose();
                 Raise();
                 PersistCheckpoint();
             }
-        }
     }
 
     /// <summary>
@@ -1005,6 +1097,8 @@ public sealed partial class RenderQueueService : IRenderQueueService
             // 🛑 정상 종료: 처리 중 작업을 즉시 Queued 로 복귀(워커 취소 경로와 동일 의미) — 비동기 워커가 기록하기 전에
             //    프로세스가 끝나도 재기동 시 '이전 세션에서 중단됨'(Failed) 오판 없이 Pending 으로 복원된다.
             if (_activeJob is { Status: BatchJobStatus.Processing } active) { active.Status = BatchJobStatus.Queued; active.ProgressPercent = 0; }
+            foreach (var kv in _activeJobs)
+                if (kv.Key.Status == BatchJobStatus.Processing) { kv.Key.Status = BatchJobStatus.Queued; kv.Key.ProgressPercent = 0; }   // ⚡ 병렬 작업 전부
         }
         PersistCheckpoint();   // 동기 플러시(실패 격리) — 취소 전 최종 스냅샷 확정
         try { _shutdown.Cancel(); } catch (ObjectDisposedException) { }
@@ -1067,6 +1161,9 @@ public sealed partial class RenderQueueService : IRenderQueueService
                 {
                     _lastWorkerError = ex.Message;
                     if (_activeJob is { Status: BatchJobStatus.Processing } stuck) { stuck.Status = BatchJobStatus.Queued; stuck.ProgressPercent = 0; }   // 처리 중 고착 → 재처리 대상
+                    foreach (var kv in _activeJobs)
+                        if (kv.Key.Status == BatchJobStatus.Processing) { kv.Key.Status = BatchJobStatus.Queued; kv.Key.ProgressPercent = 0; }
+                    _activeJobs.Clear(); _activeJob = null; _activeCts = null;
                 }
                 Program.Log("RenderQueue.Worker", ex);
             }

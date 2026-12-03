@@ -716,7 +716,7 @@ public static class SystemHealthProbe
             catch (Exception ex) when (ex is not OutOfMemoryException) { free = null; }
         }
         var ff = Found(resolveFfmpeg ?? (() => FfmpegLocator.Locate().Path));
-        var yt = Found(resolveYtDlp ?? (() => PromptFlowStudio.Services.Engines.CliPathResolver.GetExecutablePath("yt-dlp", OperatingSystem.IsWindows() ? "yt-dlp.exe" : "yt-dlp")));
+        var yt = Found(resolveYtDlp ?? (() => YtDlpProvisioner.Resolve()));   // ⬇️ 앱 관리 경로(Tools/yt-dlp) → PATH
         var name = drive.TrimEnd('\\', '/');   // "C:\" → "C:" · 유닉스 "/" 는 그대로
         return new SystemHealthSnapshot(name.Length > 0 ? name : drive, free, ff, yt, now ?? DateTimeOffset.Now);
     }
