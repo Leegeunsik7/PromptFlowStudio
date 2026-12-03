@@ -149,7 +149,7 @@
             }
         </section>
 
-        <button class="sb-adv-tog" data-storyboard-advanced="@(_showAdvancedPanels ? "open" : "closed")" @onclick="() => _showAdvancedPanels = !_showAdvancedPanels">
+        <button class="sb-adv-tog" data-storyboard-advanced="@(_showAdvancedPanels ? "open" : "closed")" @onclick="ToggleAdvancedPanels">
             @(_showAdvancedPanels ? "▴" : "▾") ⚙️ 고급 설정 <span class="sb-sub">화면 비율 · 자막/BGM · 기준 이미지/저장</span>
         </button>
         @if (_showAdvancedPanels)
@@ -181,13 +181,15 @@
                             <option value="@bc.Key">@bc.Value</option>
                         }
                     </select>
-                    <button class="sb-tbtn sb-bgm-play" data-bgm-preview="@(_bgmPreviewUri is null ? "stopped" : "playing")" @onclick="ToggleBgmPreview"
-                            disabled="@(Vm.StitchBgmPath is null || _bgmPresetBusy)" title="선택한 BGM을 앱 안에서 바로 들어봅니다">@(_bgmPreviewUri is null ? "▶ 미리듣기" : "⏹ 정지")</button>
+                    <button class="sb-tbtn sb-bgm-play" data-bgm-preview="@(_bgmPreviewPlaying ? "playing" : "stopped")" @onclick="ToggleBgmPreview"
+                            disabled="@(BgmChoiceValue == PromptFlowStudio.Services.Render.BuiltInBgmLibraryService.NoneId || Vm.StitchBgmPath is null || _bgmPresetBusy)" title="선택한 BGM을 앱 안에서 바로 들어봅니다">@(_bgmPreviewPlaying ? "⏹ 정지" : "▶ 미리듣기")</button>
                 </div>
+                @* 숨김 미리듣기 플레이어 — src 는 JS interop(pfsBgmPreview.play)로 1회 주입(수 MB data URI 를 렌더 diff 에 싣지 않음) *@
+                <audio id="@BgmPreviewAudioId" hidden preload="none" @onended="OnBgmPreviewEnded"></audio>
                 @if (_bgmPresetBusy) { <p class="sb-adv-d">🎼 무료 BGM 합성 중… (최초 1회 · 수 초)</p> }
-                @if (_bgmPreviewUri is not null)
+                @if (PromptFlowStudio.Services.Render.StoryboardQuickStart.BgmAppliedLabel(_bgmLib.FindByPath(Vm.StitchBgmPath), Vm.StitchBgmPath, Vm.StitchBgmVolumePct) is { } bgmApplied)
                 {
-                    <audio src="@_bgmPreviewUri" autoplay @onended="StopBgmPreview"></audio>
+                    <p class="sb-adv-d sb-bgm-applied" data-bgm-applied="1">✅ @bgmApplied</p>
                 }
                 @if (Vm.StitchBgmPath is null && _bgmChoice == PromptFlowStudio.Services.Render.BuiltInBgmLibraryService.LocalFileId)
                 {
@@ -2447,6 +2449,7 @@
         try { _stitchCts?.Cancel(); } catch (ObjectDisposedException) { }   // 수동 합본 중 화면 이탈 → ffmpeg 취소(소유 해제는 합본 finally)
         try { _remixCts?.Cancel(); } catch (ObjectDisposedException) { }    // 🎞️ 리믹스 중 이탈 → ffmpeg/yt-dlp 취소 · 임시 다운로드 삭제(소유 해제는 리믹스 finally)
         StudioNav.Requested -= OnStudioRequested;
+        _ = StopBgmPreviewAsync();   // 🎼 화면 이탈 → 미리듣기 정지(예외 격리 · fire-and-forget)
         Jobs.OnChange -= OnStateChanged;
         Jobs.OnCompleted -= OnJobsCompleted;
         RenderQueue.OnChange -= OnRenderQueueChanged;
@@ -3841,7 +3844,8 @@
     private readonly PromptFlowStudio.Services.Render.BuiltInBgmLibraryService _bgmLib = new();
     private string _bgmChoice = PromptFlowStudio.Services.Render.BuiltInBgmLibraryService.NoneId;
     private bool _bgmPresetBusy;
-    private string? _bgmPreviewUri;
+    private bool _bgmPreviewPlaying;
+    private const string BgmPreviewAudioId = "sb-bgm-preview-audio";
 
     /// <summary>드롭다운 표시값 — 활성 BGM 이 내장 프리셋 파일이면 그 ID, 다른 파일이면 로컬, 없으면 사용자 선택(없음/로컬).</summary>
     private string BgmChoiceValue
@@ -3850,17 +3854,14 @@
         {
             const string none = PromptFlowStudio.Services.Render.BuiltInBgmLibraryService.NoneId, local = PromptFlowStudio.Services.Render.BuiltInBgmLibraryService.LocalFileId;
             if (Vm.StitchBgmPath is not { } p) return _bgmChoice == local ? local : none;
-            var presets = PromptFlowStudio.Services.Render.BuiltInBgmLibraryService.Presets;
-            for (var i = 0; i < presets.Length; i++)
-                if (string.Equals(p, _bgmLib.PathOf(presets[i]), StringComparison.OrdinalIgnoreCase)) return presets[i].Id;
-            return local;
+            return _bgmLib.FindByPath(p)?.Id ?? local;
         }
     }
 
     private async Task OnBgmChoiceChanged(ChangeEventArgs e)
     {
         var id = e.Value as string ?? PromptFlowStudio.Services.Render.BuiltInBgmLibraryService.NoneId;
-        StopBgmPreview();
+        await StopBgmPreviewAsync();
         _bgmChoice = id;
         if (id == PromptFlowStudio.Services.Render.BuiltInBgmLibraryService.NoneId || id == PromptFlowStudio.Services.Render.BuiltInBgmLibraryService.LocalFileId)
         {
@@ -3873,25 +3874,48 @@
         {
             var path = await _bgmLib.EnsurePresetAsync(id);
             var err = Vm.ApplyBgmPreset(path);
-            ShowToast(err is null ? "🎵 무료 BGM 적용 — " + preset.Label + " · 35%" : "❌ " + err);
+            ShowToast(err is null ? "🎵 무료 BGM 적용 — " + preset.ShortName + " · 35% 자동 믹싱" : "❌ " + err);
             if (err is not null) _bgmChoice = PromptFlowStudio.Services.Render.BuiltInBgmLibraryService.NoneId;
         }
         catch (Exception ex) { Program.Log("Storyboard.BgmPreset", ex); ShowToast("❌ " + PromptFlowStudio.Services.Render.StoryboardQuickStart.BgmPresetFailedMessage); }
         finally { _bgmPresetBusy = false; }
     }
 
-    private void ToggleBgmPreview()
+    private async Task ToggleBgmPreview()
     {
-        if (_bgmPreviewUri is not null) { StopBgmPreview(); return; }
-        _bgmPreviewUri = PromptFlowStudio.Services.Render.BuiltInBgmLibraryService.ToAudioDataUri(Vm.StitchBgmPath);
-        if (_bgmPreviewUri is null) ShowToast("⚠ 미리듣기 불가 — 파일이 없거나 너무 큽니다(최대 4MB).");
+        if (_bgmPreviewPlaying) { await StopBgmPreviewAsync(); return; }
+        var uri = PromptFlowStudio.Services.Render.BuiltInBgmLibraryService.ToAudioDataUri(Vm.StitchBgmPath);
+        if (uri is null) { ShowToast("⚠ 미리듣기 불가 — 파일이 없거나 너무 큽니다(최대 8MB)."); return; }
+        try { _bgmPreviewPlaying = await JS.InvokeAsync<bool>("pfsBgmPreview.play", BgmPreviewAudioId, uri); }
+        catch (Exception ex) when (ex is JSException or JSDisconnectedException or TaskCanceledException or InvalidOperationException)
+        {
+            Program.Log("Storyboard.BgmPreview", ex);
+            _bgmPreviewPlaying = false;
+        }
+        if (!_bgmPreviewPlaying) ShowToast("⚠ 미리듣기를 재생하지 못했습니다.");
     }
 
-    private void StopBgmPreview() => _bgmPreviewUri = null;
+    /// <summary>&lt;audio&gt; onended — 끝까지 재생되면 버튼을 ▶ 미리듣기로 복귀.</summary>
+    private void OnBgmPreviewEnded() => _bgmPreviewPlaying = false;
 
-    private void ClearQuickBgm()
+    private async Task StopBgmPreviewAsync()
     {
-        StopBgmPreview();
+        if (!_bgmPreviewPlaying) return;
+        _bgmPreviewPlaying = false;
+        try { await JS.InvokeVoidAsync("pfsBgmPreview.stop", BgmPreviewAudioId); }
+        catch (Exception ex) when (ex is JSException or JSDisconnectedException or TaskCanceledException or InvalidOperationException or ObjectDisposedException) { }
+    }
+
+    /// <summary>⚙️ 고급 설정 접기/펼치기 — 접으면 숨김 &lt;audio&gt; 가 DOM 에서 빠지므로 미리듣기 먼저 정지.</summary>
+    private async Task ToggleAdvancedPanels()
+    {
+        if (_showAdvancedPanels) await StopBgmPreviewAsync();
+        _showAdvancedPanels = !_showAdvancedPanels;
+    }
+
+    private async Task ClearQuickBgm()
+    {
+        await StopBgmPreviewAsync();
         _bgmChoice = PromptFlowStudio.Services.Render.BuiltInBgmLibraryService.NoneId;
         Vm.ClearStitchBgm();
     }

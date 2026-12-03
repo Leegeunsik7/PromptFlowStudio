@@ -1,17 +1,17 @@
-# STATUS (2026-12-03) — AI 사진 리믹스: 1080p 키프레임 · 다이내믹 I2V · 클라우드 3컷 병렬 · 완성 배너 지속
+# STATUS (2026-12-03) — 스토리보드 내장 무료 BGM 4종 + 앱 내 미리듣기
 ## 수정
-- `YtDlpProvisioner`: `%LocalAppData%\PromptFlowStudio\Tools\yt-dlp\yt-dlp.exe`(PE 검증) → PATH 탐색, 리믹스·상태 스트립 공용
-  - `⬇️ yt-dlp 고화질 추출기 설치`(사용자 클릭 시만) — 공식 GitHub 릴리스 HTTPS · 호스트 제한 · 1~200MB · MZ 헤더 · 백오프 2회
-- 키프레임 사진 긴 변 1280 → 원본 최대 1920(1080p)
-- I2V 프롬프트: 구도 고정 문구 제거 → 정체성 보존 + 컷별 다이내믹 모션(항공 접근 · 측면 글라이드 · 로우앵글 틸트)
-- `RenderQueueService`: Cloud/Mock 최대 3 동시 · 로컬 GPU 1(기존 직렬 경로 그대로) · 마지막 프레임 체인 컷은 직렬 보장
-  - 그룹 중지 시 병렬 컷 전부 취소 · 종료/크래시 시 병렬 작업 전부 Queued 복귀 · MainForm 에서 RenderMode 로 결선
-- 라이브: `[Wan 클라우드] 2컷 동시 생성 중... (완료 1/3 · 경과 42초)`
-- 완성 배너: 페이지 재진입 후에도 ✕ 전까지 유지(새 마스터는 재표시) · 🗂️ 미디어 갤러리 링크
-- 컷 카드: `🖼️ 사진 추가` · 기존 사진 클릭 시 `🔄 사진 교체` · data URI 상한 6MB
+- `BuiltInBgmLibraryService`: 프리셋 ID `blue_hour_ambient` · `future_tech_pulse` · `calm_piano_pad` · `bright_brand_opener`
+  - 44.1 kHz 스테레오 16-bit · 20초 · lowpass + 1.5초 페이드 인/아웃 · 우채널 디튠 쉬머
+  - FFmpeg `lavfi aevalsrc` 합성 → 부재/실패/불량 WAV 시 순수 C# PCM 폴백(결정적 · 동일 성부 정의 공유)
+  - 캐시 `%LocalAppData%\PromptFlowStudio\bgm_presets\<id>.wav` — WAV 헤더 검증 후 재합성 생략
+  - 미리듣기 `data:audio/wav;base64` (≈3.5MB · 상한 8MB)
+- `StoryboardQuickStart`: `BgmAppliedLabel`(적용됨: 이름 (35% 자동 믹싱)) · `📂 로컬 파일 선택됨` 항목
+- `Storyboard.razor` 자막&BGM 카드: 숨김 `<audio>` + `pfsBgmPreview.play/stop` JS interop
+  - `▶ 미리듣기`/`⏹ 정지` (무음 선택 시 비활성) · 재생 종료 시 자동 복귀 · 고급 설정 접기/Dispose 시 정지
+- `promptflow.js`: `window.pfsBgmPreview`
 ## 검증
-- Desktop/Tests Release `-m:2 -warnaserror` 0W/0E(bin/VerifyRelease)
-- 대상 필터 326/326 · RenderQueue 사용 인접 클래스 + Pluto 797/797 PASS · 신규 테스트 18
-- Pluto 9/6/2 · DI 등록 변경 없음(MainForm 사후 결선 1줄 · 모바일은 직렬 기본값)
+- Desktop/Tests Release `-m:2 -warnaserror` 0W/0E → 표준 `bin\Release\net8.0-windows\PromptFlowStudio.exe` 갱신
+- 대상 필터(MultiCut · FFmpegStitch · RenderQueueResilience · TitanRelease) 334/334 PASS · 신규 테스트 8
+- Pluto 9/6/2 · DI 변경 없음
 ## 다음
-- 실 Wan 키로 3컷 병렬 소요 시간 실측(429 시 TransientBackoff 동작 확인) · yt-dlp 실설치 후 유튜브 1080p 키프레임 확인
+- 실제 앱에서 4종 청취 확인(음색 튜닝) · 합본 영상 35% 믹스 실청

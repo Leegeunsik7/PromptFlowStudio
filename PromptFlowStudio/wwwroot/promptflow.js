@@ -176,6 +176,26 @@
         } catch (e) { return false; }
     };
 
+    // 🎼 스토리보드 BGM 미리듣기 — 숨김 <audio> 에 data URI 1회 주입 후 재생/정지(onended 는 Blazor @onended 로 복귀)
+    window.pfsBgmPreview = {
+        play: async function (id, uri) {
+            const a = document.getElementById(id);
+            if (!a || typeof uri !== 'string' || uri.length === 0) return false;
+            try {
+                a.pause();
+                a.src = uri;
+                a.currentTime = 0;
+                await a.play();
+                return true;
+            } catch (e) { return false; }
+        },
+        stop: function (id) {
+            const a = document.getElementById(id);
+            if (!a) return;
+            try { a.pause(); a.removeAttribute('src'); a.load(); } catch (e) { /* 무시 */ }
+        }
+    };
+
     window.siteMaticClip = {
         copy: async function (text) {
             if (typeof text !== 'string' || text.length === 0) return false;

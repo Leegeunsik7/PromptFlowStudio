@@ -64,7 +64,7 @@ public partial class MultiCutTransitionModeTests
         Assert.Contains("StoryboardQuickStart.BgmChoices", sb, StringComparison.Ordinal);
         Assert.Contains("▶ 미리듣기", sb, StringComparison.Ordinal);
         Assert.Contains("⏹ 정지", sb, StringComparison.Ordinal);
-        Assert.Contains("<audio src=\"@_bgmPreviewUri\" autoplay", sb, StringComparison.Ordinal);
+        Assert.Contains("pfsBgmPreview.play", sb, StringComparison.Ordinal);
         Assert.Contains("Vm.ApplyBgmPreset(path)", sb, StringComparison.Ordinal);
         Assert.Contains("StoryboardStitchService.TotalSeconds(cuts)", sb, StringComparison.Ordinal);
         Assert.Contains("StoryboardStitchService.ExportSuffixOf(_masterPath)", sb, StringComparison.Ordinal);
@@ -93,7 +93,7 @@ public partial class MultiCutTransitionModeTests
         var i = Array.IndexOf(a, "-i");
         Assert.Equal("lavfi", a[i - 1]);
         Assert.StartsWith("aevalsrc=exprs='", a[i + 1], StringComparison.Ordinal);
-        Assert.Contains("':s=24000:d=18", a[i + 1], StringComparison.Ordinal);
+        Assert.Contains("':s=44100:d=20", a[i + 1], StringComparison.Ordinal);
         var af = a[Array.IndexOf(a, "-af") + 1];
         Assert.Contains("lowpass=", af, StringComparison.Ordinal);
         Assert.Contains("afade=t=in", af, StringComparison.Ordinal);
@@ -117,11 +117,11 @@ public partial class MultiCutTransitionModeTests
 
         Assert.Null(await lib.EnsurePresetAsync("nope"));
         Assert.Null(await lib.EnsurePresetAsync(BuiltInBgmLibraryService.NoneId));
-        var p1 = await lib.EnsurePresetAsync("calmpiano");
+        var p1 = await lib.EnsurePresetAsync("calm_piano_pad");
         Assert.NotNull(p1);
-        Assert.Equal(Path.Combine(dir, "bgm_calm_piano_pad.wav"), p1);
+        Assert.Equal(Path.Combine(dir, "calm_piano_pad.wav"), p1);
         Assert.True(File.Exists(p1));
-        Assert.Equal(p1, await lib.EnsurePresetAsync("calmpiano"));
+        Assert.Equal(p1, await lib.EnsurePresetAsync("calm_piano_pad"));
         Assert.Equal(1, calls);                                   // 캐시 적중 — 재합성 없음
         Assert.Empty(Directory.GetFiles(dir, ".*"));               // 임시 파일 잔존 없음
 
@@ -139,13 +139,15 @@ public partial class MultiCutTransitionModeTests
     }
 
     [Fact]
-    public async Task Polish_BgmPreset_NoFfmpegOrFailedRun_ReturnsNull()
+    public async Task Polish_BgmPreset_NoFfmpegOrFailedRun_FallsBackToCSharpPcm()
     {
         var none = new BuiltInBgmLibraryService(Path.Combine(_dir, "b1"), () => null, (e, a, c) => Task.FromResult(true));
-        Assert.Null(await none.EnsurePresetAsync("bluehour"));
+        var p1 = await none.EnsurePresetAsync("blue_hour_ambient");
+        Assert.True(BuiltInBgmLibraryService.IsValidPresetWav(p1));
         var fail = new BuiltInBgmLibraryService(Path.Combine(_dir, "b2"), () => "ffmpeg.exe", (e, a, c) => Task.FromResult(false));
-        Assert.Null(await fail.EnsurePresetAsync("techpulse"));
-        Assert.Null(fail.CachedPath("techpulse"));
+        var p2 = await fail.EnsurePresetAsync("future_tech_pulse");
+        Assert.True(BuiltInBgmLibraryService.IsValidPresetWav(p2));
+        Assert.Equal(p2, fail.CachedPath("future_tech_pulse"));
     }
 
     [Fact]

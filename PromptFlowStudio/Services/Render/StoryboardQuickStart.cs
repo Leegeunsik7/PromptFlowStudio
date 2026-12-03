@@ -312,11 +312,24 @@ public static class StoryboardQuickStart
         var a = new KeyValuePair<string, string>[p.Length + 2];
         a[0] = new(BuiltInBgmLibraryService.NoneId, "없음 (무음)");
         for (var i = 0; i < p.Length; i++) a[i + 1] = new(p[i].Id, p[i].Label);
-        a[^1] = new(BuiltInBgmLibraryService.LocalFileId, "📂 로컬 파일 직접 선택");
+        a[^1] = new(BuiltInBgmLibraryService.LocalFileId, LocalBgmChoiceLabel);
         return a;
     }
 
-    public const string BgmPresetFailedMessage = "BGM 프리셋을 만들지 못했습니다(FFmpeg 확인).";
+    /// <summary>드롭다운 "로컬 파일" 항목 — 🎵 BGM 파일 추가로 고른 파일이 활성일 때 선택 표시.</summary>
+    public const string LocalBgmChoiceLabel = "📂 로컬 파일 선택됨";
+
+    public const string BgmPresetFailedMessage = "BGM 프리셋을 만들지 못했습니다(디스크 권한 확인).";
+
+    /// <summary>활성 BGM 상태 라벨 — 프리셋 "적용됨: 이름 (35% 자동 믹싱)" · 로컬 "적용됨: 파일명 (N%)" · 없음 null.</summary>
+    public static string? BgmAppliedLabel(BgmPreset? preset, string? path, int volumePct)
+    {
+        if (string.IsNullOrEmpty(path)) return null;
+        var pct = volumePct.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return preset is not null
+            ? "적용됨: " + preset.ShortName + " (" + pct + "% 자동 믹싱)"
+            : "적용됨: " + Path.GetFileName(path) + " (" + pct + "%)";
+    }
 
     // ── ✅ 완성 배너 지속 상태(프로세스 단위) — 페이지 재진입 후에도 닫기 전까지 유지, 새 마스터는 다시 표시 ──
     private static readonly object FinishedLock = new();
