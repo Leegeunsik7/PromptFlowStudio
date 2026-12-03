@@ -163,9 +163,8 @@ public sealed class FirstFramePreviewFallbackTests
         Assert.Contains(".ws-tune { margin-top: 0;", src, StringComparison.Ordinal);           // 튜너 하단 밀어내기 제거
         Assert.DoesNotContain(".ws-tune { margin-top: auto;", src, StringComparison.Ordinal);
         Assert.Contains(".ws-ta { width: 100%; min-height: 108px;", src, StringComparison.Ordinal);
-        Assert.Contains(".ws-ffp-vp { height: min(20vh, 180px);", src, StringComparison.Ordinal);
-        Assert.Contains("@if (_ffpPath is not null && !_ffpLocal)", src, StringComparison.Ordinal);   // 로컬 구도는 I2V 시작 프레임 바인딩 불가
-        Assert.Contains("_ffpLocal = r.IsLocalFallback;", src, StringComparison.Ordinal);
+        Assert.DoesNotContain(".ws-ffp", src, StringComparison.Ordinal);   // 작업실 스틸 미리보기 패널 제거(서비스 폴백 체인은 유지)
+        Assert.DoesNotContain("_ffpPath", src, StringComparison.Ordinal);
         Assert.Contains("PlutoAutonomousActivityFeedService.Redact(r.Message)", src, StringComparison.Ordinal);
     }
 

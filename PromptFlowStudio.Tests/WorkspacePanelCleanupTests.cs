@@ -41,13 +41,13 @@ public sealed class WorkspacePanelCleanupTests : IDisposable
         Assert.DoesNotContain("id=\"ws-live\"", src, StringComparison.Ordinal);
         Assert.DoesNotContain("pfsLiveCanvas.draw", src, StringComparison.Ordinal);       // 고아 16ms 폴링 루프 제거
         Assert.DoesNotContain("<FirstFramePreviewDeck", src, StringComparison.Ordinal);   // 정적 예상 프레임 더미 제거
-        Assert.Contains("data-first-frame-preview=\"1\"", src, StringComparison.Ordinal);
-        Assert.Contains("@onclick=\"GenerateFirstFramePreviewAsync\"", src, StringComparison.Ordinal);
-        Assert.Contains("GeminiSvc.GenerateFirstFrameImageAsync(", src, StringComparison.Ordinal);
-        Assert.Contains("이 첫 화면으로 영상 생성", src, StringComparison.Ordinal);
-        Assert.Contains("BindStartFrameAsync(path,", src, StringComparison.Ordinal);       // 시작 프레임(I2V) 바인딩
+        Assert.DoesNotContain("data-first-frame-preview=\"1\"", src, StringComparison.Ordinal);   // 참조 이미지와 무관한 스틸 미리보기 패널 제거
+        Assert.DoesNotContain("GenerateFirstFramePreviewAsync", src, StringComparison.Ordinal);
+        Assert.DoesNotContain("GeminiSvc.GenerateFirstFrameImageAsync(", src, StringComparison.Ordinal);
+        Assert.DoesNotContain("이 첫 화면으로 영상 생성", src, StringComparison.Ordinal);
+        Assert.DoesNotContain("_ffpCts", src, StringComparison.Ordinal);
+        Assert.Contains("BindStartFrameAsync(staged,", src, StringComparison.Ordinal);     // 사용자 시작 프레임(I2V) 바인딩은 유지
         Assert.Contains("PlutoAutonomousActivityFeedService.Redact(r.Message)", src, StringComparison.Ordinal);
-        Assert.Contains("_ffpCts", src, StringComparison.Ordinal);                         // CTS 해제 쌍
         Assert.Contains("② 🎬 라이브 비디오 캔버스", src, StringComparison.Ordinal);          // 재생은 캔버스 단일 소유
         Assert.Contains("📂 폴더 열기", src, StringComparison.Ordinal);
     }

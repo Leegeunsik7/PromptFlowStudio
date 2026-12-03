@@ -1716,14 +1716,14 @@ public class TitanReleaseTests
         Assert.DoesNotContain("OnStartGenerate", deck, StringComparison.Ordinal);
         Assert.DoesNotContain("<video", deck, StringComparison.Ordinal);
         Assert.DoesNotContain("@onclick=\"ClickStart\"", deck, StringComparison.Ordinal);
-        foreach (var page in new[] { "Storyboard.razor", "BatchStudio.razor" })   // 작업실은 실제 첫 화면 미리보기 패널로 대체(WorkspacePanelCleanupTests)
+        foreach (var page in new[] { "Storyboard.razor", "BatchStudio.razor" })   // 작업실은 스틸 미리보기 패널 제거(WorkspacePanelCleanupTests)
         {
             var src = File.ReadAllText(Path.Combine(root, "PromptFlowStudio", "Blazor", "Pages", page));
             Assert.Contains("<FirstFramePreviewDeck", src, StringComparison.Ordinal);
             Assert.DoesNotContain("OnStartGenerate=", src, StringComparison.Ordinal);
         }
         Assert.Contains("Size=", File.ReadAllText(Path.Combine(root, "PromptFlowStudio", "Blazor", "Pages", "Storyboard.razor")), StringComparison.Ordinal);
-        Assert.Contains("GenerateFirstFrameImageAsync(ffpPrompt, _size", File.ReadAllText(Path.Combine(root, "PromptFlowStudio", "Blazor", "Pages", "Workspace.razor")), StringComparison.Ordinal);   // 작업실: 선택 해상도 비율로 실제 첫 화면 생성(메인 비면 파트 1 폴백 프롬프트)
+        Assert.DoesNotContain("GenerateFirstFrameImageAsync(", File.ReadAllText(Path.Combine(root, "PromptFlowStudio", "Blazor", "Pages", "Workspace.razor")), StringComparison.Ordinal);   // 작업실: 참조 이미지와 무관한 스틸 미리보기 생성 제거
     }
 
     [Fact]

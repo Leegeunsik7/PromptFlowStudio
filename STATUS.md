@@ -1,17 +1,16 @@
-# STATUS (2026-12-03) — 스토리보드 내장 무료 BGM 4종 + 앱 내 미리듣기
+# STATUS (2026-12-03) — 작업실 프롬프트 2500자 + 첫 화면 미리보기 제거
 ## 수정
-- `BuiltInBgmLibraryService`: 프리셋 ID `blue_hour_ambient` · `future_tech_pulse` · `calm_piano_pad` · `bright_brand_opener`
-  - 44.1 kHz 스테레오 16-bit · 20초 · lowpass + 1.5초 페이드 인/아웃 · 우채널 디튠 쉬머
-  - FFmpeg `lavfi aevalsrc` 합성 → 부재/실패/불량 WAV 시 순수 C# PCM 폴백(결정적 · 동일 성부 정의 공유)
-  - 캐시 `%LocalAppData%\PromptFlowStudio\bgm_presets\<id>.wav` — WAV 헤더 검증 후 재합성 생략
-  - 미리듣기 `data:audio/wav;base64` (≈3.5MB · 상한 8MB)
-- `StoryboardQuickStart`: `BgmAppliedLabel`(적용됨: 이름 (35% 자동 믹싱)) · `📂 로컬 파일 선택됨` 항목
-- `Storyboard.razor` 자막&BGM 카드: 숨김 `<audio>` + `pfsBgmPreview.play/stop` JS interop
-  - `▶ 미리듣기`/`⏹ 정지` (무음 선택 시 비활성) · 재생 종료 시 자동 복귀 · 고급 설정 접기/Dispose 시 정지
-- `promptflow.js`: `window.pfsBgmPreview`
+- `Workspace.razor` 메인 프롬프트 `maxlength` 800 → 2500 · 글자 수 표시 `n / 2500`(원문 길이 · 상한 도달 시 빨강)
+  - 기존 표시는 Wan 합성 프롬프트(800 절삭) 기준이라 800/800 고정처럼 보였음
+- `WorkspaceGenerationReadiness.PromptInputMaxChars = 2500`
+- "첫 화면 미리보기" 패널 제거(참조 이미지와 무관한 Gemini 스틸 노출)
+  - 마크업/CSS `.ws-ffp*` · `_ffp*` 상태 · 생성/적용/지우기 메서드 · CTS 해제 쌍 정리
+  - 컷 1 시작 프레임 = 사용자 참조 이미지만 · 자동 첫 프레임 시드(`ResolveAutoAnchorAsync`)와 안내(`_anchorMsg`)는 유지
+- 테스트: 신규 `MultiCutTransitionModeTests.WorkspacePromptLimit`(2) · 미리보기 마커 3개 파일 갱신
 ## 검증
-- Desktop/Tests Release `-m:2 -warnaserror` 0W/0E → 표준 `bin\Release\net8.0-windows\PromptFlowStudio.exe` 갱신
-- 대상 필터(MultiCut · FFmpegStitch · RenderQueueResilience · TitanRelease) 334/334 PASS · 신규 테스트 8
+- Desktop/Tests Release `-m:2 -warnaserror` 0W/0E → `bin\Release\net8.0-windows\PromptFlowStudio.exe` 갱신
+- 대상 필터(MultiCut · RenderQueueResilience · TitanRelease · WorkspacePanelCleanup · FirstFramePreviewFallback) 355/355 PASS
 - Pluto 9/6/2 · DI 변경 없음
-## 다음
-- 실제 앱에서 4종 청취 확인(음색 튜닝) · 합본 영상 35% 믹스 실청
+## 남은 제약
+- Wan 서버 전송 상한 800자(`WanApiService` · `PromptSynthesizerService.MaxCharacterLimit`) 유지 — 800자 초과분은 전송 시 절삭
+  - 모델별 상한 확인 후 별도 결정 필요

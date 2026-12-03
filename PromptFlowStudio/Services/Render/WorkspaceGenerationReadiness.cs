@@ -17,6 +17,9 @@ public static class WorkspaceGenerationReadiness
     public const string MissingInputMessage = "⚠ 프롬프트(T2V) 또는 참조 사진 1장(I2V)이 필요합니다.";
     public const string DirectEngineUnavailableMessage = "⚠ Wan API 키가 구성되지 않았습니다 — 관리자 설정 › 영상(Wan) 에서 키를 등록하거나 10s/15s 모드(렌더 큐)를 사용하세요.";
 
+    /// <summary>작업실 메인 프롬프트 입력 상한(textarea maxlength · 글자 수 표시) — 긴 시네마틱 프롬프트가 입력 단계에서 잘리지 않도록.</summary>
+    public const int PromptInputMaxChars = 2500;
+
     /// <summary>참조 이미지가 있으면 I2V(프롬프트 선택), 없으면 프롬프트가 있을 때 T2V.</summary>
     public static WorkspaceGenerationPath ResolvePath(string? prompt, string? imagePath)
     {

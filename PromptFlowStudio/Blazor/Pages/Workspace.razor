@@ -664,7 +664,7 @@
                     <input class="ws-preset-in" @bind="_vaultAnchor" @bind:event="oninput" maxlength="@PromptFlowStudio.Services.Prompt.CharacterSeedVaultService.MaxAnchorLength" placeholder="외모 앵커 — 얼굴·헤어·의상·핵심 특징" />
                     <input class="ws-preset-in" @bind="_vaultCue" maxlength="@PromptFlowStudio.Services.Prompt.CharacterSeedVaultService.MaxCueLength" placeholder="(선택) 조명·렌즈 무드" />
                     <button class="ws-btn sm" @onclick="SaveVaultSlot" disabled="@(string.IsNullOrWhiteSpace(_vaultName) || string.IsNullOrWhiteSpace(_vaultAnchor))"
-                            title="이름 · 외모 앵커 · 무드 + 고정 시드(📌 시 저장) + 첫 프레임(참조 이미지 또는 원격 첫 화면 미리보기)을 슬롯에 저장">💾 슬롯 저장</button>
+                            title="이름 · 외모 앵커 · 무드 + 고정 시드(📌 시 저장) + 첫 프레임(참조 이미지)을 슬롯에 저장">💾 슬롯 저장</button>
                 </div>
             }
             @if (_vaultMsg is not null) { <div class="ws-hint" data-character-vault-msg="1">@_vaultMsg</div> }
@@ -745,7 +745,7 @@
             }
             <textarea class="ws-ta" @bind="_prompt" @bind:event="oninput" @bind:after="OnPromptTyped"
                       placeholder="@(_imagePath is null ? "예) 노을 지는 해변을 천천히 걷는 골든리트리버, 시네마틱, 부드러운 카메라 팬" : "예) 카메라가 천천히 줌인, 머리카락이 바람에 날림 (i2v는 움직임 위주로 · 프롬프트 선택)")"
-                      maxlength="800" disabled="@State.IsBusy"></textarea>
+                      maxlength="2500" disabled="@State.IsBusy"></textarea>
             @* ✨ 플루토 감독 원클릭 확장 — 거친 1줄 아이디어 → 학습 디렉터 보정본 미리보기 · 적용 *@
             <div class="ws-magic" role="group" aria-label="플루토 감독 확장" data-pluto-magic-expand="1">
                 <button class="ws-pf-btn" @onclick="MagicExpandAsync" disabled="@(State.IsBusy || _magicBusy || _preflightBusy || string.IsNullOrWhiteSpace(_prompt))"
@@ -901,7 +901,7 @@
                         <option value="960*960">정사각 960×960 (1:1)</option>
                     </select>
                 </label>
-                <span class="ws-count @(_vm.IsOverBudget ? "over" : null)" title="Wan 2.1 합성 프롬프트 글자 수">@_vm.CharacterCount / @_vm.MaxCharacterLimit</span>
+                <span class="ws-count @(_prompt.Length >= PromptFlowStudio.Services.Render.WorkspaceGenerationReadiness.PromptInputMaxChars ? "over" : null)" title="메인 프롬프트 글자 수 (입력 상한 2500자)" data-prompt-limit="2500">@(_prompt.Length.ToString(CultureInfo.InvariantCulture)) / 2500</span>
             </div>
             @* v15.6.0 🎥 Wan 2.1 시네마틱 카메라 & 그래픽 스타일 — 그룹 배타 결합(재클릭 0B) *@
             <div class="ws-zen">
@@ -924,41 +924,8 @@
                     }
                 </div>
             </div>
-            @* 🖼️ 첫 화면 미리보기 — 정적 예상 프레임 더미 대체: [첫 화면 미리보기] 명시 클릭 시에만 Gemini 이미지 1장 생성(키 입력마다 호출 금지)
-               → [이 첫 화면으로 영상 생성] 시 시작 프레임(I2V 참조)으로 바인딩 후 생성. 키 미설정/실패는 Redact 안내. *@
-            <div class="ws-ffp" data-first-frame-preview="1">
-                <div class="ws-ffp-h">
-                    <span>🖼️ 첫 화면 미리보기</span>
-                    <span class="ws-hint">@(GeminiPromptService.AspectRatioOf(_size))</span>
-                </div>
-                <div class="ws-ffp-vp" style="aspect-ratio: @(FirstFrameAspectCss)">
-                    @if (_ffpUrl is not null)
-                    {
-                        <img src="@_ffpUrl" alt="첫 화면 미리보기" @key="_ffpUrl" />
-                    }
-                    else
-                    {
-                        <div class="ws-ffp-ph">@(_ffpBusy ? "⏳ 첫 화면 생성 중…" : "프롬프트 입력 후 [첫 화면 미리보기]를 누르면 생성 전 첫 장면을 확인할 수 있습니다.")</div>
-                    }
-                </div>
-                <div class="ws-ffp-act">
-                    <button class="ws-btn ghost sm" @onclick="GenerateFirstFramePreviewAsync" disabled="@(_ffpBusy || State.IsBusy || string.IsNullOrWhiteSpace(EffectivePrompt))"
-                            title="현재 프롬프트로 정지 이미지 1장을 생성합니다(Gemini 이미지 · 클릭 시에만 호출)">@(_ffpBusy ? "⏳ 생성 중…" : "🖼️ 첫 화면 미리보기")</button>
-                    @if (_ffpPath is not null && !_ffpLocal)
-                    {
-                        <button class="ws-btn sm" @onclick="UseFirstFramePreviewAsync" disabled="@(_ffpBusy || State.IsBusy)" data-first-frame-use="1"
-                                title="이 이미지를 시작 프레임(I2V 참조)으로 지정하고 영상 생성을 시작합니다">🎬 이 첫 화면으로 영상 생성</button>
-                    }
-                    @if (_ffpPath is not null && !_ffpLocal && _imagePath is null)
-                    {
-                        <label class="ws-hint" data-first-frame-bind="1" title="[✨ 생성 시작] 시 이 미리보기를 컷 1 시작 프레임(I2V)으로 자동 사용 — 끄면 프롬프트만으로 생성">
-                            <input type="checkbox" @bind="_ffpBindCut1" disabled="@State.IsBusy" /> 🎯 컷 1 시작 프레임으로 사용
-                        </label>
-                        <button class="ws-btn ghost sm" @onclick="DiscardFirstFramePreviewFile" disabled="@State.IsBusy" data-first-frame-clear="1" title="미리보기 제거(컷 1 바인딩 해제)">✕ 미리보기 지우기</button>
-                    }
-                    @if (_ffpMsg is { Length: > 0 }) { <span class="ws-hint" role="status">@_ffpMsg</span> }
-                </div>
-            </div>
+            @* 생성 전 스틸 미리보기 패널 제거 — 참조 이미지와 무관한 이미지를 보여 혼란을 줌. 자동 첫 프레임 시드 안내만 유지. *@
+            @if (_anchorMsg is { Length: > 0 }) { <span class="ws-hint" role="status" data-auto-anchor-msg="1">@_anchorMsg</span> }
             <div class="ws-actions">
                 @if (State.IsBusy)
                 {
@@ -1888,12 +1855,6 @@
     .ws-neg-sent { margin-top: 4px; font: 600 10px var(--mono); color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .ws-domain-reset { font: 700 9.5px var(--mono); color: #f59e0b; background: transparent; border: 1px solid color-mix(in srgb, #f59e0b 45%, var(--line)); border-radius: 999px; padding: 2px 7px; cursor: pointer; }
     .ws-domain-reset:disabled { opacity: .5; cursor: default; }
-    .ws-ffp { border: 1px solid var(--line); border-radius: 12px; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
-    .ws-ffp-h { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-weight: 700; font-size: 13px; }
-    .ws-ffp-vp { height: min(20vh, 180px); width: auto; max-width: 100%;   /* 컴팩트: 높이 기준 + aspect-ratio 로 비율 유지 */  border-radius: 8px; overflow: hidden; background: var(--surface-2, rgba(127,127,127,.12)); display: flex; align-items: center; justify-content: center; margin: 0 auto; }
-    .ws-ffp-vp img { width: 100%; height: 100%; object-fit: cover; display: block; }
-    .ws-ffp-ph { font-size: 11.5px; color: var(--text-muted); text-align: center; padding: 8px; }
-    .ws-ffp-act { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
     /* v15.6.0 다크 글래스모피즘 + 네온 액센트(테마 변수 기반 — 라이트 테마에서도 카드 대비 유지) */
     .ws-card, .ws-w { background: color-mix(in srgb, var(--card) 82%, transparent); backdrop-filter: blur(14px) saturate(140%); -webkit-backdrop-filter: blur(14px) saturate(140%);
         box-shadow: inset 0 1px 0 rgba(255,255,255,.06), 0 10px 30px rgba(0,0,0,.22); transition: border-color .2s, box-shadow .2s; }
@@ -4942,7 +4903,6 @@
         PromptFlowStudio.Services.Render.CutTransitionMode.IndependentHardCut,
         PromptFlowStudio.Services.Render.CutTransitionMode.IndependentCrossfade,
     };
-    private bool _ffpBindCut1 = true;   // 검증된(원격) 첫 화면 미리보기 → 컷 1 시작 프레임 자동 바인딩
 
     private static readonly PromptFlowStudio.Services.Render.VideoDurationMode[] DurationModes =
     {
@@ -6542,9 +6502,9 @@
             _vaultAnchor = PromptFlowStudio.Services.Prompt.CharacterSeedVaultService.Sanitize(_prompt, PromptFlowStudio.Services.Prompt.CharacterSeedVaultService.MaxAnchorLength);
     }
 
-    /// <summary>현재 첫 프레임 후보 — 사용자 참조 이미지 우선, 없으면 원격(검증된) 첫 화면 미리보기. 로컬 구도 폴백은 제외.</summary>
+    /// <summary>현재 첫 프레임 후보 — 사용자 참조 이미지(없으면 null).</summary>
     private string? VaultFirstFrameCandidate()
-        => !string.IsNullOrEmpty(_imagePath) ? _imagePath : (_ffpPath is not null && !_ffpLocal ? _ffpPath : null);
+        => !string.IsNullOrEmpty(_imagePath) ? _imagePath : null;
 
     private void SaveVaultSlot()
     {
@@ -6714,7 +6674,7 @@
             Seed = _canvas.EffectiveSeed ?? Random.Shared.NextInt64(1, int.MaxValue),   // 그룹 전 컷 동일 시드(일관성)
             Resolution = _size.Replace('*', 'x'),
             DurationSec = PromptFlowStudio.Services.Render.MultiDurationPlanner.ShotSeconds,
-            ReferenceImagePath = cut1Ref,   // 컷 1 전용(사용자 이미지 > 검증된 첫 화면 미리보기)
+            ReferenceImagePath = cut1Ref,   // 컷 1 전용(사용자 이미지 > 자동 시드)
             OutputPath = Path.Combine(Media.MediaRoot, project + ".mp4"),
             DurationMode = _durationMode,
             Metadata = meta,
@@ -6885,7 +6845,7 @@
         {
             var r = await PromptFlowStudio.Services.Render.RenderQueueService.TryAutoVisualAnchorAsync(GeminiSvc, prompt, _size, null, true,
                 Path.Combine(Media.MediaRoot, "_uploads"), _mediaCts.Token);
-            _ffpMsg = r.Path is null ? "ℹ " + PromptFlowStudio.Services.Pluto.PlutoAutonomousActivityFeedService.Redact(r.Message) : r.Message;
+            _anchorMsg = r.Path is null ? "ℹ " + PromptFlowStudio.Services.Pluto.PlutoAutonomousActivityFeedService.Redact(r.Message) : r.Message;
             return r.Path;
         }
         catch (Exception ex) when (ex is ObjectDisposedException or OperationCanceledException) { return null; }
@@ -6923,7 +6883,7 @@
         }
         RefreshRenderMode();
         var anchored = WithIdentityAnchor(primary);   // 🍼 캐릭터 일관성 앵커(비영속 · 멱등) · 메인 비면 파트 1 폴백
-        var cut1Ref = StageCut1Reference();   // 사용자 참조 우선 → 검증된 첫 화면 미리보기(토글 ON)
+        var cut1Ref = StageCut1Reference();   // 사용자 참조 이미지(없으면 자동 시드/T2V)
         if (_durationMode != PromptFlowStudio.Services.Render.VideoDurationMode.Sec5_Single)
         {
             if (cut1Ref is null && _autoAnchorOn)
@@ -6954,7 +6914,7 @@
         {
             Prompt = emo.Prompt,
             Size = _size,
-            ImagePath = cut1Ref ?? faceRef,   // null → t2v · 존재 → i2v(백엔드가 업로드→img_url 바인딩) · 사용자 이미지 > 첫 화면 미리보기 > 얼굴
+            ImagePath = cut1Ref ?? faceRef,   // null → t2v · 존재 → i2v(백엔드가 업로드→img_url 바인딩) · 사용자 이미지 > 자동 시드 > 얼굴
             LastFramePath = _imagePath is null ? null : _lastImagePath,   // v16.5.0: 첫+끝 → kf2v 보간
             NegativePrompt = emo.Negative,           // 비어 있으면 서비스가 필드 생략
             Seed = _canvas.EffectiveSeed ?? (idLock is { Seed: > 0 } ? idLock.Seed : null),   // 핀 해제 시 프로필 시드 → 없으면 서버 랜덤
@@ -7027,101 +6987,12 @@
         return chars.Length == 0 ? "photo" : new string(chars);
     }
 
-    // ── 🖼️ 첫 화면 미리보기(생성 전 스틸 1장) ──
-    private bool _ffpBusy, _ffpLocal;   // _ffpLocal: 로컬 구도 폴백(I2V 시작 프레임 바인딩 불가)
-    private string? _ffpPath, _ffpUrl, _ffpMsg;
-    private CancellationTokenSource? _ffpCts;
+    // ── 🎯 자동 첫 프레임 시드 안내(생성 전 스틸 미리보기 패널은 제거 — 참조 이미지와 무관한 이미지 노출 방지) ──
+    private string? _anchorMsg;
 
-    /// <summary>선택 해상도 비율 → CSS aspect-ratio("16 / 9" · "9 / 16" · "1 / 1").</summary>
-    private string FirstFrameAspectCss => GeminiPromptService.AspectRatioOf(_size) switch { "9:16" => "9 / 16", "1:1" => "1 / 1", _ => "16 / 9" };
-
-    /// <summary>[첫 화면 미리보기] — 명시 클릭 시에만 Gemini 이미지 1장 생성 → _uploads 저장 → 가상호스트 표시. 실패는 Redact 안내.</summary>
-    private async Task GenerateFirstFramePreviewAsync()
-    {
-        var ffpPrompt = EffectivePrompt;   // 메인이 비면 멀티 컷 파트 1
-        if (_ffpBusy || string.IsNullOrWhiteSpace(ffpPrompt)) return;
-        _ffpBusy = true;
-        _ffpMsg = null;
-        var cts = new CancellationTokenSource();
-        var prev = Interlocked.Exchange(ref _ffpCts, cts);
-        if (prev is not null) { prev.Cancel(); prev.Dispose(); }
-        StateHasChanged();
-        try
-        {
-            var r = await GeminiSvc.GenerateFirstFrameImageAsync(ffpPrompt, _size, cts.Token);
-            if (_disposed) return;
-            if (!r.Ok || r.Image is not { Length: > 0 } img)
-            {
-                _ffpMsg = "⚠ " + PromptFlowStudio.Services.Pluto.PlutoAutonomousActivityFeedService.Redact(r.Message);
-                return;
-            }
-            var dir = Path.Combine(Media.MediaRoot, "_uploads");
-            Directory.CreateDirectory(dir);
-            var ext = r.MimeType.EndsWith("jpeg", StringComparison.OrdinalIgnoreCase) || r.MimeType.EndsWith("jpg", StringComparison.OrdinalIgnoreCase) ? ".jpg" : ".png";
-            var path = Path.Combine(dir, "firstframe_" + Guid.NewGuid().ToString("N") + ext);
-            await File.WriteAllBytesAsync(path, img, cts.Token);
-            DiscardFirstFramePreviewFile();
-            _ffpPath = path;
-            _ffpUrl = Media.ToPlaybackUrl(path);
-            _ffpLocal = r.IsLocalFallback;
-            _ffpMsg = r.IsLocalFallback ? PromptFlowStudio.Services.Pluto.PlutoAutonomousActivityFeedService.Redact(r.Message) : "✅ " + r.Message;
-        }
-        catch (OperationCanceledException) { /* 재요청·페이지 이탈 */ }
-        catch (Exception ex)
-        {
-            Program.Log("Workspace.FirstFramePreview", ex);
-            _ffpMsg = "⚠ 첫 화면 미리보기 실패: " + PromptFlowStudio.Services.Pluto.PlutoAutonomousActivityFeedService.Redact(ex.Message);
-        }
-        finally
-        {
-            if (ReferenceEquals(Interlocked.CompareExchange(ref _ffpCts, null, cts), cts)) cts.Dispose();
-            _ffpBusy = false;
-            if (!_disposed) StateHasChanged();
-        }
-    }
-
-    /// <summary>[이 첫 화면으로 영상 생성] — 미리보기를 시작 프레임(I2V 참조)으로 바인딩 후 생성 시작.</summary>
-    private async Task UseFirstFramePreviewAsync()
-    {
-        if (_ffpPath is not { } path || !File.Exists(path) || State.IsBusy) { _ffpMsg = "⚠ 미리보기 이미지가 없습니다 — 다시 생성하세요."; return; }
-        if (_ffpLocal) { _ffpMsg = "⚠ 로컬 구도 미리보기는 시작 프레임으로 쓸 수 없습니다 — 프롬프트만으로 [생성 시작]을 누르세요."; return; }
-        await BindStartFrameAsync(path, _mediaCts.Token);
-        _ffpPath = null;   // 참조 이미지로 소유권 이전(ClearImage 가 정리)
-        _ffpMsg = "🎬 첫 화면을 시작 프레임으로 지정했습니다.";
-        if (CanStart) await Start();
-    }
-
-    /// <summary>
-    /// 컷 1 시작 프레임 확정 — 사용자 참조 이미지 우선, 없으면 토글 ON 인 원격(검증된) 첫 화면 미리보기를 작업 소유 사본으로 복제
-    /// (이후 미리보기 재생성/지우기가 대기 중 작업의 참조를 삭제하지 않도록). 복제 실패는 T2V 폴백.
-    /// </summary>
+    /// <summary>컷 1 시작 프레임 — 사용자가 올린 참조 이미지만 사용(없으면 자동 시드 또는 T2V).</summary>
     private string? StageCut1Reference()
-    {
-        var src = PromptFlowStudio.Services.Render.WorkspaceGenerationReadiness.ResolveCut1Reference(_imagePath, _ffpPath, _ffpLocal, _ffpBindCut1);
-        if (src is null || ReferenceEquals(src, _imagePath) || string.Equals(src, _imagePath, StringComparison.OrdinalIgnoreCase)) return src;
-        try
-        {
-            if (!File.Exists(src)) return null;
-            var copy = Path.Combine(Path.GetDirectoryName(src) ?? Media.MediaRoot, "cut1_" + Guid.NewGuid().ToString("N") + Path.GetExtension(src));
-            File.Copy(src, copy, overwrite: false);
-            _ffpMsg = "🎯 첫 화면 미리보기를 컷 1 시작 프레임으로 사용합니다.";
-            return copy;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            Program.Log("Workspace.Cut1Reference", ex);
-            return null;
-        }
-    }
-
-    /// <summary>교체된 이전 미리보기 파일 정리(참조로 이전된 파일은 제외 · best-effort).</summary>
-    private void DiscardFirstFramePreviewFile()
-    {
-        var old = _ffpPath;
-        _ffpPath = null; _ffpUrl = null; _ffpLocal = false;
-        if (old is null || string.Equals(old, _imagePath, StringComparison.OrdinalIgnoreCase)) return;
-        try { if (File.Exists(old)) File.Delete(old); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-    }
+        => PromptFlowStudio.Services.Render.WorkspaceGenerationReadiness.ResolveCut1Reference(_imagePath, null, false, false);
 
     /// <summary>참조 이미지 제거(임시 파일 정리 · best-effort).</summary>
     private void ClearImage()
@@ -7391,8 +7262,6 @@
         Ipc.OnTickerSelected -= OnIpcTicker;
         _vm.PropertyChanged -= OnVmChanged;
         Presets.Changed -= OnUserPresetsChanged;
-        var ffpCts = Interlocked.Exchange(ref _ffpCts, null);
-        if (ffpCts is not null) { ffpCts.Cancel(); ffpCts.Dispose(); }
         _mediaCts.Cancel(); _mediaCts.Dispose();
         _guardCts.Cancel(); _guardCts.Dispose();
         if (_seamCheck)
