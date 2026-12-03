@@ -1,15 +1,16 @@
-# STATUS (2026-12-03) — 100MB 참조 사진 · 빠른 썸네일 · 컷별 광고 자막 · 설정 요약 필
+# STATUS (2026-12-03) — 🚀 원클릭 제작 시 컷 사진 보존 · 실제 합본 검증
+## 원인
+- `StoryboardViewModel.SetCutReferenceImage` 가 `_cutRefs` 만 갱신하고 연결 씬 `CutReferenceImagePath` 미기록
+  → `OnAfterRender`의 `PullFromProject` → `RestoreCutReference`(씬 경로 null)가 Cut #1 사진 제거 → 클릭 시 사진 소실 · I2V 참조 없이 전송
+- `AutoStitchMasterAsync` 가 산출물 미수집/합본 실패 시 무음 return → 「3/3컷 완료」만 남고 .mp4 없음
 ## 수정
-- `StoryboardQuickStart.MaxReferenceImageBytes = 100MB`(MaxThumbBytes 동일) — /storyboard 컷 사진 · 워터마크 로고 · /workspace 참조 이미지 상한 6/8/32MB → 100MB
-- 썸네일 data URI: 1MB 초과 원본은 System.Drawing 으로 가로 ≤ 640px JPEG(q82 · EXIF 방향 보정) 축소 · 디코드 불가 대용량은 null
-- `PrepareRenderReference`: Wan 업로드 상한(32MB) 초과 원본 → 옆에 `{stem}_render.jpg`(4K q92 → 2560 q85 → 1280 q75 사다리) · 원본 보존
-  - 컷 사진은 저장 후 백그라운드에서 렌더 사본 + 썸네일 캐시 예열(렌더 스레드 블록 없음)
-- 컷 카드 `광고 자막 (선택)` 입력 → `cut.Caption`(기존 `ApplyStitchCaptions` 결선) · 비우면 대본 → 프롬프트 요약 자동
-- `⚙️ 고급 설정` 옆 요약 필 `AdvancedSettingsSummary`(예: `16:9 가로 · 자막 ON · BGM 없음`)
-- 테스트: 신규 `MultiCutTransitionModeTests.PhotoUpload100Mb`(7)
+- 컷 사진 지정/해제 즉시 씬에 기록 · `SyncAnchorToFirstCut`(기준 이미지 → 빈 Cut #1 자동 결선) · `AuthoredCutCounts`
+- `StoryboardQuickStart.NeedsCompose(…, photos, prompts)` — 사진 덱 · 수동 덱은 원클릭 재구성 금지(✨ 명시 클릭만), 유지 안내 토스트
+- `CountGroupOutputs` · `StitchGuardMessage` · `IsRealOutput` — 0 산출물/합본 실패/빈 파일은 상태 배너로 표면화, 실파일만 마스터 확정
+- 테스트: 신규 `MultiCutTransitionModeTests.OneClickPreserve`(2)
 ## 검증
-- Desktop/Tests Release `-m:2 -warnaserror` 0W/0E → `bin\Release\net8.0-windows\PromptFlowStudio.exe` 갱신
-- 대상 필터(MultiCut · FFmpegStitch · RenderQueueResilience · TitanRelease) 343/343 PASS
-- Pluto 9/6/2 · DI 변경 없음 · `WanApiService.MaxUploadImageBytes`(32MB) 불변
+- 앱 실행 중(bin\Release 잠김) → Desktop/Tests `bin\VerifyRelease` Release `-m:2 -warnaserror` 0W/0E
+- 대상 필터(MultiCut · FFmpegStitch · RenderQueueResilience · TitanRelease) 345/345 PASS
+- Pluto 9/6/2 · DI 변경 없음
 ## 남은 제약
-- WebP 원본은 GDI+ 디코드 불가 시 6MB 이하만 원본 썸네일 · 32MB 초과 WebP 는 렌더 사본 미생성(업로드 단계 안내)
+- 앱 종료 후 `bin\Release` 재빌드 필요(현재 exe 는 수정 전 빌드)

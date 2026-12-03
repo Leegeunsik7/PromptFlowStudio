@@ -681,8 +681,35 @@ public sealed class StoryboardViewModel : INotifyPropertyChanged, IDisposable
     public void SetCutReferenceImage(StoryboardCut? cut, string? path)
     {
         if (cut is null) return;
-        if (string.IsNullOrWhiteSpace(path)) _cutRefs.Remove(cut);
-        else _cutRefs[cut] = path;
+        var p = string.IsNullOrWhiteSpace(path) ? null : path;
+        if (p is null) _cutRefs.Remove(cut);
+        else _cutRefs[cut] = p;
+        // 연결 씬에 즉시 기록 — 미기록 시 OnAfterRender 의 PullFromProject 가 빈 씬 경로로 컷 사진을 지워 버림(🚀 원클릭 클릭 시 Cut #1 사진 소실)
+        if (_links.TryGetValue(cut, out var scene)) scene.CutReferenceImagePath = p;
+    }
+
+    /// <summary>
+    /// 🏢 기준 이미지(사옥·로고) → Cut #1 자동 결선 — Cut #1 에 전용 사진이 없을 때만 지정(기존 사진 보존). 지정했으면 true.
+    /// </summary>
+    public bool SyncAnchorToFirstCut(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || Cuts.Count == 0) return false;
+        var first = Cuts[0];
+        if (_cutRefs.ContainsKey(first)) return false;
+        SetCutReferenceImage(first, path);
+        return true;
+    }
+
+    /// <summary>사용자 작성 컷 집계 — 전용 사진 보유 컷 수 · 프롬프트 비어 있지 않은 컷 수(🚀 원클릭 재구성 보호 판정).</summary>
+    public (int Photos, int Prompts) AuthoredCutCounts()
+    {
+        int photos = 0, prompts = 0;
+        for (var i = 0; i < Cuts.Count; i++)
+        {
+            if (_cutRefs.ContainsKey(Cuts[i])) photos++;
+            if (!string.IsNullOrWhiteSpace(Cuts[i].RawPrompt)) prompts++;
+        }
+        return (photos, prompts);
     }
 
     /// <summary>BGM 해제(파일은 유지).</summary>

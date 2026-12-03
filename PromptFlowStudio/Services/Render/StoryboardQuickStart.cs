@@ -179,6 +179,58 @@ public static class StoryboardQuickStart
         return n.Length > 0 && currentCuts != NormalizeCutCount(desiredCuts) && Detect(n) == QuickStartInputKind.TextPrompt;
     }
 
+    /// <summary>
+    /// 🛡️ 사용자 작성 덱 보호판 — 기본 판정이 재구성이라도, 컷에 전용 사진이 붙어 있거나(<paramref name="cutsWithPhotos"/>)
+    /// 상단 입력으로 구성한 적 없는 수동 덱(프롬프트 보유)이면 덮어쓰지 않는다(재구성은 「✨ 프롬프트 미리 구성」 명시 클릭만).
+    /// </summary>
+    public static bool NeedsCompose(string? input, string? lastComposedInput, int currentCuts, int desiredCuts, int cutsWithPhotos, int cutsWithPrompts)
+    {
+        if (!NeedsCompose(input, lastComposedInput, currentCuts, desiredCuts)) return false;
+        if (currentCuts <= 0) return true;
+        if (cutsWithPhotos > 0) return false;
+        if (cutsWithPrompts > 0 && Normalize(lastComposedInput).Length == 0) return false;
+        return true;
+    }
+
+    /// <summary>원클릭 재구성 보호로 기존 컷을 유지했을 때 안내.</summary>
+    public const string PreservedDeckNotice = "📌 기존 컷 · 첨부 사진 · 광고 문구를 그대로 사용합니다 — 새 주제로 바꾸려면 「✨ 프롬프트 미리 구성」을 먼저 누르세요";
+
+    /// <summary>전송 그룹 산출물 집계 — 소속 컷 수 · Completed 수 · 실제 비어 있지 않은 로컬 영상 보유 수(단일 패스).</summary>
+    public static (int Total, int Completed, int WithOutput) CountGroupOutputs(IReadOnlyList<PromptFlowStudio.Services.Batch.BatchRenderJob>? snapshot, string? groupId)
+    {
+        int total = 0, completed = 0, withOutput = 0;
+        if (snapshot is null || string.IsNullOrEmpty(groupId)) return (0, 0, 0);
+        for (var i = 0; i < snapshot.Count; i++)
+        {
+            var j = snapshot[i];
+            if (!FFmpegVideoStitchService.IsInGroup(j, groupId)) continue;
+            total++;
+            if (j.Status != PromptFlowStudio.Services.Batch.BatchJobStatus.Completed) continue;
+            completed++;
+            if (IsRealOutput(FFmpegVideoStitchService.LocalOutputOf(j))) withOutput++;
+        }
+        return (total, completed, withOutput);
+    }
+
+    /// <summary>합본 전 가드 — 정상(전 컷 완료 · 전 컷 실제 영상)이면 null, 아니면 상태 배너 문구(「병합 완료」 허위 보고 차단).</summary>
+    public static string? StitchGuardMessage(int total, int completed, int withOutput)
+    {
+        if (total <= 0) return "⚠ 렌더 큐에 전송된 컷이 없습니다 — 합본할 영상이 0개입니다.";
+        if (completed < total) return null;   // 아직 렌더 중 — 가드 대상 아님
+        if (withOutput >= total) return null;
+        var t = total.ToString(CultureInfo.InvariantCulture);
+        return "⚠ 합본 불가 — 렌더 완료 " + completed.ToString(CultureInfo.InvariantCulture) + "/" + t + "컷 중 실제 영상 파일 "
+               + withOutput.ToString(CultureInfo.InvariantCulture) + "개(엔진 출력 없음 · 시뮬레이션 모드 여부와 엔진 설정을 확인하세요).";
+    }
+
+    /// <summary>실존 · 비어 있지 않은 로컬 파일인지.</summary>
+    public static bool IsRealOutput(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        try { var fi = new FileInfo(path); return fi.Exists && fi.Length > 0; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException) { return false; }
+    }
+
     /// <summary>엔진 종류 → 사용자 라벨.</summary>
     public static string EngineLabel(string? engineKind) => engineKind switch
     {
