@@ -94,6 +94,11 @@ public sealed class StoryboardStitchService
         Path.Combine(dir, FilePrefix + timestamp.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture) + FileSuffix);
 
     public const string Suffix15 = "_15s.mp4";
+    public const string SuffixSingle = "_1cut.mp4";
+
+    /// <summary><c>{dir}\storyboard_{yyyyMMdd_HHmmss}_1cut.mp4</c> — 1컷 단편 최종본.</summary>
+    public static string BuildSingleCutOutputPath(string dir, DateTime timestamp) =>
+        Path.Combine(dir, FilePrefix + timestamp.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture) + SuffixSingle);
 
     /// <summary>실제 총 길이 기반 접미사 — ≈15초(12.5~17.5)는 <c>_15s.mp4</c>, 그 외는 <see cref="FileSuffix"/>.</summary>
     public static string DurationSuffix(double totalSec) => totalSec >= 12.5 && totalSec <= 17.5 ? Suffix15 : FileSuffix;

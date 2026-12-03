@@ -762,6 +762,8 @@ public sealed partial class RenderQueueService : IRenderQueueService
         var output = string.IsNullOrWhiteSpace(result.OutputPath) ? job.OutputPath : result.OutputPath;
         if (IsLocalPath(output) && !HasLocalOutput(output!))
             throw new FileNotFoundException("렌더 산출 파일 없음(디스크 미존재 또는 0바이트): " + output, output);
+        if (IsRemoteOnlyOutput(output))   // 원격 URL 만 남은 완료 = 로컬 MP4 없음 → '렌더 완료' 허위 보고 대신 Failed
+            throw new InvalidOperationException(RemoteOnlyOutputMessage);
         lock (_gate) { job.EngineKind = result.EngineKind; job.ResultPath = output; }
     }
 
@@ -950,6 +952,13 @@ public sealed partial class RenderQueueService : IRenderQueueService
 
     private static bool IsLocalPath(string? path)
         => !string.IsNullOrWhiteSpace(path) && !path.Contains("://", StringComparison.Ordinal) && Path.IsPathRooted(path);
+
+    /// <summary>원격 결과 URL 만 있고 로컬 저장이 안 된 산출물 메시지(렌더링 대기열 · 작업실/스토리보드 배너 노출).</summary>
+    public const string RemoteOnlyOutputMessage = "Wan 결과 저장 실패 — 결과 영상 URL 을 로컬 MP4 로 내려받지 못했습니다(출력 경로 미지정). 다시 제작하세요.";
+
+    /// <summary>http(s) 결과 URL 만 남은 산출물인지(로컬 파일 아님).</summary>
+    internal static bool IsRemoteOnlyOutput(string? path)
+        => path is not null && (path.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || path.StartsWith("https://", StringComparison.OrdinalIgnoreCase));
 
     private static void ResetRunInfo(BatchRenderJob job)
     {

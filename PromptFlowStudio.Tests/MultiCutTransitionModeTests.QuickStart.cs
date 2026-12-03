@@ -147,7 +147,7 @@ public partial class MultiCutTransitionModeTests
         Assert.Contains("\" 영상 바로 제작\"", sb, StringComparison.Ordinal);
         Assert.Contains("@onclick=\"AutoPipelineAsync\"", sb, StringComparison.Ordinal);
         Assert.Contains("StoryboardQuickStart.EnsureQueueRunning(RenderQueue)", sb, StringComparison.Ordinal);
-        Assert.Contains("StoryboardQuickStart.IsGroupComplete(_stitchTotal, _stitchDone)", sb, StringComparison.Ordinal);
+        Assert.Contains("StoryboardQuickStart.IsFinalizeReady(_stitchTotal, _stitchDone)", sb, StringComparison.Ordinal);   // 1컷 포함 최종 마무리
         Assert.Contains("new PeriodicTimer(PromptFlowStudio.Services.Render.StoryboardQuickStart.LivePollInterval)", sb, StringComparison.Ordinal);
         Assert.Contains("RenderQueue.WakeWorker();", sb, StringComparison.Ordinal);
         Assert.Contains("await InvokeAsync(StateHasChanged);", sb, StringComparison.Ordinal);

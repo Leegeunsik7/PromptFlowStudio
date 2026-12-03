@@ -118,6 +118,43 @@ public static class StoryboardQuickStart
     /// <summary>그룹 완료 수가 자동 합본 트리거 조건인지(전부 완료 · 컷 수 범위).</summary>
     public static bool IsGroupComplete(int total, int done) => total >= MinAutoStitchCuts && total <= MaxAutoStitchCuts && done == total;
 
+    /// <summary>1컷 그룹 완료 — 합본 대상(2~8컷)은 아니지만 최종 파일 저장 · BGM/자막 후처리 · 미디어 갤러리 등록이 필요.</summary>
+    public static bool IsSingleCutComplete(int total, int done) => total == 1 && done == 1;
+
+    /// <summary>최종 마무리(합본 또는 1컷 저장) 트리거 — 1~8컷 전부 완료.</summary>
+    public static bool IsFinalizeReady(int total, int done) => IsSingleCutComplete(total, done) || IsGroupComplete(total, done);
+
+    /// <summary>1컷 마무리 조건 — 정확히 1컷 · 로컬 산출물 실존.</summary>
+    public static bool ShouldFinalizeSingle(IReadOnlyList<StoryboardStitchCut>? cuts)
+        => cuts is { Count: 1 } && !string.IsNullOrWhiteSpace(cuts[0].VideoPath) && File.Exists(cuts[0].VideoPath);
+
+    /// <summary>「렌더 완료」 · 미디어 갤러리 등록 최소 크기(10 KB) — 그 미만은 손상/빈 컨테이너로 간주.</summary>
+    public const long MinPlayableBytes = 10 * 1024;
+
+    /// <summary>실존 · <see cref="MinPlayableBytes"/> 이상 로컬 MP4 인지 — 최종 완료 판정 · 갤러리 등록 전 검증.</summary>
+    public static bool IsPlayableOutput(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || path.Contains("://", StringComparison.Ordinal)) return false;
+        try { var fi = new FileInfo(path); return fi.Exists && fi.Length >= MinPlayableBytes; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException) { return false; }
+    }
+
+    /// <summary>최종 산출물 검증 실패 사유(null = 통과) — 단계별 원인 문구.</summary>
+    public static string? FinalOutputProblem(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return "출력 경로 누락";
+        if (path.Contains("://", StringComparison.Ordinal)) return "Wan URL 로컬 저장 안 됨";
+        try
+        {
+            var fi = new FileInfo(path);
+            if (!fi.Exists) return "출력 파일 없음: " + fi.Name;
+            if (fi.Length < MinPlayableBytes) return "출력 파일 손상(" + fi.Length.ToString(CultureInfo.InvariantCulture) + " bytes < 10 KB): " + fi.Name;
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException)
+        { return "출력 경로 접근 불가 — " + ex.Message; }
+    }
+
     /// <summary>진행 퍼센트(0~100 · 합본 단계 95 고정 · 완성 100).</summary>
     public static int ProgressPercent(int total, int done, bool stitching, bool hasMaster)
     {
@@ -131,7 +168,7 @@ public static class StoryboardQuickStart
     /// <summary>인라인 진행 라벨 — 「생성 중 1/3컷...」 · 합본 중 · 완성.</summary>
     public static string ProgressLabel(int total, int done, bool stitching, bool hasMaster)
     {
-        if (hasMaster) return "✅ 15초 영상 완성!";
+        if (hasMaster) return total == 1 ? "✅ 1컷 영상 완성! (미디어 갤러리 등록)" : "✅ 15초 영상 완성!";
         if (stitching) return "🎞️ " + total.ToString(CultureInfo.InvariantCulture) + "컷 합치는 중...";
         if (total <= 0) return "대기 중";
         var cur = Math.Clamp(done + 1, 1, total);
@@ -190,6 +227,16 @@ public static class StoryboardQuickStart
         if (cutsWithPhotos > 0) return false;
         if (cutsWithPrompts > 0 && Normalize(lastComposedInput).Length == 0) return false;
         return true;
+    }
+
+    /// <summary>
+    /// ➕ 수동 컷 편집 보호 — 같은 입력으로 구성한 덱에 「+ 새 컷 추가」/삭제로 컷 수만 바뀌었으면(<paramref name="manualCutEdit"/>)
+    /// 15초/20초 기본 컷 수와 달라도 재구성하지 않는다(추가 컷이 3컷 재구성으로 사라지던 결함). 새 입력 · 빈 덱은 기존 판정.
+    /// </summary>
+    public static bool NeedsCompose(string? input, string? lastComposedInput, int currentCuts, int desiredCuts, int cutsWithPhotos, int cutsWithPrompts, bool manualCutEdit)
+    {
+        if (manualCutEdit && currentCuts > 0 && string.Equals(Normalize(input), Normalize(lastComposedInput), StringComparison.Ordinal)) return false;
+        return NeedsCompose(input, lastComposedInput, currentCuts, desiredCuts, cutsWithPhotos, cutsWithPrompts);
     }
 
     /// <summary>원클릭 재구성 보호로 기존 컷을 유지했을 때 안내.</summary>
@@ -290,7 +337,7 @@ public static class StoryboardQuickStart
         if (s.ActiveCut > 0)
             return "[" + EngineLabel(s.Engine) + "] " + s.ActiveCut.ToString(CultureInfo.InvariantCulture) + "/" + total + "컷 생성 중... (경과 "
                    + s.ElapsedSec.ToString(CultureInfo.InvariantCulture) + "초 · " + s.ActivePercent.ToString(CultureInfo.InvariantCulture) + "%)";
-        if (s.Done >= s.Total) return "✅ " + total + "/" + total + "컷 렌더 완료";
+        if (s.Done >= s.Total) return "✅ " + total + "/" + total + "컷 생성 완료 — 최종 MP4 저장 · 검증 중...";   // 최종 파일 검증 전엔 「렌더 완료」 단정 금지
         if (s.Failed > 0 && s.Done + s.Failed >= s.Total) return "⛔ " + s.Failed.ToString(CultureInfo.InvariantCulture) + "컷 실패 — 렌더 중단";
         if (s.WaitingOnOther) return "⏳ 앞선 렌더 작업이 끝나면 바로 시작합니다";
         return "⏳ 렌더 워커 기동 중... (" + s.Done.ToString(CultureInfo.InvariantCulture) + "/" + total + "컷 완료)";

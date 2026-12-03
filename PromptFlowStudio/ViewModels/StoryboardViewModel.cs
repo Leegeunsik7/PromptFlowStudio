@@ -512,7 +512,10 @@ public sealed class StoryboardViewModel : INotifyPropertyChanged, IDisposable
     /// (프로젝트 앵커 → 없으면 1번 씬 i2v 이미지)를 전 컷 공통 앵커로 전파, 후속 컷 프롬프트에 앵커 구문 결합.
     /// 시드: MasterSeed 지정 시 <c>MasterSeed + (CutIndex - 1)</c>, 미지정이면 컷 시드(0 이면 결정적 대체 + 위치).
     /// </summary>
-    public BatchRenderJob[] BuildRenderJobs(string resolution = RenderCostEstimatorService.DefaultResolution)
+    public BatchRenderJob[] BuildRenderJobs(string resolution = RenderCostEstimatorService.DefaultResolution) => BuildRenderJobs(resolution, null);
+
+    /// <param name="outputPathOf">컷 번호(1~) → 로컬 저장 경로(null = 미지정).</param>
+    public BatchRenderJob[] BuildRenderJobs(string resolution, Func<int, string?>? outputPathOf)
     {
         if (Cuts.Count == 0) return Array.Empty<BatchRenderJob>();
         var first = Cuts[0];
@@ -546,6 +549,7 @@ public sealed class StoryboardViewModel : INotifyPropertyChanged, IDisposable
                 Resolution = resolution,
                 DurationSec = cut.DurationSec > 0f ? cut.DurationSec : StoryboardCut.DefaultDurationSec,
                 CutIndex = i + 1,
+                OutputPath = outputPathOf?.Invoke(i + 1),
                 StartSec = start,
                 TransitionFx = cut.TransitionType.ToString(),
                 SubjectAnchor = anchor,
@@ -571,15 +575,17 @@ public sealed class StoryboardViewModel : INotifyPropertyChanged, IDisposable
     /// 전송마다 새 합본 그룹 키를 부여 · 컷 대본은 메타(<see cref="FFmpegVideoStitchService.MetaScript"/>)로 동봉. 실제 적재 건수 반환.
     /// </summary>
     /// <param name="dropMissingReference">true 면 실존하지 않는 참조 이미지 경로를 제거(T2V 로 전송) — I2V 업로드 실패로 전 컷이 막히는 것 방지.</param>
-    public int DispatchToRenderQueue(IRenderQueueService queue, string resolution = RenderCostEstimatorService.DefaultResolution, bool dropMissingReference = false)
+    /// <param name="outputDirectory">컷 클립 로컬 저장 폴더(미디어 갤러리 루트 하위 권장). 지정 시 각 컷 <see cref="BatchRenderJob.OutputPath"/> 를
+    /// <see cref="CutOutputPath"/> 로 부여 — 클라우드(Wan) 결과 URL 이 이 경로로 실물 다운로드된다(미지정이면 URL 만 남아 합본·갤러리 불가).</param>
+    public int DispatchToRenderQueue(IRenderQueueService queue, string resolution = RenderCostEstimatorService.DefaultResolution, bool dropMissingReference = false, string? outputDirectory = null)
     {
         ArgumentNullException.ThrowIfNull(queue);
-        var jobs = BuildRenderJobs(resolution);
+        var group = FFmpegVideoStitchService.NewGroupId();
+        var jobs = BuildRenderJobs(resolution, string.IsNullOrWhiteSpace(outputDirectory) ? null : cutIndex => CutOutputPath(outputDirectory, group, cutIndex));
         if (jobs.Length == 0) return 0;
         if (dropMissingReference)
             for (var i = 0; i < jobs.Length; i++)
                 if (jobs[i].ReferenceImagePath is { Length: > 0 } rp && !SafeExists(rp)) jobs[i].ReferenceImagePath = null;
-        var group = FFmpegVideoStitchService.NewGroupId();
         for (var i = 0; i < jobs.Length; i++) jobs[i].Metadata = FFmpegVideoStitchService.WithGroup(jobs[i].Metadata, group, Cuts[i].Script);   // 대본 → 합본 TTS·SRT
         var added = queue.Enqueue(jobs);
         if (added > 0)
@@ -593,6 +599,13 @@ public sealed class StoryboardViewModel : INotifyPropertyChanged, IDisposable
     }
 
     private StoryboardCut[]? _dispatchedOrder;
+
+    /// <summary>스토리보드 컷 클립 저장 하위 폴더(미디어 갤러리 재귀 스캔 대상).</summary>
+    public const string CutOutputFolder = "storyboard_cuts";
+
+    /// <summary><c>{dir}\storyboard_cuts\sb_{group}_cut{NN}.mp4</c> — 전송 그룹별 고유 · 컷 번호 2자리.</summary>
+    public static string CutOutputPath(string mediaRoot, string group, int cutIndex)
+        => Path.Combine(Path.GetFullPath(mediaRoot), CutOutputFolder, "sb_" + group + "_cut" + cutIndex.ToString("00", System.Globalization.CultureInfo.InvariantCulture) + ".mp4");
 
     /// <summary>
     /// 🔀 합본 순서 맵 — 현재 덱 위치 p → 전송 당시 컷 인덱스. 전송 후 ◀/▶ 로만 재배치한 경우 재렌더 없이 새 순서로 합본.

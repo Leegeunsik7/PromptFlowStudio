@@ -1,0 +1,251 @@
+using System.Diagnostics;
+using Microsoft.Extensions.Configuration;
+using PromptFlowStudio.Services.Batch;
+using PromptFlowStudio.Services.Engines;
+using PromptFlowStudio.Services.Gallery;
+using PromptFlowStudio.Services.Render;
+using PromptFlowStudio.Services.Storyboard;
+using PromptFlowStudio.Services.Wan;
+using PromptFlowStudio.ViewModels;
+
+namespace PromptFlowStudio.Tests;
+
+/// <summary>
+/// 🧪 모의 Wan 2.1(URL 응답) + 실제 FFmpeg — 스토리보드 렌더 파이프라인 회귀.
+///   ① 1컷: 컷 작업에 OutputPath 가 없어 Wan URL 이 로컬로 저장되지 않고 URL 만으로 Completed → 「1/1컷 렌더 완료」 허위 · MP4 없음.
+///      또 1컷 그룹은 합본 조건(2~8컷) 밖이라 최종 파일 저장 · 갤러리 등록이 아예 실행되지 않았다.
+///   ② 「+ 새 컷 추가」로 늘린 4번째 컷이 원클릭 제작 시 3컷 재구성(NeedsCompose)으로 사라졌다.
+///   ③ 실패(URL 저장 불가 · 다운로드 실패 · FFmpeg 합성 실패)는 「렌더 완료」 없이 단계별 원인으로 기록돼야 한다.
+/// </summary>
+public sealed class StoryboardRenderPipelineE2eTests : IDisposable
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "pfs_sbpipe_" + Guid.NewGuid().ToString("N"));
+    private static readonly EngineConfigService EmptyCfg = new(new ConfigurationBuilder().Build());
+
+    public StoryboardRenderPipelineE2eTests() => Directory.CreateDirectory(_dir);
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_dir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+    }
+
+    /// <summary>실제 FFmpeg — PATH/번들 → PFS_FFMPEG → 실사용자 LocalAppData 자동 설치본(테스트는 AppData 격리라 별도 탐색).</summary>
+    private static string? Ffmpeg()
+    {
+        var p = CliPathResolver.GetExecutablePath("ffmpeg", "ffmpeg.exe");
+        if (p is not null) return p;
+        if (Environment.GetEnvironmentVariable("PFS_FFMPEG") is { Length: > 0 } env && File.Exists(env)) return env;
+        var local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PromptFlowStudio", "Tools", "ffmpeg", "bin", OperatingSystem.IsWindows() ? "ffmpeg.exe" : "ffmpeg");
+        return File.Exists(local) ? local : null;
+    }
+
+    /// <summary>실제 FFmpeg 로 3초 H.264+AAC 원본 클립 생성(모의 Wan 다운로드 원본).</summary>
+    private static async Task<string> MakeSourceClipAsync(string ffmpeg, string path)
+    {
+        var psi = new ProcessStartInfo(ffmpeg) { UseShellExecute = false, RedirectStandardError = true, RedirectStandardOutput = true, CreateNoWindow = true };
+        foreach (var a in new[] { "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
+                     "-t", "3", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", path })
+            psi.ArgumentList.Add(a);
+        using var p = Process.Start(psi)!;
+        var err = p.StandardError.ReadToEndAsync();
+        await p.WaitForExitAsync();
+        Assert.True(p.ExitCode == 0, "원본 클립 생성 실패: " + await err);
+        return path;
+    }
+
+    /// <summary>ComfyUI 오프라인 → Cloud(모의 Wan) 자동 전환 · 다운로더 주입.</summary>
+    private static VideoEngineRenderExecutionEngine CloudEngine(Func<string, string, CancellationToken, Task> downloader)
+    {
+        var cloud = new EngineRoutingAndProjectExportTests.CloudFake(enabled: true);
+        return new VideoEngineRenderExecutionEngine(new VideoEngineSelector(new IVideoGenerationEngine[] { new ComfyUiVideoEngine(EmptyCfg), cloud }, EmptyCfg), null, null)
+        {
+            RenderMode = () => RenderEngineKind.ComfyUi,
+            ForceSimulation = () => false,
+            BlockSilentMock = true,
+            ComfyOnline = () => false,
+            Downloader = downloader,
+            MockFfmpeg = () => throw new InvalidOperationException("Mock 생성 금지"),
+        };
+    }
+
+    private static Func<string, string, CancellationToken, Task> CopyFrom(string src)
+        => (url, dest, _) => { Assert.StartsWith("https://", url, StringComparison.Ordinal); File.Copy(src, dest, overwrite: true); return Task.CompletedTask; };
+
+    [Fact]
+    public async Task SingleCut_MockWanUrl_DownloadsLocalMp4_FinalizesOver10KB_AndAppearsInGallery()
+    {
+        // 결정적 계약(ffmpeg 무관): 1컷 완료 = 최종 마무리 대상 · 합본(2~8)과 분리
+        Assert.True(StoryboardQuickStart.IsFinalizeReady(1, 1));
+        Assert.True(StoryboardQuickStart.IsSingleCutComplete(1, 1));
+        Assert.False(StoryboardQuickStart.IsGroupComplete(1, 1));
+        Assert.False(StoryboardQuickStart.IsFinalizeReady(1, 0));
+        Assert.Equal("✅ 1컷 영상 완성! (미디어 갤러리 등록)", StoryboardQuickStart.ProgressLabel(1, 1, false, true));
+
+        var ff = Ffmpeg();
+        if (ff is null) return;   // FFmpeg 미설치 환경 — 실물 검증 생략(결정적 계약은 위에서 검증)
+        var src = await MakeSourceClipAsync(ff, Path.Combine(_dir, "wan_src.mp4"));
+        var media = Path.Combine(_dir, "media");
+
+        using var vm = new StoryboardViewModel(new StoryboardSequencerService());
+        vm.AddCut("sleeping baby in warm morning light, slow dolly in");
+        using var q = new RenderQueueService(TimeSpan.Zero, autoStart: false, CloudEngine(CopyFrom(src)));
+        Assert.Equal(1, vm.DispatchToRenderQueue(q, "1280x720", outputDirectory: media));
+        var job = q.Snapshot()[0];
+        Assert.Equal(StoryboardViewModel.CutOutputPath(media, vm.LastDispatchGroupId!, 1), job.OutputPath);   // 이전: null → Wan URL 미다운로드
+
+        await q.ProcessQueueAsync(CancellationToken.None);
+
+        Assert.Equal(BatchJobStatus.Completed, job.Status);
+        Assert.Equal(RenderEngineKind.Cloud, job.EngineKind);
+        Assert.True(StoryboardQuickStart.IsPlayableOutput(job.ResultPath), "컷 클립 로컬 MP4 ≥10KB: " + job.ResultPath);
+        var live = StoryboardQuickStart.BuildLiveStatus(q.Snapshot(), vm.LastDispatchGroupId, DateTimeOffset.UtcNow);
+        Assert.True(StoryboardQuickStart.IsFinalizeReady(live.Total, live.Done));
+
+        // 최종 마무리 — 스토리보드 합본과 동일한 검증 서비스(StoryboardStitchService)로 1컷 최종본 저장
+        Assert.True(StoryboardStitchService.TryCollectGroupCuts(q.Snapshot(), vm.LastDispatchGroupId, out var cuts));
+        Assert.True(StoryboardQuickStart.ShouldFinalizeSingle(cuts));
+        var output = StoryboardStitchService.BuildSingleCutOutputPath(media, DateTime.Now);
+        var r = await new StoryboardStitchService(() => ff, null).StitchAsync(cuts, output);
+        Assert.True(r.Ok, r.Message);
+        Assert.Null(StoryboardQuickStart.FinalOutputProblem(r.OutputPath));
+        Assert.True(new FileInfo(r.OutputPath!).Length > StoryboardQuickStart.MinPlayableBytes);
+        Assert.EndsWith(StoryboardStitchService.SuffixSingle, r.OutputPath, StringComparison.Ordinal);
+
+        // 미디어 갤러리(MediaRoot 재귀 스캔)에 컷 클립 + 1컷 최종본 등록
+        var items = new GalleryMediaService().ScanGalleryItems(media);
+        Assert.Contains(items, i => string.Equals(Path.GetFullPath(i.FilePath), Path.GetFullPath(job.ResultPath!), StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(items, i => string.Equals(Path.GetFullPath(i.FilePath), Path.GetFullPath(r.OutputPath!), StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task GrowthDiary_AddCutToFour_KeepsManualCut_RendersAllFourSequentially_AndStitchesMaster()
+    {
+        const string theme = "baby's first 100 days growth diary";
+        var plan = StoryboardQuickStart.BuildTextPlan(theme, 3);
+        Assert.True(plan.Ok, plan.Message);
+        using var vm = new StoryboardViewModel(new StoryboardSequencerService());
+        var project = new StoryboardProject();
+        vm.AttachProject(project);
+        Assert.True(vm.ApplyHighlightRemix(plan));
+        Assert.Equal(3, vm.Cuts.Count);
+        var before = vm.TotalDurationSec;
+
+        // ➕ 새 컷 추가 → 컬렉션 · 총 N컷 · 초 즉시 갱신 + 프로젝트 씬 동기화(렌더 후 PullFromProject 가 되돌리지 않음)
+        var changed = 0;
+        vm.Cuts.CollectionChanged += (_, _) => changed++;
+        var added = vm.AddCut(vm.Cuts[2].RawPrompt);
+        Assert.Equal(4, vm.Cuts.Count);
+        Assert.Equal(1, changed);
+        Assert.Equal(4, added.CutIndex);
+        Assert.True(vm.TotalDurationSec > before);
+        Assert.Equal(4, project.Scenes.Count);
+        vm.PullFromProject();
+        Assert.Equal(4, vm.Cuts.Count);
+
+        // 원클릭 제작 재구성 판정 — 이전: 같은 주제 + 4컷 ≠ 3컷 → 재구성(추가 컷 소실). 수동 편집이면 보호.
+        var (photos, prompts) = vm.AuthoredCutCounts();
+        Assert.True(StoryboardQuickStart.NeedsCompose(theme, theme, 4, 3, photos, prompts));                       // 결함 재현(플래그 없음)
+        Assert.False(StoryboardQuickStart.NeedsCompose(theme, theme, 4, 3, photos, prompts, manualCutEdit: true)); // 수정: 그대로 전송
+        Assert.True(StoryboardQuickStart.NeedsCompose("new theme", theme, 4, 3, photos, prompts, manualCutEdit: true)); // 새 주제는 재구성 유지
+        Assert.True(StoryboardQuickStart.NeedsCompose(theme, theme, 0, 3, 0, 0, manualCutEdit: true));             // 빈 덱은 구성
+
+        var ff = Ffmpeg();
+        if (ff is null) return;
+        var src = await MakeSourceClipAsync(ff, Path.Combine(_dir, "wan_src.mp4"));
+        var media = Path.Combine(_dir, "media");
+        var order = new List<int>();
+        Func<string, string, CancellationToken, Task> dl = (url, dest, ct) =>
+        {
+            lock (order) order.Add(int.Parse(Path.GetFileNameWithoutExtension(dest)[^2..], System.Globalization.CultureInfo.InvariantCulture));
+            return CopyFrom(src)(url, dest, ct);
+        };
+        using var q = new RenderQueueService(TimeSpan.Zero, autoStart: false, CloudEngine(dl));
+        Assert.Equal(4, vm.DispatchToRenderQueue(q, "1280x720", outputDirectory: media));
+        await q.ProcessQueueAsync(CancellationToken.None);
+
+        var snap = q.Snapshot();
+        Assert.Equal(4, snap.Length);
+        Assert.All(snap, j => Assert.Equal(BatchJobStatus.Completed, j.Status));
+        Assert.All(snap, j => Assert.True(StoryboardQuickStart.IsPlayableOutput(j.ResultPath), j.ResultPath));
+        Assert.Equal(4, snap.Select(j => j.ResultPath).Distinct(StringComparer.OrdinalIgnoreCase).Count());
+        order.Sort();
+        Assert.Equal(new[] { 1, 2, 3, 4 }, order);   // 1~4번 컷 빠짐없이 처리
+
+        var live = StoryboardQuickStart.BuildLiveStatus(snap, vm.LastDispatchGroupId, DateTimeOffset.UtcNow);
+        Assert.Equal(4, live.Done);
+        Assert.True(StoryboardQuickStart.IsFinalizeReady(live.Total, live.Done));
+        Assert.True(StoryboardStitchService.TryCollectGroupCuts(snap, vm.LastDispatchGroupId, out var cuts));
+        Assert.True(StoryboardQuickStart.ShouldAutoStitch(cuts, 4));
+        var output = StoryboardStitchService.BuildOutputPath(media, DateTime.Now, StoryboardStitchService.TotalSeconds(cuts));
+        var r = await new StoryboardStitchService(() => ff, null).StitchAsync(cuts, output);
+        Assert.True(r.Ok, r.Message);
+        Assert.Null(StoryboardQuickStart.FinalOutputProblem(r.OutputPath));
+
+        var items = new GalleryMediaService().ScanGalleryItems(media);
+        foreach (var j in snap)
+            Assert.Contains(items, i => string.Equals(Path.GetFullPath(i.FilePath), Path.GetFullPath(j.ResultPath!), StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(items, i => string.Equals(Path.GetFullPath(i.FilePath), Path.GetFullPath(r.OutputPath!), StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task Failures_UrlNotSaved_DownloadError_FfmpegError_NeverReportDone_AndRecordCause()
+    {
+        // ① 출력 경로 없이 전송(이전 동작) → Wan URL 만 남음 → 이전: Completed 「1/1컷 렌더 완료」 · 수정: Failed + 원인
+        using (var vm = new StoryboardViewModel(new StoryboardSequencerService()))
+        {
+            vm.AddCut("toddler first steps in the park");
+            using var q = new RenderQueueService(TimeSpan.Zero, autoStart: false, CloudEngine((_, _, _) => throw new InvalidOperationException("호출되면 안 됨")));
+            Assert.Equal(1, vm.DispatchToRenderQueue(q));
+            await q.ProcessQueueAsync(CancellationToken.None);
+            var j = q.Snapshot()[0];
+            Assert.Equal(BatchJobStatus.Failed, j.Status);
+            Assert.Equal(RenderQueueService.RemoteOnlyOutputMessage, j.ErrorMessage);
+            var s = StoryboardQuickStart.BuildLiveStatus(q.Snapshot(), vm.LastDispatchGroupId, DateTimeOffset.UtcNow);
+            Assert.Equal(0, s.Done);
+            Assert.Equal(1, s.Failed);
+            Assert.Equal(RenderQueueService.RemoteOnlyOutputMessage, s.Error);   // 렌더링 대기열 · 배너(data-qs-error) 노출 원인
+            Assert.DoesNotContain("완료", StoryboardQuickStart.LiveLine(s), StringComparison.Ordinal);
+            Assert.False(StoryboardQuickStart.IsFinalizeReady(s.Total, s.Done));
+        }
+
+        // ② 잘못된 URL(다운로드 404) → Failed + 「다운로드 실패」 원인
+        using (var vm = new StoryboardViewModel(new StoryboardSequencerService()))
+        {
+            vm.AddCut("toddler first steps in the park");
+            using var q = new RenderQueueService(TimeSpan.Zero, autoStart: false,
+                CloudEngine((_, _, _) => throw new HttpRequestException("404 Not Found")));
+            q.TransientRetryDelays = Array.Empty<TimeSpan>();
+            Assert.Equal(1, vm.DispatchToRenderQueue(q, "1280x720", outputDirectory: Path.Combine(_dir, "m2")));
+            await q.ProcessQueueAsync(CancellationToken.None);
+            var j = q.Snapshot()[0];
+            Assert.Equal(BatchJobStatus.Failed, j.Status);
+            Assert.Contains("다운로드 실패", j.ErrorMessage, StringComparison.Ordinal);
+            Assert.False(File.Exists(j.OutputPath));
+            Assert.DoesNotContain("완료", StoryboardQuickStart.LiveLine(StoryboardQuickStart.BuildLiveStatus(q.Snapshot(), vm.LastDispatchGroupId, DateTimeOffset.UtcNow)), StringComparison.Ordinal);
+        }
+
+        // ③ 최종 산출물 검증 — 경로 누락 · URL · 부재 · 10KB 미만은 완료 불가(단계별 원인)
+        Assert.Equal("출력 경로 누락", StoryboardQuickStart.FinalOutputProblem(null));
+        Assert.Equal("Wan URL 로컬 저장 안 됨", StoryboardQuickStart.FinalOutputProblem("https://dashscope.example/v.mp4"));
+        Assert.StartsWith("출력 파일 없음", StoryboardQuickStart.FinalOutputProblem(Path.Combine(_dir, "none.mp4")), StringComparison.Ordinal);
+        var tiny = Path.Combine(_dir, "tiny.mp4");
+        File.WriteAllBytes(tiny, new byte[4096]);
+        Assert.StartsWith("출력 파일 손상", StoryboardQuickStart.FinalOutputProblem(tiny), StringComparison.Ordinal);
+        Assert.False(StoryboardQuickStart.IsPlayableOutput(tiny));
+
+        // ④ 실제 FFmpeg 오류(손상 컷 파일) → 합성 실패 Ok=false · 출력 미생성
+        var ff = Ffmpeg();
+        if (ff is null) return;
+        var bad = Path.Combine(_dir, "corrupt_cut.mp4");
+        var noise = new byte[64 * 1024];
+        new Random(7).NextBytes(noise);
+        File.WriteAllBytes(bad, noise);
+        var outPath = StoryboardStitchService.BuildSingleCutOutputPath(Path.Combine(_dir, "m4"), DateTime.Now);
+        var r = await new StoryboardStitchService(() => ff, null).StitchAsync(new[] { new StoryboardStitchCut(bad, "x", 5) }, outPath);
+        Assert.False(r.Ok);
+        Assert.Contains("ffmpeg 합성 실패", r.Message, StringComparison.Ordinal);
+        Assert.False(File.Exists(outPath));
+        Assert.NotNull(StoryboardQuickStart.FinalOutputProblem(outPath));
+    }
+
+}

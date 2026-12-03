@@ -63,6 +63,6 @@ public partial class RenderQueueResilienceTests
         var s1 = StoryboardQuickStart.BuildLiveStatus(q.Snapshot(), group, DateTimeOffset.UtcNow);
         Assert.False(StoryboardQuickStart.LooksStalled(s1));
         Assert.Null(s1.Error);
-        Assert.Equal("✅ 3/3컷 렌더 완료", StoryboardQuickStart.LiveLine(s1));
+        Assert.Equal("✅ 3/3컷 생성 완료 — 최종 MP4 저장 · 검증 중...", StoryboardQuickStart.LiveLine(s1));   // 최종 파일 검증 전 「렌더 완료」 단정 금지
     }
 }

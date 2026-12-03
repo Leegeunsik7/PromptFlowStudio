@@ -164,8 +164,8 @@
                     <button class="sb-seg-b @(IsPortrait ? "on" : null)" data-adv-aspect="9:16" @onclick="() => SetQuickAspect(portrait: true)" disabled="@(qsBusy || QsInFlight)">9:16 세로 (쇼츠·릴스)</button>
                 </div>
                 <div class="sb-seg" role="group" aria-label="영상 길이">
-                    <button class="sb-seg-b @(_qsCuts == 3 ? "on" : null)" data-adv-cuts="3" @onclick="() => _qsCuts = 3" disabled="@(qsBusy || QsInFlight)">15초 (3컷×5초)</button>
-                    <button class="sb-seg-b @(_qsCuts == 4 ? "on" : null)" data-adv-cuts="4" @onclick="() => _qsCuts = 4" disabled="@(qsBusy || QsInFlight)">20초 (4컷×5초)</button>
+                    <button class="sb-seg-b @(_qsCuts == 3 ? "on" : null)" data-adv-cuts="3" @onclick="() => { _qsCuts = 3; _qsManualCutEdit = false; }" disabled="@(qsBusy || QsInFlight)">15초 (3컷×5초)</button>
+                    <button class="sb-seg-b @(_qsCuts == 4 ? "on" : null)" data-adv-cuts="4" @onclick="() => { _qsCuts = 4; _qsManualCutEdit = false; }" disabled="@(qsBusy || QsInFlight)">20초 (4컷×5초)</button>
                 </div>
                 <p class="sb-adv-d">완성 영상의 방향과 길이입니다. 컷 수를 바꾸면 다음 🚀 제작 때 컷이 다시 구성됩니다.</p>
             </div>
@@ -445,7 +445,7 @@
                         }
                     </span>
                     <span class="sb-cd-sp"></span>
-                    <button class="sb-cd-btn del" title="컷 삭제" @onclick="() => { Vm.RemoveCut(pos); }">✕</button>
+                    <button class="sb-cd-btn del" title="컷 삭제" @onclick="() => { if (Vm.RemoveCut(pos)) _qsManualCutEdit = true; }">✕</button>
                 </div>
                 <div class="sb-cd-body">
                     <div class="sb-cd-thumb" title="@(cutRef ?? "참조 이미지 없음 — 텍스트→영상")">
@@ -504,7 +504,7 @@
         }
         <div class="sb-cd-foot">
             <span>총 <b>@(Vm.Cuts.Count.ToString(System.Globalization.CultureInfo.InvariantCulture))</b>컷 · <b>@(Vm.TotalDurationSec.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture))</b>초</span>
-            <button class="sb-tbtn" @onclick="() => { Vm.AddCut(); }">+ 새 컷 추가</button>
+            <button class="sb-tbtn" data-add-cut="1" @onclick="AddManualCut" disabled="@(QsInFlight)">+ 새 컷 추가</button>
             @if (ShowLegacyPanels)
             {
                 <button class="sb-tbtn" @onclick="DispatchDeckToRenderQueue" disabled="@(Vm.Cuts.Count == 0)" title="전 컷을 렌더 큐에 일괄 적재 — 1번 컷 피사체·참조 이미지를 공통 앵커로, 시드는 MasterSeed+(컷-1)">📥 렌더 큐 일괄 전송</button>
@@ -3499,7 +3499,7 @@
             var missingRef = Vm.MissingAnchorImagePath();
             var budget = SbServices.GetService(typeof(PromptFlowStudio.Services.Render.EngineFallbackRouter)) is PromptFlowStudio.Services.Render.EngineFallbackRouter router
                 ? PromptFlowStudio.ViewModels.StoryboardViewModel.BudgetShortfallWarning(router.RemainingPaidCalls, Vm.Cuts.Count) : null;
-            var n = Vm.DispatchToRenderQueue(RenderQueue, _project.ExportResolution, dropMissingReference: true);
+            var n = Vm.DispatchToRenderQueue(RenderQueue, _project.ExportResolution, dropMissingReference: true, outputDirectory: Media.MediaRoot);   // 컷 클립 로컬 저장(Wan URL 다운로드 대상 · 갤러리 스캔)
             if (n > 0) { _cutEdits.Clear(); _masterPath = null; }   // 새 그룹 — 이전 그룹 컷 수정 초안·마스터는 무관(낡은 마스터 재생/내보내기 방지)
             _stitchMessage = null;
             RefreshStitchProgress();
@@ -3550,7 +3550,8 @@
             if (!RefreshStitchProgress()) return;
             _ = InvokeAsync(StateHasChanged);
             // 🎞️ 전송 그룹 전 컷(2~8 · 3컷 15초 덱 포함) 완료 → 마스터 자동 합성(그룹당 1회)
-            if (PromptFlowStudio.Services.Render.StoryboardQuickStart.IsGroupComplete(_stitchTotal, _stitchDone)
+            // 1컷 그룹도 최종 파일 저장 · 갤러리 등록(IsSingleCutComplete) — 합본(IsGroupComplete)은 2~8컷
+            if (PromptFlowStudio.Services.Render.StoryboardQuickStart.IsFinalizeReady(_stitchTotal, _stitchDone)
                 && Vm.LastDispatchGroupId is { } g && !string.Equals(_autoStitchedGroup, g, StringComparison.Ordinal))
             {
                 _autoStitchedGroup = g;
@@ -3575,9 +3576,11 @@
             var (gTotal, gDone, gOut) = PromptFlowStudio.Services.Render.StoryboardQuickStart.CountGroupOutputs(guardSnap, group);
             if (PromptFlowStudio.Services.Render.StoryboardQuickStart.StitchGuardMessage(gTotal, gDone, gOut) is { } guardMsg)
             { _qsBanner = guardMsg; _stitchMessage = guardMsg; return; }   // 0 산출물 — 「완료」 허위 보고 대신 원인 배너
-            if (!PromptFlowStudio.Services.Render.StoryboardStitchService.TryCollectGroupCuts(guardSnap, group, out var cuts)
-                || !PromptFlowStudio.Services.Render.StoryboardQuickStart.ShouldAutoStitch(cuts, cuts.Length))
-            { _qsBanner = "⚠ 합본 불가 — 완료 컷 영상을 모으지 못했습니다(" + cuts.Length.ToString(System.Globalization.CultureInfo.InvariantCulture) + "/" + gTotal.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷)."; return; }
+            var collected = PromptFlowStudio.Services.Render.StoryboardStitchService.TryCollectGroupCuts(guardSnap, group, out var cuts);
+            var single = gTotal == 1;
+            if (!collected || (single ? !PromptFlowStudio.Services.Render.StoryboardQuickStart.ShouldFinalizeSingle(cuts)
+                                      : !PromptFlowStudio.Services.Render.StoryboardQuickStart.ShouldAutoStitch(cuts, cuts.Length)))
+            { _qsBanner = "⚠ " + (single ? "1컷 저장 불가" : "합본 불가") + " — 완료 컷 영상을 모으지 못했습니다(" + cuts.Length.ToString(System.Globalization.CultureInfo.InvariantCulture) + "/" + gTotal.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷)."; _stitchMessage = _qsBanner; return; }
             cuts = PromptFlowStudio.ViewModels.StoryboardViewModel.ApplyStitchOrder(cuts, Vm.BuildStitchOrder());   // 🔀 전송 후 ◀/▶ 재배치 반영
             _autoStitching = true;
             StateHasChanged();
@@ -3585,17 +3588,26 @@
             _autoStitchCts = new CancellationTokenSource();
             // ⚙️ 고급 설정 카드 ② — BGM · 자동 자막이 켜져 있으면 FFmpeg 합본(BGM 35% 페이드 · 자막 번인)으로 바로 완성, 실패 시 기본 합본 폴백
             if ((Vm.StitchBgmPath is not null || Vm.AutoSubtitles) && await TryStitchWithExtrasAsync(group, _autoStitchCts.Token)) return;
-            var output = PromptFlowStudio.Services.Render.StoryboardStitchService.BuildOutputPath(Media.MediaRoot, DateTime.Now, PromptFlowStudio.Services.Render.StoryboardStitchService.TotalSeconds(cuts));   // ⏱️ 실제 총 길이(≈15초 → _15s)
-            var r = await SbStitch.StitchAsync(cuts, output, _autoStitchCts.Token);
+            var output = single
+                ? PromptFlowStudio.Services.Render.StoryboardStitchService.BuildSingleCutOutputPath(Media.MediaRoot, DateTime.Now)
+                : PromptFlowStudio.Services.Render.StoryboardStitchService.BuildOutputPath(Media.MediaRoot, DateTime.Now, PromptFlowStudio.Services.Render.StoryboardStitchService.TotalSeconds(cuts));   // ⏱️ 실제 총 길이(≈15초 → _15s)
+            var r = await SbStitch.StitchAsync(cuts, output, _autoStitchCts.Token);   // 1컷도 동일 FFmpeg 검증 경로(스트림 복사 → 정규화 폴백 · 원자 확정)
             _stitchMessage = r.Message;
-            if (r.Ok && r.OutputPath is { } path && PromptFlowStudio.Services.Render.StoryboardQuickStart.IsRealOutput(path))
+            var problem = r.Ok ? PromptFlowStudio.Services.Render.StoryboardQuickStart.FinalOutputProblem(r.OutputPath) : null;
+            if (r.Ok && problem is null && r.OutputPath is { } path)
             {
                 _masterPath = path;
                 _project.FinalVideoPath = path;
-                Gallery.Register(_project, GalleryAssetKind.Video, Media.ToPlaybackUrl(path), "🎞️ 스토리보드 마스터 20s");
+                Gallery.Register(_project, GalleryAssetKind.Video, Media.ToPlaybackUrl(path), single ? "🎬 1컷 단편" : "🎞️ 스토리보드 마스터 20s");
                 ShowToast("🎞️ " + r.Message);
             }
-            else { _qsBanner = "⚠ 자동 합본 실패 — " + r.Message; ShowToast("자동 합성 실패 — " + r.Message); }
+            else
+            {
+                var why = r.Ok ? "출력 검증 실패 — " + problem : "FFmpeg 합성 실패 — " + r.Message;
+                _qsBanner = "⚠ " + (single ? "1컷 저장 실패" : "자동 합본 실패") + " — " + why;
+                _stitchMessage = _qsBanner;
+                ShowToast(_qsBanner);
+            }
         }
         catch (Exception ex) { Program.Log("Storyboard.AutoStitch", ex); _qsBanner = "⚠ 자동 합본 오류 — " + ex.Message; ShowToast("자동 합성 실패"); }
         finally { _autoStitching = false; StateHasChanged(); }
@@ -3612,7 +3624,7 @@
             if (burn) cuts = Vm.ApplyStitchCaptions(cuts);
             var output = PromptFlowStudio.Services.Render.FFmpegVideoStitchService.BuildFullOutputPath(Media.MediaRoot, _project.Title);
             var r = await Stitcher.StitchCutsAsync(cuts, output, ScriptTts, Subtitles, Vm.BuildStitchBgm(), burn, ct);
-            if (!r.Ok || r.IsVirtual || r.OutputPath is not { } path || !PromptFlowStudio.Services.Render.StoryboardQuickStart.IsRealOutput(path))
+            if (!r.Ok || r.IsVirtual || r.OutputPath is not { } path || !PromptFlowStudio.Services.Render.StoryboardQuickStart.IsPlayableOutput(path))   // ≥10 KB 실물만 완성
             {
                 _stitchMessage = "BGM/자막 합본 실패 → 기본 합본으로 진행: " + r.Message;
                 return false;
@@ -3813,7 +3825,24 @@
         }
         _cutDetailOpen.Clear();
         if (_remixSummary is { Length: > 0 } rs && rs.StartsWith('⚠')) _qsBanner = rs;
-        if (_qsBanner is null && Vm.Cuts.Count > 0) _qsComposedInput = text;
+        if (_qsBanner is null && Vm.Cuts.Count > 0) { _qsComposedInput = text; _qsManualCutEdit = false; }   // 새 구성 = 수동 편집 플래그 해제
+    }
+
+    // ➕ 수동 컷 편집(추가/삭제) — 원클릭 제작 시 15초/20초 기본 컷 수로 재구성해 추가 컷을 지우지 않도록 보호
+    private bool _qsManualCutEdit;
+
+    /// <summary>「+ 새 컷 추가」 — 컷 컬렉션 즉시 추가(총 N컷 · 초 갱신) · 직전 컷 프롬프트를 이어 받아 빈 컷 차단 · 수동 편집 표시.</summary>
+    private void AddManualCut()
+    {
+        if (QsInFlight) return;
+        try
+        {
+            var seed = Vm.Cuts.Count > 0 ? Vm.Cuts[Vm.Cuts.Count - 1].RawPrompt : null;
+            _cutDetailOpen.Add(Vm.AddCut(seed));   // 새 컷 상세 펼침
+            _qsManualCutEdit = true;
+            ShowToast("➕ 컷 " + Vm.Cuts.Count.ToString(System.Globalization.CultureInfo.InvariantCulture) + " 추가 — 프롬프트를 수정하세요 (총 " + Vm.Cuts.Count.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷)");
+        }
+        catch (Exception ex) { Program.Log("Storyboard.AddCut", ex); _qsBanner = "⚠ 컷 추가 실패 — " + ex.Message; }
     }
 
     /// <summary>
@@ -3826,9 +3855,9 @@
         _qsBanner = null; _qsBannerSettings = false;
         var (qsPhotos, qsPrompts) = Vm.AuthoredCutCounts();
         if (PromptFlowStudio.Services.Render.StoryboardQuickStart.NeedsCompose(_qsInput, _qsComposedInput, Vm.Cuts.Count, _qsCuts)
-            && !PromptFlowStudio.Services.Render.StoryboardQuickStart.NeedsCompose(_qsInput, _qsComposedInput, Vm.Cuts.Count, _qsCuts, qsPhotos, qsPrompts))
+            && !PromptFlowStudio.Services.Render.StoryboardQuickStart.NeedsCompose(_qsInput, _qsComposedInput, Vm.Cuts.Count, _qsCuts, qsPhotos, qsPrompts, _qsManualCutEdit))
             ShowToast(PromptFlowStudio.Services.Render.StoryboardQuickStart.PreservedDeckNotice);   // 🛡️ 사진·수동 컷 덱 보호 — 재구성 없이 그대로 전송
-        else if (PromptFlowStudio.Services.Render.StoryboardQuickStart.NeedsCompose(_qsInput, _qsComposedInput, Vm.Cuts.Count, _qsCuts, qsPhotos, qsPrompts))
+        else if (PromptFlowStudio.Services.Render.StoryboardQuickStart.NeedsCompose(_qsInput, _qsComposedInput, Vm.Cuts.Count, _qsCuts, qsPhotos, qsPrompts, _qsManualCutEdit))
         {
             if (PromptFlowStudio.Services.Render.StoryboardQuickStart.Detect(_qsInput) == PromptFlowStudio.Services.Render.QuickStartInputKind.Empty && Vm.Cuts.Count == 0)
             { _qsBanner = "⚠ 위 입력창에 만들 영상의 주제를 한 줄 적어 주세요"; return; }
