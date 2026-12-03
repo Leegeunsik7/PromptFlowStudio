@@ -151,6 +151,7 @@
 
         <button class="sb-adv-tog" data-storyboard-advanced="@(_showAdvancedPanels ? "open" : "closed")" @onclick="ToggleAdvancedPanels">
             @(_showAdvancedPanels ? "▴" : "▾") ⚙️ 고급 설정 <span class="sb-sub">화면 비율 · 자막/BGM · 기준 이미지/저장</span>
+            <span class="sb-adv-pill" data-adv-summary="1">@(PromptFlowStudio.Services.Render.StoryboardQuickStart.AdvancedSettingsSummary(IsPortrait, Vm.AutoSubtitles, _bgmLib.FindByPath(Vm.StitchBgmPath), Vm.StitchBgmPath))</span>
         </button>
         @if (_showAdvancedPanels)
         {
@@ -466,6 +467,11 @@
                     </div>
                     <textarea class="sb-cd-ta" rows="3" @bind="cut.RawPrompt" placeholder="컷 프롬프트"></textarea>
                 </div>
+                @* 📝 광고 자막(선택) — "자동 자막 입히기" ON 일 때 이 문구를 그대로 번인, 비우면 대본 → 프롬프트 요약 자동 생성 *@
+                <input class="sb-cd-cap" data-cut-caption="@(cut.CutIndex.ToString(System.Globalization.CultureInfo.InvariantCulture))" maxlength="200"
+                       @bind="cut.Caption" disabled="@(_stitching || _autoStitching)" aria-label="광고 자막 (선택)"
+                       title="@(Vm.AutoSubtitles ? "합본 시 이 컷 하단에 입힐 자막" : "⚙️ 고급 설정에서 📝 자동 자막 입히기를 켜면 적용됩니다")"
+                       placeholder="광고 자막 (비워두면 자동 생성) · 예: 혁신이 시작되는 곳, ANG Technology" />
                 <button class="sb-cd-more" data-cut-detail="@(cutOpen ? "open" : "closed")" @onclick="() => ToggleCutDetail(cut)">@(cutOpen ? "▴ 세부 옵션 닫기" : "▾ 세부 옵션")</button>
                 @if (cutOpen)
                 {
@@ -1759,6 +1765,9 @@
     .sb-cap-in { flex: 1; min-width: 0; background: var(--card-2); border: 1px solid var(--line); border-radius: 8px; padding: 4px 8px; color: inherit; font-size: 12px; }
     .sb-cd-ta { width: 100%; box-sizing: border-box; resize: vertical; background: var(--card-2); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; color: var(--text-primary); font: 13px/1.5 inherit; }
     .sb-cd-ta:focus { outline: none; border-color: var(--accent); }
+    .sb-cd-cap { width: 100%; box-sizing: border-box; margin-top: 6px; background: var(--card-2); border: 1px dashed var(--line); border-radius: 8px; padding: 6px 10px; color: var(--text-primary); font: 12px/1.4 inherit; }
+    .sb-cd-cap:focus { outline: none; border-style: solid; border-color: var(--accent); }
+    .sb-adv-pill { display: inline-block; margin-left: 8px; padding: 2px 10px; border-radius: 999px; background: var(--card-2); border: 1px solid var(--line); color: var(--text-primary); font-size: 12px; font-weight: 600; white-space: nowrap; }
     .sb-cd-f { display: flex; gap: 6px; flex-wrap: wrap; }
     .sb-cd-chip, .sb-cd-lock { font: 700 11px/1 inherit; padding: 4px 9px; border-radius: 999px; border: 1px solid var(--line); color: var(--text-secondary); }
     .sb-cd-lock { color: #059669; border-color: color-mix(in srgb, #10b981 40%, var(--line)); }
@@ -3210,8 +3219,8 @@
     {
         var file = e.File;
         if (file is null) return;
-        const long maxSize = 8L * 1024 * 1024;   // 8MB(로고 이미지)
-        if (file.Size > maxSize) { ShowToast("❌ 워터마크 이미지가 너무 큽니다(최대 8MB)."); return; }
+        const long maxSize = PromptFlowStudio.Services.Render.StoryboardQuickStart.MaxReferenceImageBytes;   // 100MB(고해상도 로고 원본)
+        if (file.Size > maxSize) { ShowToast("❌ 워터마크 이미지가 너무 큽니다(최대 100MB)."); return; }
         try
         {
             var dir = Path.Combine(Media.MediaRoot, "_uploads", "watermark");
@@ -3718,14 +3727,17 @@
         return PromptFlowStudio.Services.Render.StoryboardQuickStart.TryGetImageDataUri(path);   // 🖼️ WebView2 차단 원시 경로 대신 data URI · 부재 시 null(깨진 아이콘 금지)
     }
 
-    /// <summary>🖼️ 컷 카드 [사진 추가 / 🔄 교체] — 이미지(≤ 6MB · 썸네일 상한과 동일)를 미디어 폴더에 저장 후 컷 전용 I2V 참조로 지정.</summary>
+    /// <summary>
+    /// 🖼️ 컷 카드 [사진 추가 / 🔄 교체] — 이미지(≤ 100MB)를 미디어 폴더에 원본 그대로 저장 후 컷 전용 I2V 참조로 지정.
+    /// Wan 업로드 상한(32MB) 초과 원본은 4K JPEG 렌더 사본을 참조로 쓰고(원본 보존), 640px 썸네일을 백그라운드에서 미리 인코딩.
+    /// </summary>
     private async Task OnCutRefPicked(PromptFlowStudio.Services.Storyboard.StoryboardCut cut, InputFileChangeEventArgs e)
     {
         var file = e.File;
         if (file is null) return;
-        const long maxSize = PromptFlowStudio.Services.Render.StoryboardQuickStart.MaxThumbBytes;
+        const long maxSize = PromptFlowStudio.Services.Render.StoryboardQuickStart.MaxReferenceImageBytes;
         if (PromptFlowStudio.Services.Render.StoryboardQuickStart.ImageMimeOf(file.Name) is null) { ShowToast("❌ png / jpg / webp / bmp 이미지만 참조로 쓸 수 있습니다."); return; }
-        if (file.Size <= 0 || file.Size > maxSize) { ShowToast("❌ 참조 사진은 6MB 이하여야 합니다."); return; }
+        if (file.Size <= 0 || file.Size > maxSize) { ShowToast("❌ 참조 사진은 100MB 이하여야 합니다."); return; }
         string? savePath = null;
         try
         {
@@ -3735,7 +3747,14 @@
             await using (var src = file.OpenReadStream(maxSize))
             await using (var dst = new FileStream(savePath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous))
                 await src.CopyToAsync(dst);
-            Vm.SetCutReferenceImage(cut, savePath);
+            var original = savePath;
+            var refPath = await Task.Run(() =>
+            {
+                var p = PromptFlowStudio.Services.Render.StoryboardQuickStart.PrepareRenderReference(original);
+                _ = PromptFlowStudio.Services.Render.StoryboardQuickStart.TryGetImageDataUri(p);   // 썸네일 캐시 예열(렌더 스레드 블록 방지)
+                return p;
+            });
+            Vm.SetCutReferenceImage(cut, refPath);
             ShowToast("🖼️ 컷 참조 이미지 지정 — " + file.Name);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

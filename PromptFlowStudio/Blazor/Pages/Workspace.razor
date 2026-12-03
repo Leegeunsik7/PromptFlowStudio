@@ -6956,8 +6956,8 @@
     {
         if (file is null) return null;
         _imgError = null;
-        const long maxSize = PromptFlowStudio.Services.Wan.WanApiService.MaxUploadImageBytes;   // v16.3.1: 32MB(고해상도 원본 허용)
-        if (file.Size > maxSize) { _imgError = "이미지가 너무 큽니다(최대 32MB)."; return null; }
+        const long maxSize = PromptFlowStudio.Services.Render.StoryboardQuickStart.MaxReferenceImageBytes;   // 100MB(고해상도 PNG · 드론 원본) — Wan 상한(32MB) 초과분은 4K JPEG 렌더 사본
+        if (file.Size > maxSize) { _imgError = "이미지가 너무 큽니다(최대 100MB)."; return null; }
 
         try
         {
@@ -6971,7 +6971,9 @@
             await using (var src = file.OpenReadStream(maxSize))
             await using (var dst = new FileStream(savePath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous))
                 await src.CopyToAsync(dst);
-            return savePath;
+            if (file.Size <= PromptFlowStudio.Services.Wan.WanApiService.MaxUploadImageBytes) return savePath;
+            var original = savePath;
+            return await Task.Run(() => PromptFlowStudio.Services.Render.StoryboardQuickStart.PrepareRenderReference(original));   // 원본 보존 · 업로드 가능한 렌더 사본 경로
         }
         catch (Exception ex) { _imgError = "이미지 로드 실패: " + PromptFlowStudio.Services.Pluto.PlutoAutonomousActivityFeedService.Redact(ex.Message); return null; }
     }

@@ -1,16 +1,15 @@
-# STATUS (2026-12-03) — 작업실 프롬프트 2500자 + 첫 화면 미리보기 제거
+# STATUS (2026-12-03) — 100MB 참조 사진 · 빠른 썸네일 · 컷별 광고 자막 · 설정 요약 필
 ## 수정
-- `Workspace.razor` 메인 프롬프트 `maxlength` 800 → 2500 · 글자 수 표시 `n / 2500`(원문 길이 · 상한 도달 시 빨강)
-  - 기존 표시는 Wan 합성 프롬프트(800 절삭) 기준이라 800/800 고정처럼 보였음
-- `WorkspaceGenerationReadiness.PromptInputMaxChars = 2500`
-- "첫 화면 미리보기" 패널 제거(참조 이미지와 무관한 Gemini 스틸 노출)
-  - 마크업/CSS `.ws-ffp*` · `_ffp*` 상태 · 생성/적용/지우기 메서드 · CTS 해제 쌍 정리
-  - 컷 1 시작 프레임 = 사용자 참조 이미지만 · 자동 첫 프레임 시드(`ResolveAutoAnchorAsync`)와 안내(`_anchorMsg`)는 유지
-- 테스트: 신규 `MultiCutTransitionModeTests.WorkspacePromptLimit`(2) · 미리보기 마커 3개 파일 갱신
+- `StoryboardQuickStart.MaxReferenceImageBytes = 100MB`(MaxThumbBytes 동일) — /storyboard 컷 사진 · 워터마크 로고 · /workspace 참조 이미지 상한 6/8/32MB → 100MB
+- 썸네일 data URI: 1MB 초과 원본은 System.Drawing 으로 가로 ≤ 640px JPEG(q82 · EXIF 방향 보정) 축소 · 디코드 불가 대용량은 null
+- `PrepareRenderReference`: Wan 업로드 상한(32MB) 초과 원본 → 옆에 `{stem}_render.jpg`(4K q92 → 2560 q85 → 1280 q75 사다리) · 원본 보존
+  - 컷 사진은 저장 후 백그라운드에서 렌더 사본 + 썸네일 캐시 예열(렌더 스레드 블록 없음)
+- 컷 카드 `광고 자막 (선택)` 입력 → `cut.Caption`(기존 `ApplyStitchCaptions` 결선) · 비우면 대본 → 프롬프트 요약 자동
+- `⚙️ 고급 설정` 옆 요약 필 `AdvancedSettingsSummary`(예: `16:9 가로 · 자막 ON · BGM 없음`)
+- 테스트: 신규 `MultiCutTransitionModeTests.PhotoUpload100Mb`(7)
 ## 검증
 - Desktop/Tests Release `-m:2 -warnaserror` 0W/0E → `bin\Release\net8.0-windows\PromptFlowStudio.exe` 갱신
-- 대상 필터(MultiCut · RenderQueueResilience · TitanRelease · WorkspacePanelCleanup · FirstFramePreviewFallback) 355/355 PASS
-- Pluto 9/6/2 · DI 변경 없음
+- 대상 필터(MultiCut · FFmpegStitch · RenderQueueResilience · TitanRelease) 343/343 PASS
+- Pluto 9/6/2 · DI 변경 없음 · `WanApiService.MaxUploadImageBytes`(32MB) 불변
 ## 남은 제약
-- Wan 서버 전송 상한 800자(`WanApiService` · `PromptSynthesizerService.MaxCharacterLimit`) 유지 — 800자 초과분은 전송 시 절삭
-  - 모델별 상한 확인 후 별도 결정 필요
+- WebP 원본은 GDI+ 디코드 불가 시 6MB 이하만 원본 썸네일 · 32MB 초과 WebP 는 렌더 사본 미생성(업로드 단계 안내)

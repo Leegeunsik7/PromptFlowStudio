@@ -256,7 +256,19 @@ public static class StoryboardQuickStart
     private static readonly char[] SepChars = { ',', ';' };
 
     // ── 🖼️ 컷 참조 썸네일 — WebView2 가 차단하는 원시 로컬 경로 대신 data URI(깨진 이미지 아이콘 원천 차단) ──
-    public const long MaxThumbBytes = 6L * 1024 * 1024;
+    /// <summary>📷 참조 사진/로고 업로드 상한(100 MB) — 고해상도 PNG · 드론 원본 허용(/storyboard · /workspace 공통).</summary>
+    public const long MaxReferenceImageBytes = 100L * 1024 * 1024;
+    /// <summary>썸네일 data URI 가 받아들이는 원본 상한 — 업로드 상한과 동일(초과분은 <see cref="ThumbDownscaleThresholdBytes"/> 로 축소).</summary>
+    public const long MaxThumbBytes = MaxReferenceImageBytes;
+    /// <summary>이 크기를 넘는 원본은 WebView2/SignalR DOM 비대화를 막기 위해 메모리에서 축소 JPEG 로 인코딩.</summary>
+    public const long ThumbDownscaleThresholdBytes = 1L * 1024 * 1024;
+    /// <summary>축소 썸네일 최대 가로(px).</summary>
+    public const int ThumbMaxWidth = 640;
+    /// <summary>축소 실패(디코드 불가 · 비 Windows) 시 원본 그대로 실어도 되는 레거시 상한(6 MB).</summary>
+    private const long RawThumbFallbackBytes = 6L * 1024 * 1024;
+    /// <summary>Wan 업로드 상한 초과 원본의 렌더 사본 최대 긴 변(px · 4K).</summary>
+    public const int RenderCopyMaxEdge = 3840;
+    private static readonly (int Edge, long Quality)[] RenderCopyLadder = { (RenderCopyMaxEdge, 92L), (2560, 85L), (1280, 75L) };
     private const int ThumbCacheCap = 32;
     private static readonly Dictionary<string, (DateTime Stamp, long Len, string Uri)> ThumbCache = new(StringComparer.OrdinalIgnoreCase);
     private static readonly object ThumbLock = new();
@@ -273,7 +285,8 @@ public static class StoryboardQuickStart
     };
 
     /// <summary>
-    /// 실존 로컬 이미지(≤ 6 MB) → <c>data:image/…;base64,…</c>. 부재 · 읽기 실패 · 과대 · 미지원 형식이면 null(→ <c>&lt;img&gt;</c> 미렌더).
+    /// 실존 로컬 이미지(≤ 100 MB) → <c>data:image/…;base64,…</c>. 1 MB 초과 원본은 가로 ≤ 640px JPEG 로 축소 인코딩(원본 파일 불변).
+    /// 부재 · 읽기 실패 · 과대 · 미지원 형식 · 축소 불가 대용량이면 null(→ <c>&lt;img&gt;</c> 미렌더).
     /// 경로 + <c>LastWriteTimeUtc</c> + 길이 키 캐시(최대 32건 · 초과 시 비움).
     /// </summary>
     public static string? TryGetImageDataUri(string? path)
@@ -288,7 +301,14 @@ public static class StoryboardQuickStart
             var len = fi.Length;
             lock (ThumbLock)
                 if (ThumbCache.TryGetValue(fi.FullName, out var c) && c.Stamp == stamp && c.Len == len) return c.Uri;
-            var uri = "data:" + mime + ";base64," + Convert.ToBase64String(File.ReadAllBytes(fi.FullName));
+            string uri;
+            if (len > ThumbDownscaleThresholdBytes)
+            {
+                if (TryEncodeScaledJpeg(fi.FullName, ThumbMaxWidth, 0, 82) is { } small) uri = "data:image/jpeg;base64," + Convert.ToBase64String(small);
+                else if (len <= RawThumbFallbackBytes) uri = "data:" + mime + ";base64," + Convert.ToBase64String(File.ReadAllBytes(fi.FullName));
+                else return null;   // 디코드 불가 대용량 — 수십 MB base64 를 DOM 에 싣지 않음
+            }
+            else uri = "data:" + mime + ";base64," + Convert.ToBase64String(File.ReadAllBytes(fi.FullName));
             lock (ThumbLock)
             {
                 if (ThumbCache.Count >= ThumbCacheCap) ThumbCache.Clear();
@@ -300,6 +320,126 @@ public static class StoryboardQuickStart
         {
             return null;
         }
+    }
+
+    /// <summary>
+    /// 📷 렌더 참조 준비 — Wan 업로드 상한(32 MB) 이하면 원본 경로 그대로, 초과(고해상도 PNG · 드론 원본)면 긴 변 ≤ 3840px JPEG 사본
+    /// (<c>{stem}_render.jpg</c>, 원본 옆)을 만들어 그 경로를 반환. 원본 파일은 디스크에 보존. 축소 실패 시 원본 경로(업로드 단계에서 안내).
+    /// </summary>
+    public static string PrepareRenderReference(string path, long uploadCap = PromptFlowStudio.Services.Wan.WanApiService.MaxUploadImageBytes)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return path;
+        try
+        {
+            var fi = new FileInfo(path);
+            if (!fi.Exists || fi.Length <= uploadCap || fi.DirectoryName is not { } dir) return path;
+            byte[]? bytes = null;
+            for (var step = 0; step < RenderCopyLadder.Length; step++)   // 4K q92 → 2560 q85 → 1280 q75 — 상한 이하가 될 때까지
+            {
+                var (edge, q) = RenderCopyLadder[step];
+                bytes = TryEncodeScaledJpeg(fi.FullName, 0, edge, q);
+                if (bytes is null) return path;   // 디코드 불가 — 재시도 무의미
+                if (bytes.LongLength <= uploadCap) break;
+                bytes = null;
+            }
+            if (bytes is null) return path;
+            var outPath = Path.Combine(dir, Path.GetFileNameWithoutExtension(fi.Name) + "_render.jpg");
+            File.WriteAllBytes(outPath, bytes);
+            return outPath;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException)
+        {
+            return path;
+        }
+    }
+
+    /// <summary>
+    /// 원본 이미지를 메모리에서 축소해 JPEG 바이트로 인코딩(Windows · System.Drawing). <paramref name="maxWidth"/> · <paramref name="maxEdge"/> 중 0 은 미적용.
+    /// EXIF 방향 보정 · 투명 배경 흰색. 디코드 불가 · 비 Windows 면 null.
+    /// </summary>
+    internal static byte[]? TryEncodeScaledJpeg(string path, int maxWidth, int maxEdge, long quality)
+    {
+#if WINDOWS
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16);
+            using var src = System.Drawing.Image.FromStream(fs, false, false);
+            int w = src.Width, h = src.Height;
+            if (w <= 0 || h <= 0) return null;
+            var rot = ExifRotation(src);
+            var swap = rot is System.Drawing.RotateFlipType.Rotate90FlipNone or System.Drawing.RotateFlipType.Rotate270FlipNone
+                or System.Drawing.RotateFlipType.Rotate90FlipX or System.Drawing.RotateFlipType.Rotate270FlipX;
+            int ow = swap ? h : w, oh = swap ? w : h;   // 표시 방향 기준 크기
+            var s = 1.0;
+            if (maxWidth > 0 && ow > maxWidth) s = Math.Min(s, (double)maxWidth / ow);
+            var edge = Math.Max(ow, oh);
+            if (maxEdge > 0 && edge > maxEdge) s = Math.Min(s, (double)maxEdge / edge);
+            int tw = Math.Max(1, (int)Math.Round(w * s)), th = Math.Max(1, (int)Math.Round(h * s));
+            using var dst = new System.Drawing.Bitmap(tw, th, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+            using (var g = System.Drawing.Graphics.FromImage(dst))
+            using (var attr = new System.Drawing.Imaging.ImageAttributes())
+            {
+                g.Clear(System.Drawing.Color.White);
+                g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                g.CompositingQuality = System.Drawing.Drawing2D.CompositingQuality.HighQuality;
+                attr.SetWrapMode(System.Drawing.Drawing2D.WrapMode.TileFlipXY);   // 가장자리 번짐 방지
+                g.DrawImage(src, new System.Drawing.Rectangle(0, 0, tw, th), 0, 0, w, h, System.Drawing.GraphicsUnit.Pixel, attr);
+            }
+            if (rot != System.Drawing.RotateFlipType.RotateNoneFlipNone) dst.RotateFlip(rot);
+            System.Drawing.Imaging.ImageCodecInfo? jpeg = null;
+            foreach (var codec in System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders())
+                if (codec.FormatID == System.Drawing.Imaging.ImageFormat.Jpeg.Guid) { jpeg = codec; break; }
+            using var ms = new MemoryStream();
+            if (jpeg is null) dst.Save(ms, System.Drawing.Imaging.ImageFormat.Jpeg);
+            else
+            {
+                using var ep = new System.Drawing.Imaging.EncoderParameters(1);
+                ep.Param[0] = new System.Drawing.Imaging.EncoderParameter(System.Drawing.Imaging.Encoder.Quality, Math.Clamp(quality, 1L, 100L));
+                dst.Save(ms, jpeg, ep);
+            }
+            return ms.ToArray();
+        }
+        catch (Exception ex) when (ex is ArgumentException or OutOfMemoryException or System.Runtime.InteropServices.ExternalException
+                                       or IOException or UnauthorizedAccessException or InvalidOperationException or NotSupportedException)
+        {
+            return null;
+        }
+#else
+        return null;
+#endif
+    }
+
+#if WINDOWS
+    private static System.Drawing.RotateFlipType ExifRotation(System.Drawing.Image img)
+    {
+        const int OrientationTag = 0x0112;
+        if (Array.IndexOf(img.PropertyIdList, OrientationTag) < 0) return System.Drawing.RotateFlipType.RotateNoneFlipNone;
+        var v = img.GetPropertyItem(OrientationTag)?.Value;
+        if (v is null || v.Length < 2) return System.Drawing.RotateFlipType.RotateNoneFlipNone;
+        return BitConverter.ToUInt16(v, 0) switch
+        {
+            2 => System.Drawing.RotateFlipType.RotateNoneFlipX,
+            3 => System.Drawing.RotateFlipType.Rotate180FlipNone,
+            4 => System.Drawing.RotateFlipType.Rotate180FlipX,
+            5 => System.Drawing.RotateFlipType.Rotate90FlipX,
+            6 => System.Drawing.RotateFlipType.Rotate90FlipNone,
+            7 => System.Drawing.RotateFlipType.Rotate270FlipX,
+            8 => System.Drawing.RotateFlipType.Rotate270FlipNone,
+            _ => System.Drawing.RotateFlipType.RotateNoneFlipNone,
+        };
+    }
+#endif
+
+    // ── ⚙️ 고급 설정 접힘 요약 필 ──
+    /// <summary>"16:9 가로 · 자막 ON · BGM 없음" / "9:16 세로 · 자막 OFF · 🎵 블루아워 시네마틱 앰비언트" — 접힌 상태에서도 비율 · 자막 · BGM 확인.</summary>
+    public static string AdvancedSettingsSummary(bool portrait, bool autoSubtitles, BgmPreset? preset, string? bgmPath)
+    {
+        var ratio = portrait ? "9:16 세로" : "16:9 가로";
+        var sub = autoSubtitles ? "자막 ON" : "자막 OFF";
+        var bgm = string.IsNullOrEmpty(bgmPath) ? "BGM 없음"
+            : "🎵 " + (preset is not null ? preset.ShortName : Path.GetFileName(bgmPath));
+        return ratio + " · " + sub + " · " + bgm;
     }
 
     // ── 🎵 BGM 프리셋 선택 → 스토리보드 합본 BGM 결선 ──
