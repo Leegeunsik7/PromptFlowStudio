@@ -19,6 +19,40 @@ public readonly record struct QuickLiveStatus(int Total, int Done, int Failed, i
 ///   ▸ 큐 일시정지(수동 · VRAM · 디스크) 상태면 생성 클릭 시 즉시 재개 — /queue 방문 없이 렌더 시작.
 ///   ▸ 자동 합본은 전송 그룹의 실제 컷 수(2~<see cref="MaxAutoStitchCuts"/>)로 판정 — 3컷 15초 덱도 완료 즉시 합본.
 /// </summary>
+/// <summary>컷 그룹 대기 판정 — 대기 중 / 전 컷 완료 / 컷 실패(쿼터 포함) / 정체.</summary>
+public enum CutWaitOutcome : byte { Waiting, AllDone, CutFailed, Stalled }
+
+/// <summary>대기 판정 결과 — <see cref="CutNumber"/>는 1-기반 컷 번호, <see cref="Reason"/>은 배너용 한국어 사유.</summary>
+public readonly record struct CutWaitVerdict(CutWaitOutcome Outcome, int CutNumber, string? Reason)
+{
+    public bool ShouldAbort => Outcome is CutWaitOutcome.CutFailed or CutWaitOutcome.Stalled;
+}
+
+/// <summary>
+/// ⛔ 컷 대기 정체 가드 — 그룹 상태 서명(상태 · 진행률 · 안내 문구)이 <see cref="MaxWaitSeconds"/>초간 변하지 않으면 정체.
+/// 큐 일시정지(VRAM/디스크) 중엔 시계를 리셋한다(사용자 대기는 정체 아님). 상태는 서명 1개 + 시각 1개 — 틱당 할당 0.
+/// </summary>
+public sealed class CutWaitGuard
+{
+    private int _sig;
+    private DateTimeOffset _changedAt;
+    private bool _primed;
+
+    public CutWaitGuard(int maxWaitSeconds = StoryboardQuickStart.MaxCutWaitSeconds) => MaxWaitSeconds = maxWaitSeconds > 0 ? maxWaitSeconds : StoryboardQuickStart.MaxCutWaitSeconds;
+
+    public int MaxWaitSeconds { get; }
+
+    public CutWaitVerdict Evaluate(IReadOnlyList<PromptFlowStudio.Services.Batch.BatchRenderJob>? snapshot, string? groupId, DateTimeOffset nowUtc, bool queuePaused)
+    {
+        var v = StoryboardQuickStart.EvaluateCutGroup(snapshot, groupId, out var sig);
+        if (v.Outcome != CutWaitOutcome.Waiting) return v;
+        if (!_primed || sig != _sig || queuePaused) { _sig = sig; _changedAt = nowUtc; _primed = true; return v; }
+        return (nowUtc - _changedAt).TotalSeconds > MaxWaitSeconds
+            ? new(CutWaitOutcome.Stalled, v.CutNumber, StoryboardQuickStart.CutStallMessage(v.CutNumber, MaxWaitSeconds))
+            : v;
+    }
+}
+
 public static class StoryboardQuickStart
 {
     public const int CutCount = VideoHighlightRemixService.CutCount;
@@ -341,6 +375,82 @@ public static class StoryboardQuickStart
         if (s.Failed > 0 && s.Done + s.Failed >= s.Total) return "⛔ " + s.Failed.ToString(CultureInfo.InvariantCulture) + "컷 실패 — 렌더 중단";
         if (s.WaitingOnOther) return "⏳ 앞선 렌더 작업이 끝나면 바로 시작합니다";
         return "⏳ 렌더 워커 기동 중... (" + s.Done.ToString(CultureInfo.InvariantCulture) + "/" + total + "컷 완료)";
+    }
+
+    // ── ⛔ Fail-Fast · 정체 가드 — 한 컷이라도 실패/취소(쿼터 403 포함)거나 240초간 상태 변화가 없으면 대기 즉시 중단 ──
+    /// <summary>컷 그룹 상태 변화 없음 허용 상한(초) — 초과 시 정체로 판정해 대기 중단.</summary>
+    public const int MaxCutWaitSeconds = 240;
+
+    /// <summary>무료 할당량 소진 안내 — Wan(DashScope) 403 AllocationQuota.FreeTierOnly.</summary>
+    public const string QuotaExhaustedHint = "무료 할당량 소진(AllocationQuota) — 잔여 무료 모델(사진 첨부 I2V)만 사용하거나 스튜디오 설정에서 로컬 GPU로 전환하세요";
+
+    /// <summary>오류 문구가 클라우드 무료/계정 할당량 소진인지(재시도해도 회복 불가).</summary>
+    public static bool IsQuotaExhausted(string? error)
+        => !string.IsNullOrEmpty(error)
+           && (error.Contains("AllocationQuota", StringComparison.OrdinalIgnoreCase)
+               || error.Contains("FreeTierOnly", StringComparison.OrdinalIgnoreCase)
+               || error.Contains("free tier", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>실패 컷 배너 — 「컷 #2 렌더 실패: 무료 할당량 소진(AllocationQuota) — …」.</summary>
+    public static string CutFailureMessage(int cutNumber, string? error)
+        => "컷 #" + cutNumber.ToString(CultureInfo.InvariantCulture) + " 렌더 실패: "
+           + (IsQuotaExhausted(error) ? QuotaExhaustedHint : string.IsNullOrWhiteSpace(error) ? "원인 미상" : error);
+
+    /// <summary>정체 컷 배너 — 「컷 #3 응답 없음: 240초 동안 진행 변화 없음 …」.</summary>
+    public static string CutStallMessage(int cutNumber, int seconds)
+        => "컷 #" + cutNumber.ToString(CultureInfo.InvariantCulture) + " 응답 없음: " + seconds.ToString(CultureInfo.InvariantCulture)
+           + "초 동안 진행 변화 없음 — 남은 컷을 취소했습니다(완료된 컷 MP4는 storyboard_cuts에 보존)";
+
+    /// <summary>컷 그룹 1회 판정 — 단일 패스(LINQ 없음). 실패/취소 컷 또는 쿼터 소진 안내가 붙은 처리 중 컷이 있으면 즉시 실패.</summary>
+    public static CutWaitVerdict EvaluateCutGroup(IReadOnlyList<PromptFlowStudio.Services.Batch.BatchRenderJob>? snapshot, string? groupId, out int signature)
+    {
+        signature = 0;
+        if (snapshot is null || string.IsNullOrEmpty(groupId)) return default;
+        int total = 0, done = 0, pendingCut = 0;
+        var sig = 17;
+        for (var i = 0; i < snapshot.Count; i++)
+        {
+            var j = snapshot[i];
+            if (!FFmpegVideoStitchService.IsInGroup(j, groupId)) continue;
+            total++;
+            var cutNo = j.CutIndex ?? total;
+            sig = unchecked(sig * 31 + ((int)j.Status * 1000 + j.ProgressPercent));
+            sig = unchecked(sig * 31 + (j.ErrorMessage is null ? 0 : StringComparer.Ordinal.GetHashCode(j.ErrorMessage)));
+            switch (j.Status)
+            {
+                case PromptFlowStudio.Services.Batch.BatchJobStatus.Completed: done++; break;
+                case PromptFlowStudio.Services.Batch.BatchJobStatus.Failed:
+                    return new(CutWaitOutcome.CutFailed, cutNo, CutFailureMessage(cutNo, j.ErrorMessage));
+                case PromptFlowStudio.Services.Batch.BatchJobStatus.Cancelled:
+                    return new(CutWaitOutcome.CutFailed, cutNo, CutFailureMessage(cutNo, string.IsNullOrWhiteSpace(j.ErrorMessage) ? "컷 렌더가 취소되었습니다" : j.ErrorMessage));
+                default:
+                    if (IsQuotaExhausted(j.ErrorMessage)) return new(CutWaitOutcome.CutFailed, cutNo, CutFailureMessage(cutNo, j.ErrorMessage));
+                    if (pendingCut == 0 || cutNo < pendingCut) pendingCut = cutNo;
+                    break;
+            }
+        }
+        signature = sig;
+        if (total == 0) return default;
+        return done == total ? new(CutWaitOutcome.AllDone, 0, null) : new(CutWaitOutcome.Waiting, pendingCut, null);
+    }
+
+    /// <summary>
+    /// 컷 대기 루프(테스트 · 비-UI 호출용) — 완료 · 첫 실패 · 정체(<paramref name="maxCutWaitSeconds"/>초 상태 무변화) 중 먼저 오는 것으로 즉시 반환.
+    /// 남은 컷 취소는 호출자 몫(<see cref="IRenderQueueService.CancelJobGroup"/>) — 완료 컷 산출물은 건드리지 않는다.
+    /// </summary>
+    public static async Task<CutWaitVerdict> WaitForCutsAsync(Func<IReadOnlyList<PromptFlowStudio.Services.Batch.BatchRenderJob>> snapshot, string groupId,
+        TimeSpan pollInterval, int maxCutWaitSeconds = MaxCutWaitSeconds, Func<DateTimeOffset>? clock = null, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        var guard = new CutWaitGuard(maxCutWaitSeconds);
+        var now = clock ?? (static () => DateTimeOffset.UtcNow);
+        using var timer = new PeriodicTimer(pollInterval);
+        while (true)
+        {
+            var v = guard.Evaluate(snapshot(), groupId, now(), queuePaused: false);
+            if (v.Outcome != CutWaitOutcome.Waiting) return v;
+            if (!await timer.WaitForNextTickAsync(ct).ConfigureAwait(false)) return v;
+        }
     }
 
     /// <summary>큐가 멈춰 있는지(대기 컷 있음 · 처리 중 컷 없음 · 다른 작업도 없음) — 워커 깨우기 판단.</summary>

@@ -3875,6 +3875,7 @@
     {
         try
         {
+            _qsStopRequested = true;   // 사용자 중지 — Fail-Fast 실패 배너 생략(토스트로 안내)
             var n = Vm.LastDispatchGroupId is { } g ? RenderQueue.CancelJobGroup(g) : 0;
             try { _autoStitchCts?.Cancel(); } catch (ObjectDisposedException) { }
             ShowToast("⏹ 제작을 중지했습니다 — " + n.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷 취소");
@@ -3984,6 +3985,8 @@
         if (_liveTimer is not null) return;
         _liveCts = new CancellationTokenSource();
         _liveTimer = new PeriodicTimer(PromptFlowStudio.Services.Render.StoryboardQuickStart.LivePollInterval);
+        _cutWaitGuard = new PromptFlowStudio.Services.Render.CutWaitGuard();   // ⛔ 제작마다 정체 시계 새로 시작
+        _qsStopRequested = false;
         RefreshLiveStatus();
         _ = LivePollLoopAsync(_liveTimer, _liveCts.Token);
     }
@@ -4011,6 +4014,7 @@
                     OnRenderQueueChanged();   // OnChange 누락 대비 — 완료 수 변화 · 자동 합본 트리거 재판정
                     await InvokeAsync(StateHasChanged);   // 경과 초 · 진행률 갱신
                     if (_live.Total == 0) break;
+                    if (TryAbortCutWait()) { await InvokeAsync(StateHasChanged); break; }   // ⛔ 실패/쿼터/정체 — 무한 대기 차단
                     if (_live.Done + _live.Failed >= _live.Total && !_autoStitching
                         && (_masterPath is not null || _live.Failed > 0 || string.Equals(_autoStitchedGroup, Vm.LastDispatchGroupId, StringComparison.Ordinal)))
                         break;   // ✅ 완성 · ⛔ 실패/중지 · 합본 시도 종료 — 폴링 종료
@@ -4024,6 +4028,26 @@
         {
             if (ReferenceEquals(_liveTimer, timer)) StopLivePoll();
         }
+    }
+
+    private PromptFlowStudio.Services.Render.CutWaitGuard _cutWaitGuard = new();
+    private bool _qsStopRequested;
+
+    /// <summary>⛔ Fail-Fast — 한 컷이라도 실패/취소(쿼터 403 포함)거나 240초간 상태 무변화면 남은 컷 취소 + 실패 컷 번호 · 원인 배너. 완료 컷 MP4는 보존.</summary>
+    private bool TryAbortCutWait()
+    {
+        if (_autoStitching || _masterPath is not null || Vm.LastDispatchGroupId is not { } g) return false;
+        var v = _cutWaitGuard.Evaluate(RenderQueue.Snapshot(), g, DateTimeOffset.UtcNow, RenderQueue.IsPaused);
+        if (!v.ShouldAbort) return false;
+        var n = RenderQueue.CancelJobGroup(g);   // 대기/처리 중 형제 컷만 취소 — Completed 컷 산출물(storyboard_cuts *.mp4)은 그대로
+        if (!_qsStopRequested)
+        {
+            _qsBanner = "⛔ " + v.Reason + (n > 0 ? " (남은 " + n.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷 취소)" : "");
+            _qsBannerSettings = PromptFlowStudio.Services.Render.StoryboardQuickStart.IsQuotaExhausted(v.Reason);
+        }
+        RefreshLiveStatus();
+        RefreshStitchProgress();
+        return true;
     }
 
     private void RefreshLiveStatus()

@@ -248,4 +248,106 @@ public sealed class StoryboardRenderPipelineE2eTests : IDisposable
         Assert.NotNull(StoryboardQuickStart.FinalOutputProblem(outPath));
     }
 
+    // ── ⛔ Fail-Fast · 정체 가드 — 컷 #1 성공 · 컷 #2 쿼터 403 실패 시 「완료 1/3」 무한 대기(1800초+) 회귀 ──
+    private const string QuotaError = "Wan 제출 실패(HTTP 403): AllocationQuota.FreeTierOnly — The free tier of the model has been exhausted.";
+
+    private static BatchRenderJob Cut(string g, int idx, BatchJobStatus st, string? err = null, int pct = 0)
+        => new() { StitchGroupId = g, CutIndex = idx, Status = st, ErrorMessage = err, ProgressPercent = pct, Prompt = "cut " + idx };
+
+    [Fact]
+    public async Task WaitForCuts_Cut2QuotaFailure_AbortsImmediatelyWithCut2Reason()
+    {
+        const string g = "grp-quota";
+        var cuts = new[]
+        {
+            Cut(g, 1, BatchJobStatus.Completed, pct: 100),
+            Cut(g, 2, BatchJobStatus.Processing, pct: 5),
+            Cut(g, 3, BatchJobStatus.Processing, pct: 5),
+        };
+        // 300ms 후 컷 #2 가 쿼터 403 으로 Failed — 컷 #3 은 계속 Processing(형제 대기 유지)
+        _ = Task.Delay(300).ContinueWith(_ => { cuts[1].ErrorMessage = QuotaError; cuts[1].Status = BatchJobStatus.Failed; }, TaskScheduler.Default);
+        var sw = Stopwatch.StartNew();
+        var v = await StoryboardQuickStart.WaitForCutsAsync(() => cuts, g, TimeSpan.FromMilliseconds(50), maxCutWaitSeconds: 60);
+        sw.Stop();
+
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), "대기 루프가 즉시 중단되지 않음: " + sw.Elapsed);
+        Assert.Equal(CutWaitOutcome.CutFailed, v.Outcome);
+        Assert.True(v.ShouldAbort);
+        Assert.Equal(2, v.CutNumber);
+        Assert.StartsWith("컷 #2 렌더 실패: ", v.Reason, StringComparison.Ordinal);
+        Assert.Contains("무료 할당량 소진(AllocationQuota)", v.Reason, StringComparison.Ordinal);
+        Assert.Contains("로컬 GPU", v.Reason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void EvaluateCutGroup_QuotaNoticeOnProcessingCut_FailsFastWithoutWaitingForTerminalStatus()
+    {
+        const string g = "grp-notice";
+        var cuts = new[] { Cut(g, 1, BatchJobStatus.Completed, pct: 100), Cut(g, 2, BatchJobStatus.Processing, QuotaError), Cut(g, 3, BatchJobStatus.Queued) };
+        var v = StoryboardQuickStart.EvaluateCutGroup(cuts, g, out _);
+        Assert.Equal(CutWaitOutcome.CutFailed, v.Outcome);
+        Assert.Equal(2, v.CutNumber);
+        Assert.True(StoryboardQuickStart.IsQuotaExhausted(v.Reason));
+    }
+
+    [Fact]
+    public async Task WaitForCuts_NoStateChangeBeyondStallTimeout_AbortsWithTimeoutReason()
+    {
+        const string g = "grp-stall";
+        var cuts = new[]
+        {
+            Cut(g, 1, BatchJobStatus.Completed, pct: 100),
+            Cut(g, 2, BatchJobStatus.Processing, pct: 40),
+            Cut(g, 3, BatchJobStatus.Processing, pct: 40),
+        };
+        var sw = Stopwatch.StartNew();
+        var v = await StoryboardQuickStart.WaitForCutsAsync(() => cuts, g, TimeSpan.FromMilliseconds(50), maxCutWaitSeconds: 1);
+        sw.Stop();
+
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), "정체 가드 미작동: " + sw.Elapsed);
+        Assert.Equal(CutWaitOutcome.Stalled, v.Outcome);
+        Assert.Equal(2, v.CutNumber);
+        Assert.StartsWith("컷 #2 응답 없음: 1초 동안 진행 변화 없음", v.Reason, StringComparison.Ordinal);
+        Assert.Contains("storyboard_cuts", v.Reason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CutWaitGuard_ProgressChangeOrPausedQueue_ResetsStallClock()
+    {
+        const string g = "grp-progress";
+        var cuts = new[] { Cut(g, 1, BatchJobStatus.Processing, pct: 10) };
+        var guard = new CutWaitGuard(240);
+        var t0 = DateTimeOffset.UtcNow;
+        Assert.Equal(CutWaitOutcome.Waiting, guard.Evaluate(cuts, g, t0, queuePaused: false).Outcome);
+        cuts[0].ProgressPercent = 50;   // 진행 변화 → 시계 리셋
+        Assert.Equal(CutWaitOutcome.Waiting, guard.Evaluate(cuts, g, t0.AddSeconds(200), queuePaused: false).Outcome);
+        Assert.Equal(CutWaitOutcome.Waiting, guard.Evaluate(cuts, g, t0.AddSeconds(430), queuePaused: true).Outcome);   // 일시정지 → 리셋
+        Assert.Equal(CutWaitOutcome.Waiting, guard.Evaluate(cuts, g, t0.AddSeconds(660), queuePaused: false).Outcome);
+        Assert.Equal(CutWaitOutcome.Stalled, guard.Evaluate(cuts, g, t0.AddSeconds(671), queuePaused: false).Outcome);
+        cuts[0].Status = BatchJobStatus.Completed;
+        Assert.Equal(CutWaitOutcome.AllDone, guard.Evaluate(cuts, g, t0.AddSeconds(700), queuePaused: false).Outcome);
+    }
+
+    [Fact]
+    public async Task CancelJobGroup_AfterCutFailure_CancelsSiblingsAndKeepsCompletedCutMp4()
+    {
+        const string g = "grp-preserve";
+        var mp4 = Path.Combine(_dir, "storyboard_cuts", "cut1.mp4");
+        Directory.CreateDirectory(Path.GetDirectoryName(mp4)!);
+        await File.WriteAllBytesAsync(mp4, new byte[StoryboardQuickStart.MinPlayableBytes + 16]);
+        var cuts = new[] { Cut(g, 1, BatchJobStatus.Queued), Cut(g, 2, BatchJobStatus.Queued), Cut(g, 3, BatchJobStatus.Queued) };
+        using var q = new RenderQueueService(TimeSpan.Zero, autoStart: false);
+        Assert.Equal(3, q.Enqueue(cuts));
+        cuts[0].Status = BatchJobStatus.Completed; cuts[0].ProgressPercent = 100; cuts[0].ResultPath = mp4;
+        cuts[1].Status = BatchJobStatus.Failed; cuts[1].ErrorMessage = QuotaError;
+
+        var v = StoryboardQuickStart.EvaluateCutGroup(q.Snapshot(), g, out _);
+        Assert.True(v.ShouldAbort);
+        Assert.Equal(2, v.CutNumber);
+        Assert.Equal(1, q.CancelJobGroup(g));   // 남은 형제(컷 #3)만 취소 — 완료 컷 #1 · 실패 컷 #2 는 그대로
+        Assert.Equal(BatchJobStatus.Cancelled, cuts[2].Status);
+        Assert.Equal(BatchJobStatus.Completed, cuts[0].Status);
+        Assert.Equal(mp4, cuts[0].ResultPath);
+        Assert.True(StoryboardQuickStart.IsPlayableOutput(mp4));
+    }
 }
