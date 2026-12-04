@@ -1114,7 +1114,16 @@ public sealed class MainForm : Form
                 if (engineSel is not null) rq.FallbackCandidates = () => engineSel.All;
                 var appCfg = _services.GetRequiredService<PromptFlowStudio.Services.Configuration.AppSettingsManager>();
                 rq.SuppressFallback = () => appCfg.IsMockMode;
-                rq.ConcurrencyProvider = () => PromptFlowStudio.Services.Render.RenderQueueService.ConcurrencyFor(appCfg.RenderMode);   // ⚡ 클라우드 3 동시 · 로컬 GPU 1
+                var engCfg = _services.GetService<PromptFlowStudio.Services.Engines.EngineConfigService>();
+                rq.ConcurrencyProvider = () =>   // ⚡ 클라우드 3 동시 · 로컬 GPU/로컬 CLI 1(컷 직렬) — 경로 탐색(Resolve)은 Router 계열일 때만
+                {
+                    var k = engCfg?.VideoEngineKey;
+                    var local = engCfg is not null
+                        && (PromptFlowStudio.Services.Render.StoryboardQuickStart.IsLocalVideoEngine(k, localCliConfigured: false)
+                            || (PromptFlowStudio.Services.Render.StoryboardQuickStart.IsLocalVideoEngine(k, localCliConfigured: true)
+                                && engCfg.Resolve(PromptFlowStudio.Services.Engines.EngineKeys.VideoCli) is not null));
+                    return PromptFlowStudio.Services.Render.RenderQueueService.ConcurrencyFor(appCfg.RenderMode, local);
+                };
             }
             var chartGen = _services.GetRequiredService<PromptFlowStudio.Services.Chart.ChartStillGeneratorService>();
             _services.GetRequiredService<PromptFlowStudio.Services.ProcessBridge.StockSuiteIpcBridge>().OnQuotePushed += chartGen.PushQuotes;   // 📈 IPC 실시세 → 차트 캐시

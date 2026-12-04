@@ -89,7 +89,9 @@ public sealed class ComfyUiVideoEngine(EngineConfigService engines) : IVideoGene
             vars["mode"] = imagePath is not null ? "i2v" : "t2v";
             var args = ProcessRunner.Substitute(template, vars);
 
-            var r = await ProcessRunner.RunAsync(exe, args, workingDir: Path.GetDirectoryName(exe), ct: ct).ConfigureAwait(false);
+            var runTask = ProcessRunner.RunAsync(exe, args, workingDir: Path.GetDirectoryName(exe), ct: ct);
+            await HeartbeatWhileRunningAsync(runTask, progress, sw, HeartbeatInterval, ct).ConfigureAwait(false);
+            var r = await runTask.ConfigureAwait(false);
             if (ct.IsCancellationRequested)
                 return new(false, WanTaskStatus.Canceled, null, "취소됨", null, sw.Elapsed);
             if (!r.Ok || !File.Exists(outPath) || new FileInfo(outPath).Length == 0)
@@ -106,6 +108,36 @@ public sealed class ComfyUiVideoEngine(EngineConfigService engines) : IVideoGene
         }
         catch (OperationCanceledException) { return new(false, WanTaskStatus.Canceled, null, "취소됨", null, sw.Elapsed); }
         catch (Exception ex) { Program.Log("ComfyUiVideoEngine.Generate", ex); return new(false, WanTaskStatus.Failed, null, "로컬 엔진 실패: " + ex.Message, null, sw.Elapsed); }
+    }
+
+    /// <summary>💓 로컬 CLI 프로세스 생존 하트비트 주기 — 컷 정체 가드(600초)보다 충분히 짧게.</summary>
+    public static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(10);
+
+    /// <summary>로컬 CLI 하트비트 진행률 — 20%에서 시작해 경과 8초당 +1, 95% 상한(완료 100%는 성공 보고에서만).</summary>
+    public static int HeartbeatPercent(TimeSpan elapsed)
+    {
+        var p = 20 + (int)(elapsed.TotalSeconds / 8);
+        return p < 20 ? 20 : p > 95 ? 95 : p;
+    }
+
+    /// <summary>
+    /// 💓 CLI 프로세스가 살아 있는 동안 <paramref name="interval"/>마다 Running 진행 보고 — 진행률을 내보내지 않는 장시간 GPU 렌더가
+    /// 컷 정체 가드에 오탐되지 않게 한다. 프로세스 종료 · 취소 시 즉시 반환. 보고 예외는 격리(렌더 결과에 영향 0).
+    /// </summary>
+    public static async Task HeartbeatWhileRunningAsync(Task runTask, IProgress<WanProgress>? progress, Stopwatch sw, TimeSpan interval, CancellationToken ct)
+    {
+        if (progress is null || runTask.IsCompleted) return;
+        using var timer = new PeriodicTimer(interval);
+        using var reg = ct.Register(static s => ((PeriodicTimer)s!).Dispose(), timer);
+        var tick = timer.WaitForNextTickAsync(CancellationToken.None).AsTask();
+        while (true)
+        {
+            if (await Task.WhenAny(runTask, tick).ConfigureAwait(false) == runTask) return;
+            if (!await tick.ConfigureAwait(false) || runTask.IsCompleted) return;   // 취소로 타이머 해제 → false
+            try { progress.Report(new(WanTaskStatus.Running, "로컬 GPU 렌더 중…", HeartbeatPercent(sw.Elapsed), 0, sw.Elapsed, null)); }
+            catch (Exception ex) { Program.Log("ComfyUiVideoEngine.Heartbeat", ex); }
+            tick = timer.WaitForNextTickAsync(CancellationToken.None).AsTask();
+        }
     }
 
     /// <summary>로컬 엔진은 i2v 참조 이미지 업로드를 지원하지 않는다(Graceful).</summary>

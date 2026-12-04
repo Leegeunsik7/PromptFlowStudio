@@ -358,6 +358,124 @@ public sealed class StoryboardRenderPipelineE2eTests : IDisposable
         Assert.StartsWith("컷 #1 응답 없음: 600초", v.Reason, StringComparison.Ordinal);
     }
 
+    /// <summary>로컬 CLI(단일 GPU) 모사 — 컷당 하트비트 N회(진행률 20% 고정) · 매 하트비트마다 가상 시계 +60초 후 관찰자 호출 · 동시 실행 수 기록.</summary>
+    private sealed class LocalCliGpuEngine(int heartbeatsPerCut, Action onHeartbeat) : IRenderExecutionEngine
+    {
+        private int _inFlight;
+        public int MaxInFlight;
+        public readonly List<int> StartOrder = new();
+        public bool IsAvailable => true;
+        public string EngineKind => RenderEngineKind.ComfyUi;
+
+        public async Task<RenderExecutionResult> ExecuteAsync(BatchRenderJob job, IProgress<int> progress, CancellationToken ct)
+        {
+            var n = Interlocked.Increment(ref _inFlight);
+            lock (StartOrder) { StartOrder.Add(job.CutIndex ?? 0); if (n > MaxInFlight) MaxInFlight = n; }
+            try
+            {
+                for (var i = 0; i < heartbeatsPerCut; i++)
+                {
+                    await Task.Yield();
+                    ct.ThrowIfCancellationRequested();
+                    progress.Report(ComfyUiVideoEngine.HeartbeatPercent(TimeSpan.Zero));   // CLI 는 진행률을 내보내지 않음 — 20% 고정 생존 신호
+                    onHeartbeat();
+                }
+                return new RenderExecutionResult(true, RenderEngineKind.ComfyUi, null, "ok");
+            }
+            finally { Interlocked.Decrement(ref _inFlight); }
+        }
+    }
+
+    [Fact]
+    public async Task LocalCli_ThreeCuts_RunSequentially_AndHeartbeatsKeepStallGuardFromTrippingQueuedCuts()
+    {
+        const string g = "grp-local-cli-serial";
+        Assert.True(StoryboardQuickStart.IsLocalVideoEngine("LocalCli", localCliConfigured: false));
+        Assert.True(StoryboardQuickStart.IsLocalVideoEngine("Router", localCliConfigured: true));
+        Assert.Equal(1, RenderQueueService.ConcurrencyFor(RenderEngineKind.Cloud, localVideoEngine: true));   // 렌더 모드가 Cloud 여도 로컬 CLI 면 직렬
+        Assert.Equal(RenderQueueService.MaxConcurrentCloudJobs, RenderQueueService.ConcurrencyFor(RenderEngineKind.Cloud, localVideoEngine: false));
+
+        // 컷당 12 하트비트 × 60초 = 720초 > 600초 상한 — 하트비트가 서명에 없으면 컷 #1 도중 정체 판정, 병렬이면 대기 컷들이 같이 시계를 탄다
+        var guard = new CutWaitGuard(StoryboardQuickStart.MaxLocalCutWaitSeconds);
+        var clock = DateTimeOffset.UtcNow;
+        var verdicts = new List<CutWaitVerdict>();
+        RenderQueueService? q = null;
+        void Observe()
+        {
+            lock (verdicts)
+            {
+                clock = clock.AddSeconds(60);
+                verdicts.Add(guard.Evaluate(q!.Snapshot(), g, clock, queuePaused: false));
+            }
+        }
+        var engine = new LocalCliGpuEngine(12, Observe);
+        q = new RenderQueueService(TimeSpan.Zero, autoStart: true, engine)
+        {
+            ConcurrencyProvider = () => RenderQueueService.ConcurrencyFor(RenderEngineKind.Cloud, StoryboardQuickStart.IsLocalVideoEngine("LocalCli", false)),
+        };
+        using (q)
+        {
+            var cuts = new[] { Cut(g, 1, BatchJobStatus.Pending), Cut(g, 2, BatchJobStatus.Pending), Cut(g, 3, BatchJobStatus.Pending) };
+            Assert.Equal(3, q.Enqueue(cuts));
+            lock (verdicts) Assert.Equal(CutWaitOutcome.Waiting, guard.Evaluate(q.Snapshot(), g, clock, queuePaused: false).Outcome);
+            await WaitUntilAsync(() => Array.TrueForAll(cuts, c => c.Status == BatchJobStatus.Completed), 20000);
+
+            Assert.Equal(1, engine.MaxInFlight);                       // GPU 1개 — 한 번에 한 컷
+            Assert.Equal(new[] { 1, 2, 3 }, engine.StartOrder);       // 컷 순서대로 직렬
+            lock (verdicts)
+            {
+                Assert.Equal(36, verdicts.Count);                      // 3컷 × 12 하트비트 = 가상 2160초
+                Assert.DoesNotContain(verdicts, v => v.ShouldAbort);  // 컷 #2/#3 대기 중에도 정체 오탐 없음
+                Assert.Equal(CutWaitOutcome.AllDone, guard.Evaluate(q.Snapshot(), g, clock.AddSeconds(1), queuePaused: false).Outcome);
+            }
+        }
+
+        // 대조군: 처리 중 컷의 하트비트가 끊기면(프로세스 사망 · 행) 같은 컷에서 600초 후 정체 판정은 그대로 유지
+        var dead = new[] { Cut(g, 1, BatchJobStatus.Completed, pct: 100), Cut(g, 2, BatchJobStatus.Processing, pct: 20), Cut(g, 3, BatchJobStatus.Queued) };
+        dead[1].Heartbeat = 7;
+        var g2 = new CutWaitGuard(StoryboardQuickStart.MaxLocalCutWaitSeconds);
+        var t0 = DateTimeOffset.UtcNow;
+        Assert.Equal(CutWaitOutcome.Waiting, g2.Evaluate(dead, g, t0, queuePaused: false).Outcome);
+        dead[1].Heartbeat = 8;   // 생존 틱 → 시계 리셋
+        Assert.Equal(CutWaitOutcome.Waiting, g2.Evaluate(dead, g, t0.AddSeconds(590), queuePaused: false).Outcome);
+        Assert.Equal(CutWaitOutcome.Waiting, g2.Evaluate(dead, g, t0.AddSeconds(1180), queuePaused: false).Outcome);
+        var stalled = g2.Evaluate(dead, g, t0.AddSeconds(1191), queuePaused: false);
+        Assert.Equal(CutWaitOutcome.Stalled, stalled.Outcome);
+        Assert.Equal(2, stalled.CutNumber);
+    }
+
+    [Fact]
+    public async Task LocalCli_HeartbeatWhileRunning_ReportsUntilProcessExits_ThenStops()
+    {
+        var reports = 0;
+        var progress = new SyncProgress<WanProgress>(p => { Assert.Equal(WanTaskStatus.Running, p.Status); Assert.InRange(p.Percent, 20, 95); Interlocked.Increment(ref reports); });
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hb = ComfyUiVideoEngine.HeartbeatWhileRunningAsync(tcs.Task, progress, Stopwatch.StartNew(), TimeSpan.FromMilliseconds(15), CancellationToken.None);
+        await WaitUntilAsync(() => Volatile.Read(ref reports) >= 3, 10000);
+        tcs.SetResult();
+        await hb.WaitAsync(TimeSpan.FromSeconds(10));
+        var after = Volatile.Read(ref reports);
+        await Task.Delay(80);
+        Assert.Equal(after, Volatile.Read(ref reports));   // 프로세스 종료 후 하트비트 0
+        Assert.Equal(95, ComfyUiVideoEngine.HeartbeatPercent(TimeSpan.FromHours(1)));
+        Assert.Equal(20, ComfyUiVideoEngine.HeartbeatPercent(TimeSpan.Zero));
+    }
+
+    private sealed class SyncProgress<T>(Action<T> onReport) : IProgress<T>
+    {
+        public void Report(T value) => onReport(value);
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> cond, int timeoutMs)
+    {
+        var sw = Stopwatch.StartNew();
+        while (!cond())
+        {
+            if (sw.ElapsedMilliseconds > timeoutMs) throw new TimeoutException("condition not reached");
+            await Task.Delay(10);
+        }
+    }
+
     [Fact]
     public async Task CancelJobGroup_AfterCutFailure_CancelsSiblingsAndKeepsCompletedCutMp4()
     {

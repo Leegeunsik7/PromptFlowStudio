@@ -349,6 +349,10 @@ public sealed partial class RenderQueueService : IRenderQueueService
         => string.Equals(renderMode, RenderEngineKind.Cloud, StringComparison.OrdinalIgnoreCase)
            || string.Equals(renderMode, RenderEngineKind.Mock, StringComparison.OrdinalIgnoreCase) ? MaxConcurrentCloudJobs : 1;
 
+    /// <summary>렌더 모드 + 활성 비디오 엔진 → 동시 실행 수. 로컬 CLI(ComfyUI · 단일 GPU)로 귀결되면 렌더 모드와 무관하게 1(컷 직렬 — GPU 경합 · 대기 컷 정체 오탐 차단).</summary>
+    public static int ConcurrencyFor(string? renderMode, bool localVideoEngine)
+        => localVideoEngine ? 1 : ConcurrencyFor(renderMode);
+
     /// <summary>동시 실행 수 공급자(null = 1 · 직렬). 호출 예외는 1 로 폴백 · [1, <see cref="MaxConcurrentCloudJobs"/>] 로 고정.</summary>
     public Func<int>? ConcurrencyProvider { get; set; }
 
@@ -1050,8 +1054,9 @@ public sealed partial class RenderQueueService : IRenderQueueService
             var p = value < 0 ? 0 : value > 99 ? 99 : value;
             lock (owner._gate)
             {
-                if (job.Status != BatchJobStatus.Processing || p <= job.ProgressPercent) return;
-                job.ProgressPercent = p;
+                if (job.Status != BatchJobStatus.Processing) return;
+                job.Heartbeat = unchecked(job.Heartbeat + 1);   // 💓 진행률 정체여도 엔진 생존 신호는 반영(로컬 CLI 장시간 렌더 오탐 차단)
+                if (p > job.ProgressPercent) job.ProgressPercent = p;
             }
             owner.Raise();
         }

@@ -388,16 +388,18 @@ public static class StoryboardQuickStart
     /// 활성 비디오 엔진별 정체 상한 — 로컬 CLI(ComfyUI) 직접 선택이거나, 멀티 엔진 루터(Router)인데 로컬 CLI 가 구성돼 있으면 600초, 그 외(클라우드) 240초.
     /// </summary>
     public static int CutWaitSecondsFor(string? videoEngineKey, bool localCliConfigured)
-    {
-        if (string.Equals(videoEngineKey, RenderEngineKind.ComfyUi, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(videoEngineKey, "LocalCli", StringComparison.OrdinalIgnoreCase))
-            return MaxLocalCutWaitSeconds;
-        if (localCliConfigured
-            && (string.Equals(videoEngineKey, "Router", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(videoEngineKey, "MultiEngine", StringComparison.OrdinalIgnoreCase)))
-            return MaxLocalCutWaitSeconds;
-        return MaxCutWaitSeconds;
-    }
+        => IsLocalVideoEngine(videoEngineKey, localCliConfigured) ? MaxLocalCutWaitSeconds : MaxCutWaitSeconds;
+
+    /// <summary>
+    /// 활성 비디오 엔진이 로컬 CLI(단일 GPU)로 귀결되는지 — ComfyUI/LocalCli 직접 선택, 또는 Router/MultiEngine + 로컬 CLI 구성.
+    /// 참이면 컷을 직렬(동시 1)로 렌더하고 정체 상한을 <see cref="MaxLocalCutWaitSeconds"/>로 쓴다.
+    /// </summary>
+    public static bool IsLocalVideoEngine(string? videoEngineKey, bool localCliConfigured)
+        => string.Equals(videoEngineKey, RenderEngineKind.ComfyUi, StringComparison.OrdinalIgnoreCase)
+           || string.Equals(videoEngineKey, "LocalCli", StringComparison.OrdinalIgnoreCase)
+           || (localCliConfigured
+               && (string.Equals(videoEngineKey, "Router", StringComparison.OrdinalIgnoreCase)
+                   || string.Equals(videoEngineKey, "MultiEngine", StringComparison.OrdinalIgnoreCase)));
 
     /// <summary>무료 할당량 소진 안내 — Wan(DashScope) 403 AllocationQuota.FreeTierOnly.</summary>
     public const string QuotaExhaustedHint = "무료 할당량 소진(AllocationQuota) — 잔여 무료 모델(사진 첨부 I2V)만 사용하거나 스튜디오 설정에서 로컬 GPU로 전환하세요";
@@ -433,6 +435,7 @@ public static class StoryboardQuickStart
             total++;
             var cutNo = j.CutIndex ?? total;
             sig = unchecked(sig * 31 + ((int)j.Status * 1000 + j.ProgressPercent));
+            if (j.Status == PromptFlowStudio.Services.Batch.BatchJobStatus.Processing) sig = unchecked(sig * 31 + j.Heartbeat);   // 💓 처리 중 컷 생존 신호만 — 대기 컷은 시계에 무관
             sig = unchecked(sig * 31 + (j.ErrorMessage is null ? 0 : StringComparer.Ordinal.GetHashCode(j.ErrorMessage)));
             switch (j.Status)
             {

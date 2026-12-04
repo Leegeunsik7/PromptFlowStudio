@@ -19,6 +19,8 @@ public sealed class BatchRenderJob
     public BatchJobStatus Status { get; set; } = BatchJobStatus.Pending;
     /// <summary>렌더 진행률 0~100 — <see cref="PromptFlowStudio.Services.Render.RenderQueueService"/> 워커가 갱신.</summary>
     public int ProgressPercent { get; set; }
+    /// <summary>💓 처리 중 엔진 생존 신호 카운터 — 진행률이 그대로여도 엔진 보고(로컬 CLI 프로세스 생존 틱)마다 증가 · 컷 정체 가드 서명에 반영.</summary>
+    public int Heartbeat { get; set; }
     public DateTimeOffset? CompletedAt { get; set; }
     /// <summary>⏱️ 이번 실행의 렌더 시작 시각(UTC · Processing 전이 시 기록 · 재적재 시 초기화) — 경과/남은 시간 표시.</summary>
     public DateTimeOffset? StartedAtUtc { get; set; }
