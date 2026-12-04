@@ -52,6 +52,7 @@ public sealed class ComfyUiVideoEngine(EngineConfigService engines) : IVideoGene
         request = ContextAwarePromptGuard.Process(request);   // v16.9.0: Artifact Guard(로컬 엔진 동일 적용)
         prompt = request.Prompt.Trim();
 
+        bool keepModel = false, cutOk = false;
         try
         {
             var dir = Path.Combine(Path.GetTempPath(), "promptflow-videocli");
@@ -69,7 +70,33 @@ public sealed class ComfyUiVideoEngine(EngineConfigService engines) : IVideoGene
             progress?.Report(new(WanTaskStatus.Running,
                 imagePath is not null ? "로컬 엔진 생성 중(I2V)…" : wantsI2v ? "⚠️ 참조 이미지 확보 실패 → 로컬 T2V 생성 중…" : "로컬 엔진 생성 중…", 20, 0, sw.Elapsed, null));
 
-            var template = BuildQualityTemplate(BuildI2vTemplate(engines.Args(EngineKeys.VideoCli), imagePath), engines.Exe(EngineKeys.VideoCli));
+            var cfgExe = engines.Exe(EngineKeys.VideoCli);
+            var rawArgs = engines.Args(EngineKeys.VideoCli);
+            // 🚀 ComfyUI 자동 기동 워치독: /system_stats 무응답 → 배치 최소화 실행 + 최대 45초 폴링(실패해도 CLI 자체 기동 폴백)
+            if (engines.ComfyAutoLaunchEnabled && IsComfyBacked(rawArgs, cfgExe))
+            {
+                var launch = await Watchdog.EnsureRunningAsync(engines.ComfyUiLaunchScriptPath, ct).ConfigureAwait(false);
+                if (launch == ComfyLaunchOutcome.Canceled || ct.IsCancellationRequested)
+                    return new(false, WanTaskStatus.Canceled, null, "취소됨", null, sw.Elapsed);
+                if (launch != ComfyLaunchOutcome.AlreadyRunning)
+                    progress?.Report(new(WanTaskStatus.Running, ComfyUiLaunchWatchdog.Describe(launch), 20, 0, sw.Elapsed, null));
+            }
+            // 🧹 렌더 직전 잔여 VRAM 선제 회수: 연속 컷 체인(우리 모델 유지 중)이 아닐 때만 — 여유 < 4GB 면 /free 1회
+            if (IsComfyBacked(rawArgs, cfgExe) && Vram.ActiveCuts == 0 && !Vram.IdleFreePending)
+            {
+                try
+                {
+                    var (freeMb, flushed) = await PreRenderFlush(ct).ConfigureAwait(false);
+                    if (flushed)
+                        progress?.Report(new(WanTaskStatus.Running, "VRAM 여유 " + (freeMb.GetValueOrDefault() / 1024.0).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + "GB → ComfyUI 캐시 해제 후 렌더", 20, 0, sw.Elapsed, null));
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch (Exception ex) { Program.Log("ComfyUiVideoEngine.PreFlush", ex); }   // best-effort — 렌더는 계속
+            }
+            var template = BuildQcTemplate(BuildMotionProfileTemplate(BuildKeepModelTemplate(BuildQualityTemplate(BuildI2vTemplate(rawArgs, imagePath), cfgExe), cfgExe), cfgExe), cfgExe, engines.AutoQcRerenderEnabled);
+            // 🧠 연속 컷 VRAM 유지: Wan 래퍼면 --keep-model 로 성공 컷 뒤 모델 유지 → 마지막 컷 · 실패 · 취소 때만 /free(Vram 관리자)
+            keepModel = HasKeepModelFlag(template);
+            if (keepModel) Vram.BeginCut();
             var vars = new Dictionary<string, string>
             {
                 ["prompt"] = prompt,
@@ -89,7 +116,8 @@ public sealed class ComfyUiVideoEngine(EngineConfigService engines) : IVideoGene
             if (!string.IsNullOrWhiteSpace(request.NegativePrompt)) vars["negative"] = request.NegativePrompt!.Trim();
             if (imagePath is not null) vars["image"] = imagePath;
             vars["mode"] = imagePath is not null ? "i2v" : "t2v";
-            vars["quality"] = LocalVideoQuality.Normalize(engines.LocalVideoQualityMode);
+            vars["quality"] = LocalVideoQuality.Normalize(engines.LocalVideoQualityMode);   // balanced(기본) | high | fast
+            vars["motion_profile"] = DetectMotionProfile(prompt);                           // 🎥 drone | dialogue | action | none(I2V shift 자동)
             var args = ProcessRunner.Substitute(template, vars);
 
             // 📈 CLI stdout 「PROGRESS: NN%」 → 실제 진행률(하트비트 겸) · 예외 격리
@@ -107,6 +135,7 @@ public sealed class ComfyUiVideoEngine(EngineConfigService engines) : IVideoGene
             if (!r.Ok || !File.Exists(outPath) || new FileInfo(outPath).Length == 0)
                 return new(false, WanTaskStatus.Failed, null, "로컬 엔진 생성 실패: " + Tail(r.StdErr), null, sw.Elapsed);
 
+            cutOk = true;
             progress?.Report(new(WanTaskStatus.Succeeded, "완성!", 100, 0, sw.Elapsed, null));
             // ⚠ VideoUrl 에 로컬 경로 반환 — DownloadAsync 가 로컬 파일을 인식해 미디어 루트로 복사한다.
             return new(true, WanTaskStatus.Succeeded, outPath, imagePath is not null ? "완료(로컬 엔진 · I2V)" : "완료(로컬 엔진)", null, sw.Elapsed);
@@ -118,6 +147,77 @@ public sealed class ComfyUiVideoEngine(EngineConfigService engines) : IVideoGene
         }
         catch (OperationCanceledException) { return new(false, WanTaskStatus.Canceled, null, "취소됨", null, sw.Elapsed); }
         catch (Exception ex) { Program.Log("ComfyUiVideoEngine.Generate", ex); return new(false, WanTaskStatus.Failed, null, "로컬 엔진 실패: " + ex.Message, null, sw.Elapsed); }
+        finally
+        {
+            if (keepModel) Vram.EndCut(cutOk && !ct.IsCancellationRequested);   // 성공: 유휴 창 뒤 해제 예약 · 실패/취소: 즉시 /free
+        }
+    }
+
+    /// <summary>연속 컷 VRAM 유지 관리자(엔진 싱글턴 수명) — 마지막 컷 · 실패 · 취소 시에만 ComfyUI <c>/free</c>.</summary>
+    public ComfyVramKeeper Vram { get; init; } = new();
+
+    /// <summary>ComfyUI 자동 기동 워치독(엔진 싱글턴 수명 · 동시 컷 기동 1회).</summary>
+    public ComfyUiLaunchWatchdog Watchdog { get; init; } = new();
+
+    /// <summary>렌더 직전 VRAM 선제 회수(테스트 주입점) — 기본 <see cref="ComfyVramKeeper.PreRenderFlushAsync"/>.</summary>
+    public Func<CancellationToken, Task<(int? FreeMb, bool Flushed)>> PreRenderFlush { get; init; } = ComfyVramKeeper.PreRenderFlushAsync;
+
+    /// <summary>ComfyUI 기반 CLI 여부 — Exe/Args 에 "comfy" 가 보이면(Wan 래퍼 포함) 워치독 대상.</summary>
+    public static bool IsComfyBacked(IReadOnlyList<string> template, string? exe)
+    {
+        if (exe is not null && exe.Contains("comfy", StringComparison.OrdinalIgnoreCase)) return true;
+        for (int i = 0; i < template.Count; i++)
+            if (template[i].Contains("comfy", StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
+
+    /// <summary>
+    /// 🔁 Auto-QC 결선 — Wan 래퍼면 <c>--qc on|off</c> 를 덧붙인다(UI 토글 · 환경변수 불필요). 이미 <c>--qc</c> 가 있거나 타 CLI 면 원본 유지.
+    /// </summary>
+    public static IReadOnlyList<string> BuildQcTemplate(IReadOnlyList<string> template, string? exe, bool qcOn)
+    {
+        bool isWan = exe is not null && exe.Contains(WanCliMarker, StringComparison.OrdinalIgnoreCase);
+        for (int i = 0; i < template.Count; i++)
+        {
+            var t = template[i];
+            if (string.Equals(t, "--qc", StringComparison.Ordinal) || t.StartsWith("--qc=", StringComparison.Ordinal)) return template;
+            if (t.Contains(WanCliMarker, StringComparison.OrdinalIgnoreCase)) isWan = true;
+        }
+        if (!isWan) return template;
+        var withQc = new List<string>(template.Count + 2);
+        withQc.AddRange(template);
+        withQc.Add("--qc");
+        withQc.Add(qcOn ? "on" : "off");
+        return withQc;
+    }
+
+    private const string KeepModelFlag = "--keep-model";
+
+    /// <summary>템플릿에 <c>--keep-model</c> 이 있는지.</summary>
+    public static bool HasKeepModelFlag(IReadOnlyList<string> template)
+    {
+        for (int i = 0; i < template.Count; i++)
+            if (string.Equals(template[i], KeepModelFlag, StringComparison.Ordinal)) return true;
+        return false;
+    }
+
+    /// <summary>
+    /// 연속 컷 VRAM 유지 결선 — Wan 래퍼(<c>comfy_wan_cli</c>)가 Exe/Args 에 보이면 <c>--keep-model</c> 을 덧붙인다(이미 있으면 그대로).
+    /// 다른 CLI(모르는 플래그로 실패할 수 있음)는 그대로 둔다.
+    /// </summary>
+    public static IReadOnlyList<string> BuildKeepModelTemplate(IReadOnlyList<string> template, string? exe)
+    {
+        bool isWan = exe is not null && exe.Contains(WanCliMarker, StringComparison.OrdinalIgnoreCase);
+        for (int i = 0; i < template.Count; i++)
+        {
+            if (string.Equals(template[i], KeepModelFlag, StringComparison.Ordinal)) return template;
+            if (template[i].Contains(WanCliMarker, StringComparison.OrdinalIgnoreCase)) isWan = true;
+        }
+        if (!isWan) return template;
+        var withKeep = new List<string>(template.Count + 1);
+        withKeep.AddRange(template);
+        withKeep.Add(KeepModelFlag);
+        return withKeep;
     }
 
     /// <summary>💓 로컬 CLI 프로세스 생존 하트비트 주기 — 컷 정체 가드(1200초)보다 충분히 짧게.</summary>
@@ -221,6 +321,54 @@ public sealed class ComfyUiVideoEngine(EngineConfigService engines) : IVideoGene
     /// 품질 모드 결선 — Wan 래퍼(<c>comfy_wan_cli</c>)가 Exe/Args 에 보이고 템플릿에 <c>{quality}</c>·<c>--quality</c> 가 없으면
     /// <c>--quality {quality}</c> 를 덧붙인다. 다른 CLI(모르는 플래그로 실패할 수 있음)와 사용자가 직접 지정한 템플릿은 그대로 둔다.
     /// </summary>
+    public const string MotionProfileVar = "{motion_profile}";
+    public const string MotionNone = "none", MotionDrone = "drone", MotionDialogue = "dialogue", MotionAction = "action";
+
+    private static readonly string[] s_droneKeys = { "aerial", "drone", "bird's-eye", "birds-eye", "bird's eye", "overhead", "flyover", "fly-over", "flythrough", "fly-through", "skyline", "panoramic", "부감", "항공", "드론", "조감" };
+    private static readonly string[] s_dialogueKeys = { "engineer", "laboratory", " lab ", "scientist", "researcher", "interview", "presenter", "speaking", "talking", "portrait", "logo", "ceo", "엔지니어", "연구원", "연구소", "실험실", "인터뷰", "로고", "인물" };
+    private static readonly string[] s_actionKeys = { "factory", "robotic", "robot", "machine", "machinery", "assembly line", "conveyor", "sparks", "laser", "light trail", "welding", "공장", "로봇", "기계", "레이저", "용접", "생산 라인" };
+
+    private static int CountKeys(string text, string[] keys)
+    {
+        int n = 0;
+        for (int i = 0; i < keys.Length; i++) if (text.Contains(keys[i], StringComparison.OrdinalIgnoreCase)) n++;
+        return n;
+    }
+
+    /// <summary>
+    /// 🎥 컷 역할별 모션 프로파일 — 프롬프트 키워드 점수(동점 우선순위 drone → dialogue → action):
+    /// drone(aerial/drone/부감 · 완만한 전진, shift 4.2) · dialogue(engineer/laboratory/logo · 인물·로고 고정, shift 3.5) ·
+    /// action(factory/robotic/laser · 역동적 기계·빛, shift 5.2). 매칭 없음 = none(품질 프로파일 기본 shift).
+    /// </summary>
+    public static string DetectMotionProfile(string? prompt)
+    {
+        if (string.IsNullOrWhiteSpace(prompt)) return MotionNone;
+        var p = " " + prompt + " ";
+        int d = CountKeys(p, s_droneKeys), t = CountKeys(p, s_dialogueKeys), a = CountKeys(p, s_actionKeys);
+        if (d == 0 && t == 0 && a == 0) return MotionNone;
+        if (d >= t && d >= a) return MotionDrone;
+        return t >= a ? MotionDialogue : MotionAction;
+    }
+
+    /// <summary>Wan 래퍼(<c>comfy_wan_cli</c>)면 <c>--motion-profile {motion_profile}</c> 를 덧붙임(이미 지정됐거나 타 CLI 면 원본 유지).</summary>
+    public static IReadOnlyList<string> BuildMotionProfileTemplate(IReadOnlyList<string> template, string? exe)
+    {
+        bool isWan = exe is not null && exe.Contains(WanCliMarker, StringComparison.OrdinalIgnoreCase);
+        for (int i = 0; i < template.Count; i++)
+        {
+            var t = template[i];
+            if (t.Contains(MotionProfileVar, StringComparison.Ordinal) || string.Equals(t, "--motion-profile", StringComparison.Ordinal)
+                || t.StartsWith("--motion-profile=", StringComparison.Ordinal)) return template;
+            if (t.Contains(WanCliMarker, StringComparison.OrdinalIgnoreCase)) isWan = true;
+        }
+        if (!isWan) return template;
+        var withMotion = new List<string>(template.Count + 2);
+        withMotion.AddRange(template);
+        withMotion.Add("--motion-profile");
+        withMotion.Add(MotionProfileVar);
+        return withMotion;
+    }
+
     public static IReadOnlyList<string> BuildQualityTemplate(IReadOnlyList<string> template, string? exe)
     {
         bool isWan = exe is not null && exe.Contains(WanCliMarker, StringComparison.OrdinalIgnoreCase);

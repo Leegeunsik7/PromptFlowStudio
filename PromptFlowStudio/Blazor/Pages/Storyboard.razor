@@ -3624,7 +3624,8 @@
             var burn = Vm.AutoSubtitles;
             if (burn) cuts = Vm.ApplyStitchCaptions(cuts);
             var output = PromptFlowStudio.Services.Render.FFmpegVideoStitchService.BuildFullOutputPath(Media.MediaRoot, _project.Title);
-            var r = await Stitcher.StitchCutsAsync(cuts, output, ScriptTts, Subtitles, Vm.BuildStitchBgm(), burn, ct);
+            var r = await Stitcher.StitchCutsAsync(cuts, output, ScriptTts, Subtitles, Vm.BuildStitchBgm(), burn,
+                SbStitch.BuildExtrasVideoFilter(PromptFlowStudio.Services.Render.FFmpegVideoStitchService.TotalDurationOf(cuts)), ct);   // 🎬 워터마크 크롭 · 1080p · 색보정 · 페이드(자막 번인 전)
             if (!r.Ok || r.IsVirtual || r.OutputPath is not { } path || !PromptFlowStudio.Services.Render.StoryboardQuickStart.IsPlayableOutput(path))   // ≥10 KB 실물만 완성
             {
                 _stitchMessage = "BGM/자막 합본 실패 → 기본 합본으로 진행: " + r.Message;

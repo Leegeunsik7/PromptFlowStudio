@@ -1,19 +1,17 @@
-# STATUS (2026-12-04) — 로컬 Wan 2.2 품질 모드(기업 홍보 고품질 / 빠른 초안)
-## 증상
-- 4-step FastWan LoRA(CFG 1.0) 렌더가 프레임 간 흔들림/깜빡임 · 네거티브 프롬프트 무시 · 추상 T2V 단어(crane 등) 오해석
+# STATUS (2026-12-04) 로컬 엔진 출하 검수 — 렌더 직전 VRAM 선제 회수 · 전체 회귀 · 콜드 스타트 · 실GPU E2E
 ## 변경
-- `comfy_wan_cli.py`(레포 밖): `--quality high|fast`(기본 high · `PFS_WAN_QUALITY` · `cf`=high 별칭)
-  - high: LoRA 미사용 · 20-step UniPC · CFG 5.0 · shift 8.0(T2V)/5.0(I2V 구조 고정) · 흔들림 억제 네거티브 상시 병합 · 안정 촬영 힌트 · 타임아웃 1800초
-  - high 후처리: ffmpeg `deflicker=mode=am:size=5` + libx264 crf 16 yuv420p(`--smooth auto|on|off` · 실패 시 원본 유지)
-  - fast: 기존 4-step LoRA(CFG 1.0) · VHS 출력 crf 19→16 · `PROGRESS: NN%` 단조 유지(스무딩 91→98→100)
-- `LocalVideoQuality`(High/Fast/Normalize) · `EngineConfigService.LocalVideoQualityMode`/`SetLocalVideoQuality`(engines.json "LocalVideoQuality")
-- `ComfyUiVideoEngine.BuildQualityTemplate`: comfy_wan_cli 템플릿에만 `--quality {quality}` 자동 추가(명시 템플릿·타 CLI 불변)
-- AI 엔진 설정 패널: 「🎞️ 로컬 렌더 품질」 선택(기업 홍보 고품질 20-step · 흔들림 억제 / 빠른 초안 4-step)
-- 1200초 컷 정체 상한 · 10초 하트비트 그대로
-## 테스트
-- `LocalCli_QualityFlag_IsAppendedAndSubstitutedForWanWrapper`(7) · `..._RespectsExplicitTemplate_AndSkipsForeignCli` · `LocalCli_QualityMode_DefaultsHigh_AndPersists`
-- py_compile OK · 스텁 그래프 검증(high 20/5.0/uni_pc/LoRA 없음/I2V shift 5.0 · fast 4/1.0/euler/LoRA) · deflicker 실 ffmpeg OK
+- `ComfyVramKeeper.FlushIfLowAsync`/`PreRenderFlushAsync`: `/system_stats` 여유 VRAM < 4096MB 이면 렌더 전 `POST /free` 1회(미응답·파싱 실패 무동작)
+- `ComfyUiVideoEngine`: 워치독 뒤 선제 회수(연속 컷 체인 중 — ActiveCuts>0 · 유휴 해제 예약 — 에는 생략) · `PreRenderFlush` 주입점
+- `LocalEngineDiagnostics`: 여유 부족 + ComfyUI 실행 중 → `VRAM 여유 1.9GB (렌더 시 캐시 자동 해제)`(Ok) · ComfyUI 미실행이면 기존 경고 유지
+- `ComfyUiLaunchWatchdog.LaunchMinimized` → `ProcessRunner.LaunchExternalMinimized` 단일 관문 경유(직접 `Process.Start` 제거 — TrimGovernance 가드 위반 수정)
+- 이전 단계(미커밋) 포함: 자동 기동 워치독 · ReleaseNow · ffprobe 싱크 · UI 토글 4종 · ⚡ 사전 진단
 ## 검증
-- Release `-warnaserror` 0W/0E(앱 실행 중 잠금 → Desktop `bin\VerifyRelease`, Tests `bin\Verify`) · 대상 37/37 · Pluto/Parity+품질 550/550 PASS
-## 불변식
-- Pluto 미변경 · DI 신규 등록 없음(MainForm/MauiProgram 무변경)
+- Release `-warnaserror` 0W/0E · 전체 xUnit 2091/2091 PASS(13m49s, 직렬)
+- 콜드 스타트 실측: ComfyUI 종료 → 워치독 배치 1회(최소화 창 확인) → 50.3s Ready · 재호출 AlreadyRunning
+- 실GPU 2컷(3초·balanced·832x480 → 1080p 마스터) 1차 212.8s 렌더 + 5.3s 합본 / 2차 465.3s + 4.7s
+- final.mp4: 1920x1080 h264 24fps + AAC 스테레오 · 6.167s · 3.8MB · SRT 경계 3.083/6.166 = ffprobe 컷 경계
+- VRAM: 렌더 중 여유 최저 54MB → 컷 종료 시 7391MB 자동 복귀(ComfyUI 0.47 동적 VRAM) · ReleaseNow 7391→7423MB(+32MB)
+## 미검증 / 참고
+- 선제 회수 `/free` 는 실측 중 미발동(렌더 전 여유 6.9GB ≥ 4GB) — 단위 테스트로만 검증
+- 2차 1컷 373s(1차 123s): 직전 ReleaseNow 의 free_memory 로 RAM 캐시가 비워져 재로딩한 것으로 추정(미확인)
+- MAUI 빌드 미실행

@@ -474,7 +474,15 @@ public static class MauiProgram
         builder.Services.AddSingleton<PromptFlowStudio.Services.Render.RenderCostEstimatorService>();   // 3번 워크플로우 렌더 비용 추산
         builder.Services.AddSingleton<PromptFlowStudio.Services.Batch.BatchMassProductionService>();    // 3번 워크플로우 배치 디스패처
         builder.Services.AddSingleton<PromptFlowStudio.Services.Engines.IProcessRunner>(_ => PromptFlowStudio.Services.Engines.SystemProcessRunner.Shared);   // 🛡️ 전사 FFmpeg 실행기 일원화(장중 BelowNormal · 동시 1 게이트 훅 경유)
-        builder.Services.AddSingleton(sp => new PromptFlowStudio.Services.Render.StoryboardStitchService(sp.GetRequiredService<PromptFlowStudio.Services.Engines.IProcessRunner>())); // 스토리보드 4컷 합성 — 모바일 ffmpeg 부재 시 실패 결과
+        builder.Services.AddSingleton(sp => new PromptFlowStudio.Services.Render.StoryboardStitchService(sp.GetRequiredService<PromptFlowStudio.Services.Engines.IProcessRunner>())
+        {
+            WatermarkCrop = PromptFlowStudio.Services.Render.StoryboardStitchService.WatermarkCropDefault(),
+            Upscale1080 = PromptFlowStudio.Services.Render.StoryboardStitchService.EnvFlagDefaultOn("PFS_MASTER_1080"),
+            CrossfadeTransitions = PromptFlowStudio.Services.Render.StoryboardStitchService.EnvFlagDefaultOn("PFS_MASTER_XFADE"),
+            CinematicGrading = PromptFlowStudio.Services.Render.StoryboardStitchService.EnvFlagDefaultOn("PFS_CINEMATIC_GRADING"),
+            WatermarkCropLive = sp.GetService<PromptFlowStudio.Services.Engines.EngineConfigService>() is { } wmCfg ? () => wmCfg.WatermarkCropEnabled : null,
+            MasteringLive = sp.GetService<PromptFlowStudio.Services.Engines.EngineConfigService>() is { } msCfg ? () => msCfg.CinematicMasteringEnabled : null,
+        }); // 스토리보드 합성 + 시네마틱 마스터 — 모바일 ffmpeg 부재 시 실패 결과
         builder.Services.AddSingleton(sp => new PromptFlowStudio.Services.Export.StockSuiteExporter(() => sp.GetService<PromptFlowStudio.Services.Ui.UserPreferenceService>()?.StockSuiteAssetPath, () => sp.GetService<PromptFlowStudio.Services.Ui.UserPreferenceService>()?.StockSuiteFormat, () => sp.GetService<PromptFlowStudio.Services.Ui.UserPreferenceService>()?.FfmpegBinaryPath is { Length: > 0 } fp && System.IO.File.Exists(fp) ? fp : PromptFlowStudio.Services.Render.FfmpegLocator.Locate().Path, executableProvider: () => sp.GetService<PromptFlowStudio.Services.Ui.UserPreferenceService>()?.StockSuiteExecutablePath, sharpenProvider: () => sp.GetService<PromptFlowStudio.Services.Ui.UserPreferenceService>()?.StockSuiteSharpen ?? true, smooth60Provider: () => sp.GetService<PromptFlowStudio.Services.Ui.UserPreferenceService>()?.StockSuiteSmooth60 ?? false) { Accel = PromptFlowStudio.Services.Render.HardwareAccelDetector.Shared }); // 💼 StockSuite 내보내기 · 🚀 GPU 가속
         builder.Services.AddSingleton(sp => new PromptFlowStudio.Services.ProcessBridge.StockSuiteProcessMonitor(() => sp.GetService<PromptFlowStudio.Services.Ui.UserPreferenceService>()?.StockSuiteExecutablePath)); // 🟢 StockSuite 프로세스 모니터
         builder.Services.AddSingleton(sp => new PromptFlowStudio.Services.Export.StockSuitePlaylistService(sp.GetRequiredService<PromptFlowStudio.Services.Export.StockSuiteExporter>()));   // 📅 StockSuite 장중 스케줄러

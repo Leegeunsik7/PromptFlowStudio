@@ -496,9 +496,11 @@ public sealed class StoryboardRenderPipelineE2eTests : IDisposable
     [InlineData("fast", "fast")]
     [InlineData("FAST", "fast")]
     [InlineData("draft", "fast")]
-    [InlineData("", "high")]
-    [InlineData(null, "high")]
-    [InlineData("bogus", "high")]
+    [InlineData("cf", "high")]
+    [InlineData("balanced", "balanced")]
+    [InlineData("", "balanced")]
+    [InlineData(null, "balanced")]
+    [InlineData("bogus", "balanced")]
     public void LocalCli_QualityFlag_IsAppendedAndSubstitutedForWanWrapper(string? mode, string expected)
     {
         var tpl = ComfyUiVideoEngine.BuildQualityTemplate(WanTemplate, @"D:\AI\ComfyUI_windows_portable\python_embeded\python.exe");
@@ -532,7 +534,7 @@ public sealed class StoryboardRenderPipelineE2eTests : IDisposable
     }
 
     [Fact]
-    public void LocalCli_QualityMode_DefaultsHigh_AndPersists()
+    public void LocalCli_QualityMode_DefaultsBalanced_AndPersists()
     {
         var cfg = new EngineConfigService(new ConfigurationBuilder().Build());
         var before = cfg.LocalVideoQualityMode;
@@ -542,10 +544,10 @@ public sealed class StoryboardRenderPipelineE2eTests : IDisposable
             Assert.Equal(LocalVideoQuality.Fast, cfg.LocalVideoQualityMode);
             Assert.Equal(LocalVideoQuality.Fast, new EngineConfigService(new ConfigurationBuilder().Build()).LocalVideoQualityMode);
             cfg.SetLocalVideoQuality(null);
-            Assert.Equal(LocalVideoQuality.High, new EngineConfigService(new ConfigurationBuilder().Build()).LocalVideoQualityMode);
+            Assert.Equal(LocalVideoQuality.Balanced, new EngineConfigService(new ConfigurationBuilder().Build()).LocalVideoQualityMode);
         }
         finally { cfg.SetLocalVideoQuality(before); }
-        Assert.Equal(LocalVideoQuality.High, LocalVideoQuality.Normalize(new ConfigurationBuilder().Build()["Engines:LocalVideoQuality"]));
+        Assert.Equal(LocalVideoQuality.Balanced, LocalVideoQuality.Normalize(new ConfigurationBuilder().Build()["Engines:LocalVideoQuality"]));
     }
 
     private sealed class RecordingHandler(bool failFirst) : HttpMessageHandler
@@ -568,10 +570,296 @@ public sealed class StoryboardRenderPipelineE2eTests : IDisposable
         var h = new RecordingHandler(interruptFails);
         using var http = new HttpClient(h);
         await VideoEngineRenderExecutionEngine.InterruptAndClearComfyQueueAsync(http, "http://127.0.0.1:8188/", CancellationToken.None);
-        Assert.Equal(2, h.Calls.Count);
+        Assert.Equal(3, h.Calls.Count);
         Assert.Equal("http://127.0.0.1:8188/interrupt", h.Calls[0].Url);
         Assert.Equal("http://127.0.0.1:8188/queue", h.Calls[1].Url);
         Assert.Equal("{\"clear\":true}", h.Calls[1].Body);
+        Assert.Equal("http://127.0.0.1:8188/free", h.Calls[2].Url);                       // 유지한 모델 VRAM 해제
+        Assert.Equal(ComfyVramKeeper.FreeJson, h.Calls[2].Body);
+    }
+
+    [Fact]
+    public void LocalCli_KeepModelFlag_AppendedOnlyForWanWrapper()
+    {
+        var tpl = ComfyUiVideoEngine.BuildKeepModelTemplate(WanTemplate, "python.exe");
+        Assert.Equal(WanTemplate.Length + 1, tpl.Count);
+        Assert.Equal("--keep-model", tpl[^1]);
+        Assert.True(ComfyUiVideoEngine.HasKeepModelFlag(tpl));
+        Assert.Same(tpl, ComfyUiVideoEngine.BuildKeepModelTemplate(tpl, "python.exe"));          // 중복 주입 없음
+        var foreign = new[] { "wan_cli.py", "--prompt", "{prompt}", "--output", "{out}" };
+        Assert.Same(foreign, ComfyUiVideoEngine.BuildKeepModelTemplate(foreign, "python.exe"));  // 모르는 CLI 에 플래그 주입 금지
+        Assert.False(ComfyUiVideoEngine.HasKeepModelFlag(foreign));
+        var viaBat = ComfyUiVideoEngine.BuildKeepModelTemplate(new[] { "--prompt", "{prompt}" }, @"D:\Tools\run_comfy_wan_cli.bat");
+        Assert.Equal("--keep-model", viaBat[^1]);
+        var all = ComfyUiVideoEngine.BuildKeepModelTemplate(ComfyUiVideoEngine.BuildQualityTemplate(WanTemplate, "python.exe"), "python.exe");
+        Assert.Single(all, a => a == "--keep-model");
+        Assert.Single(all, a => a == "--quality");
+    }
+
+    [Fact]
+    public async Task LocalCli_VramKeeper_KeepsModelBetweenCuts_FreesAfterLastCut()
+    {
+        int frees = 0;
+        using var keeper = new ComfyVramKeeper(_ => { Interlocked.Increment(ref frees); return Task.CompletedTask; }, TimeSpan.FromMilliseconds(150));
+        for (int cut = 0; cut < 3; cut++)
+        {
+            keeper.BeginCut();
+            Assert.False(keeper.IdleFreePending);                 // 렌더 중엔 해제 예약 없음
+            keeper.EndCut(succeeded: true);
+            if (cut < 2) Assert.Equal(0, Volatile.Read(ref frees)); // 1·2컷 완료 직후 /free 없음 → 다음 컷이 예약 취소
+        }
+        Assert.True(keeper.IdleFreePending);
+        await WaitUntilAsync(() => Volatile.Read(ref frees) == 1, 5000);   // 마지막 컷 후 유휴 창 경과 → 1회 해제
+        Assert.False(keeper.IdleFreePending);
+        await Task.Delay(300);
+        Assert.Equal(1, Volatile.Read(ref frees));
+    }
+
+    [Fact]
+    public async Task LocalCli_VramKeeper_FreesImmediatelyOnFailureOrCancel()
+    {
+        int frees = 0;
+        using var keeper = new ComfyVramKeeper(_ => { Interlocked.Increment(ref frees); return Task.CompletedTask; }, TimeSpan.FromHours(1));
+        keeper.BeginCut();
+        keeper.EndCut(succeeded: true);
+        Assert.True(keeper.IdleFreePending);
+        keeper.BeginCut();
+        keeper.EndCut(succeeded: false);                           // 실패 · 취소 · 예외 → 즉시 해제, 대기 예약도 취소
+        await WaitUntilAsync(() => Volatile.Read(ref frees) == 1, 5000);
+        Assert.False(keeper.IdleFreePending);
+        Assert.Equal(0, keeper.ActiveCuts);
+    }
+
+    [Fact]
+    public async Task LocalCli_VramKeeper_FreeFailureIsIsolated()
+    {
+        using var keeper = new ComfyVramKeeper(_ => throw new HttpRequestException("down"), TimeSpan.FromMilliseconds(10));
+        keeper.BeginCut();
+        keeper.EndCut(succeeded: false);
+        keeper.BeginCut();
+        keeper.EndCut(succeeded: true);
+        await Task.Delay(200);                                     // 예외가 호출자 · 타이머 밖으로 새지 않음
+        Assert.False(keeper.IdleFreePending);
+    }
+
+    [Fact]
+    public async Task LocalCli_VramKeeper_ReleaseNow_SkipsIdleWindowAfterFinalCut()
+    {
+        int frees = 0;
+        using var keeper = new ComfyVramKeeper(_ => { Interlocked.Increment(ref frees); return Task.CompletedTask; }, TimeSpan.FromHours(1));
+        keeper.BeginCut();
+        Assert.False(keeper.ReleaseNow());                         // 렌더 중 컷이 있으면 해제 안 함
+        keeper.EndCut(succeeded: true);
+        Assert.True(keeper.IdleFreePending);                       // 60초(여기선 1시간) 폴백 예약
+        Assert.True(keeper.ReleaseNow());                          // 3컷 완료 즉시 /free
+        Assert.False(keeper.IdleFreePending);
+        await WaitUntilAsync(() => Volatile.Read(ref frees) == 1, 5000);
+        keeper.Dispose();
+        Assert.False(keeper.ReleaseNow());
+    }
+
+    [Fact]
+    public void RenderExec_IsFinalCut_OnlyLastCutOfGroup()
+    {
+        var shots = MultiDurationPlanner.WithMeta(null, MultiDurationPlanner.MetaShots, "3");
+        Assert.False(VideoEngineRenderExecutionEngine.IsFinalCut(new BatchRenderJob { Prompt = "p", CutIndex = 1, Metadata = shots }));
+        Assert.False(VideoEngineRenderExecutionEngine.IsFinalCut(new BatchRenderJob { Prompt = "p", CutIndex = 2, Metadata = shots }));
+        Assert.True(VideoEngineRenderExecutionEngine.IsFinalCut(new BatchRenderJob { Prompt = "p", CutIndex = 3, Metadata = shots }));
+        Assert.True(VideoEngineRenderExecutionEngine.IsFinalCut(new BatchRenderJob { Prompt = "p", CutIndex = 3, DurationMode = VideoDurationMode.Sec15_Triple }));
+        Assert.False(VideoEngineRenderExecutionEngine.IsFinalCut(new BatchRenderJob { Prompt = "p" }));   // 비컷 작업은 유휴 폴백
+    }
+
+    [Fact]
+    public async Task Stitch_WatermarkCrop_ReencodesWith105PercentCrop()
+    {
+        var a = Path.Combine(_dir, "wm_a.mp4"); var b = Path.Combine(_dir, "wm_b.mp4");
+        File.WriteAllBytes(a, new byte[64]); File.WriteAllBytes(b, new byte[64]);
+        var calls = new List<string[]>();
+        var svc = new StoryboardStitchService(() => "ffmpeg", (exe, args, ct) =>
+        {
+            var arr = args.ToArray();
+            calls.Add(arr);
+            File.WriteAllBytes(arr[^1], new byte[128]);
+            return Task.FromResult(true);
+        }) { WatermarkCrop = true };
+        var r = await svc.StitchAsync(new[] { new StoryboardStitchCut(a, "x", 5), new StoryboardStitchCut(b, "y", 5) }, Path.Combine(_dir, "wm_out.mp4"));
+        Assert.True(r.Ok, r.Message);
+        Assert.Single(calls);
+        var vf = calls[0][Array.IndexOf(calls[0], "-vf") + 1];
+        Assert.StartsWith("scale=iw*21/20:ih*21/20,crop=", vf, StringComparison.Ordinal);   // 105% 확대 → 원본 크기 크롭
+        Assert.DoesNotContain("copy", calls[0]);
+        Assert.Contains("워터마크 크롭", r.Message, StringComparison.Ordinal);
+        Assert.Contains("crop=1280:720:0:0", StoryboardStitchService.WatermarkCropNormalizeFilter, StringComparison.Ordinal);
+        Assert.False(new StoryboardStitchService(() => "ffmpeg", null).WatermarkCrop);   // 수동 생성 기본 OFF(레거시 copy 경로) · DI 는 WatermarkCropDefault()
+    }
+
+    [Fact]
+    public void StoryboardStitchService_ExtrasPath_WatermarkCropArgsAndWiring()
+    {
+        var a = FFmpegVideoStitchService.BuildWatermarkCropArgs(@"C:\m\full.mp4", @"C:\m\full.mp4.crop.mp4");
+        Assert.Equal(StoryboardStitchService.WatermarkCropFilter, a[Array.IndexOf(a, "-vf") + 1]);
+        Assert.Equal("copy", a[Array.IndexOf(a, "-c:a") + 1]);              // 나레이션/BGM 보존(크롭은 믹싱 전이지만 원본 오디오 유지)
+        Assert.Equal("libx264", a[Array.IndexOf(a, "-c:v") + 1]);
+        Assert.Contains("0:a?", a);
+        Assert.EndsWith(FFmpegVideoStitchService.CropTempSuffix, a[^1], StringComparison.Ordinal);
+
+        // BGM/자막 합본 경로(TryStitchWithExtrasAsync)가 SbStitch.WatermarkCrop 를 그대로 전달
+        var root = AppContext.BaseDirectory;
+        while (root is not null && !File.Exists(Path.Combine(root, "PromptFlowStudio", "Blazor", "Pages", "Storyboard.razor"))) root = Path.GetDirectoryName(root);
+        Assert.NotNull(root);
+        var sb = File.ReadAllText(Path.Combine(root!, "PromptFlowStudio", "Blazor", "Pages", "Storyboard.razor"));
+        Assert.Contains("SbStitch.BuildExtrasVideoFilter(PromptFlowStudio.Services.Render.FFmpegVideoStitchService.TotalDurationOf(cuts))", sb, StringComparison.Ordinal);
+    }
+
+    private static StoryboardStitchService MasterSvc(Func<string?> ff, FfmpegRunner? run) => new(ff, run)
+    {
+        WatermarkCrop = true, Upscale1080 = true, CrossfadeTransitions = true, CinematicGrading = true,
+    };
+
+    [Fact]
+    public void StoryboardStitchService_Master_BuildsXfadeUpscaleGradeFades()
+    {
+        var svc = MasterSvc(() => "ffmpeg", null);
+        var cuts = new[] { new StoryboardStitchCut(@"C:\c\1.mp4", "a", 5), new StoryboardStitchCut(@"C:\c\2.mp4", "b", 5), new StoryboardStitchCut(@"C:\c\3.mp4", "c", 5) };
+        Assert.True(svc.UsesMaster);
+        Assert.Equal(14.3, svc.MasterDuration(cuts), 3);
+        var a = svc.BuildMasterArgs(cuts, @"C:\c\out.mp4");
+        var g = a[Array.IndexOf(a, "-filter_complex") + 1];
+        Assert.Equal(3, a.Count(x => x == "-i"));
+        Assert.Contains(StoryboardStitchService.WatermarkCropFilter + "," + StoryboardStitchService.UpscaleFilter, g, StringComparison.Ordinal);   // 크롭 → 1080p lanczos
+        Assert.Contains("flags=lanczos", g, StringComparison.Ordinal);
+        Assert.Contains("[v0][v1]xfade=transition=fade:duration=0.35:offset=4.65[x1]", g, StringComparison.Ordinal);
+        Assert.Contains("[x1][v2]xfade=transition=fade:duration=0.35:offset=9.3[x2]", g, StringComparison.Ordinal);
+        Assert.Contains("[x2]" + StoryboardStitchService.GradingFilter + "," + StoryboardStitchService.SharpenFilter + ",fade=t=in:st=0:d=0.4,fade=t=out:st=13.7:d=0.6", g, StringComparison.Ordinal);
+        Assert.Contains("unsharp=5:5:0.6:3:3:0.0", g, StringComparison.Ordinal);
+        Assert.Contains("-an", a);
+        Assert.Equal("24", a[Array.IndexOf(a, "-r") + 1]);
+
+        var plain = new StoryboardStitchService(() => "ffmpeg", null) { CinematicGrading = true };   // 디졸브 OFF → 하드 concat · 1280x720
+        var pg = plain.BuildMasterArgs(cuts, "o.mp4").First(x => x.Contains("concat=n=3", StringComparison.Ordinal));
+        Assert.DoesNotContain("xfade", pg, StringComparison.Ordinal);
+        Assert.Contains("pad=1280:720", pg, StringComparison.Ordinal);
+        Assert.False(new StoryboardStitchService(() => "ffmpeg", null).UsesMaster);   // 수동 생성 기본 OFF(레거시 경로 불변)
+
+        var meta = StoryboardStitchService.BuildMeta(cuts, "o.mp4", false, DateTime.UtcNow, StoryboardStitchService.CrossfadeSec);
+        Assert.Equal(4.65, meta.Cuts[1].StartSec, 3);
+        Assert.Equal(14.3, meta.TotalSec, 3);
+    }
+
+    [Fact]
+    public async Task StoryboardStitchService_Master_FailureFallsBackToBasicStitch()
+    {
+        var a = Path.Combine(_dir, "mf_a.mp4"); var b = Path.Combine(_dir, "mf_b.mp4");
+        File.WriteAllBytes(a, new byte[64]); File.WriteAllBytes(b, new byte[64]);
+        var calls = new List<string[]>();
+        var svc = MasterSvc(() => "ffmpeg", (exe, args, ct) =>
+        {
+            var arr = args.ToArray();
+            calls.Add(arr);
+            if (Array.IndexOf(arr, "-filter_complex") >= 0) return Task.FromResult(false);   // 마스터 실패
+            File.WriteAllBytes(arr[^1], new byte[128]);
+            return Task.FromResult(true);
+        });
+        var r = await svc.StitchAsync(new[] { new StoryboardStitchCut(a, "x", 5), new StoryboardStitchCut(b, "y", 5) }, Path.Combine(_dir, "mf_out.mp4"));
+        Assert.True(r.Ok, r.Message);
+        Assert.Equal(2, calls.Count);
+        Assert.Equal(StoryboardStitchService.WatermarkCropFilter, calls[1][Array.IndexOf(calls[1], "-vf") + 1]);   // 폴백 = 크롭 합본
+        Assert.DoesNotContain("시네마틱", r.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task StoryboardStitchService_Master_RealFfmpeg_1080pCrossfadedOutput()
+    {
+        var ff = Ffmpeg();
+        if (ff is null)
+        {
+            Assert.True(Environment.GetEnvironmentVariable("PFS_REQUIRE_FFMPEG") != "1", "PFS_REQUIRE_FFMPEG=1 인데 ffmpeg 미발견");
+            return;
+        }
+        var cuts = new StoryboardStitchCut[3];
+        for (var i = 0; i < 3; i++) cuts[i] = new StoryboardStitchCut(await MakeSourceClipAsync(ff, Path.Combine(_dir, "m" + i.ToString(System.Globalization.CultureInfo.InvariantCulture) + ".mp4")), "cut", 3);
+        var output = Path.Combine(_dir, "master_out.mp4");
+        var r = await MasterSvc(() => ff, null).StitchAsync(cuts, output);
+        Assert.True(r.Ok, r.Message);
+        Assert.Contains("시네마틱 마스터", r.Message, StringComparison.Ordinal);
+        var probe = Path.Combine(Path.GetDirectoryName(ff)!, OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe");
+        if (!File.Exists(probe))
+        {
+            Assert.True(Environment.GetEnvironmentVariable("PFS_REQUIRE_FFMPEG") != "1", "PFS_REQUIRE_FFMPEG=1 인데 ffprobe 미발견: " + probe);
+            return;
+        }
+        var psi = new ProcessStartInfo(probe) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
+        foreach (var x in new[] { "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,r_frame_rate:format=duration", "-of", "default=nw=1", output }) psi.ArgumentList.Add(x);
+        using var p = Process.Start(psi)!;
+        var text = await p.StandardOutput.ReadToEndAsync();
+        await p.WaitForExitAsync();
+        Assert.Contains("width=1920", text, StringComparison.Ordinal);
+        Assert.Contains("height=1080", text, StringComparison.Ordinal);
+        Assert.Contains("r_frame_rate=24/1", text, StringComparison.Ordinal);
+        var dur = double.Parse(text.Split('\n').First(l => l.StartsWith("duration=", StringComparison.Ordinal))[9..].Trim(), System.Globalization.CultureInfo.InvariantCulture);
+        Assert.InRange(dur, 8.1, 8.5);   // 3×3s − 2×0.35s = 8.3s
+    }
+
+    [Fact]
+    public void StoryboardStitchService_ExtrasFilter_ChainsCropUpscaleGradeFades()
+    {
+        var f = MasterSvc(() => "ffmpeg", null).BuildExtrasVideoFilter(15)!;
+        Assert.StartsWith(StoryboardStitchService.WatermarkCropFilter + "," + StoryboardStitchService.UpscaleFilter, f, StringComparison.Ordinal);
+        Assert.Contains(StoryboardStitchService.GradingFilter, f, StringComparison.Ordinal);
+        Assert.Contains(StoryboardStitchService.SharpenFilter, f, StringComparison.Ordinal);
+        Assert.EndsWith("fade=t=in:st=0:d=0.4,fade=t=out:st=14.4:d=0.6", f, StringComparison.Ordinal);
+        Assert.Null(new StoryboardStitchService(() => "ffmpeg", null).BuildExtrasVideoFilter(15));
+        Assert.Equal(StoryboardStitchService.WatermarkCropFilter, new StoryboardStitchService(() => "ffmpeg", null) { WatermarkCrop = true }.BuildExtrasVideoFilter(15));
+    }
+
+    [Theory]
+    [InlineData("Aerial drone shot gliding over a glass headquarters at dawn", "drone")]
+    [InlineData("한강 위 드론 부감 샷", "drone")]
+    [InlineData("A female engineer explains the product in a bright laboratory, company logo behind", "dialogue")]
+    [InlineData("Robotic arms weld car frames in a smart factory, sparks and laser light trails", "action")]
+    [InlineData("Engineer operating a robotic arm on a factory assembly line", "action")]
+    [InlineData("A cup of coffee on a wooden table", "none")]
+    [InlineData("", "none")]
+    public void LocalCli_MotionProfile_DetectedFromPromptKeywords(string prompt, string expected)
+        => Assert.Equal(expected, ComfyUiVideoEngine.DetectMotionProfile(prompt));
+
+    [Fact]
+    public void LocalCli_MotionProfileTemplate_OnlyForWanWrapper()
+    {
+        var wan = ComfyUiVideoEngine.BuildMotionProfileTemplate(new[] { "-s", @"D:\Project\PromptFlowStudioTools\comfy_wan_cli.py", "--prompt", "{prompt}" }, "python.exe");
+        Assert.Equal(new[] { "--motion-profile", ComfyUiVideoEngine.MotionProfileVar }, wan.Skip(wan.Count - 2));
+        Assert.Same(wan, ComfyUiVideoEngine.BuildMotionProfileTemplate(wan, "python.exe"));   // 중복 주입 없음
+        var other = new[] { "--prompt", "{prompt}" };
+        Assert.Same(other, ComfyUiVideoEngine.BuildMotionProfileTemplate(other, @"C:\tools\cogvideo.exe"));
+    }
+
+    [Fact]
+    public async Task StoryboardStitchService_ExtrasPath_CropRunsBeforeSubtitleBurn()
+    {
+        var a = Path.Combine(_dir, "ex_a.mp4"); var b = Path.Combine(_dir, "ex_b.mp4");
+        File.WriteAllBytes(a, new byte[64]); File.WriteAllBytes(b, new byte[64]);
+        var calls = new List<string[]>();
+        var svc = new FFmpegVideoStitchService(() => "ffmpeg", (exe, args, ct) =>
+        {
+            var arr = args.ToArray();
+            calls.Add(arr);
+            if (Array.IndexOf(arr, "-i") >= 0 && !arr[^1].StartsWith("-", StringComparison.Ordinal)) File.WriteAllBytes(arr[^1], new byte[256]);
+            return Task.FromResult(true);
+        }, (_, _, _) => Task.FromResult<StitchProbe?>(new StitchProbe(832, 480, false, 16))) { SubtitleFontResolver = static () => null };
+        var cuts = new[] { new StitchCut(a, 5, "p1") { Caption = "첫 컷" }, new StitchCut(b, 5, "p2") { Caption = "둘째 컷" } };
+        var r = await svc.StitchCutsAsync(cuts, Path.Combine(_dir, "ex_full.mp4"), null, null, null, burnSubtitles: true, watermarkCrop: true);
+        Assert.True(r.Ok, r.Message);
+        var crop = calls.FindIndex(c => Array.IndexOf(c, StoryboardStitchService.WatermarkCropFilter) >= 0);
+        var burn = calls.FindIndex(c => c.Any(x => x.StartsWith("subtitles=", StringComparison.Ordinal)));
+        Assert.True(crop >= 0, "크롭 패스 없음");
+        Assert.True(burn > crop, "자막 번인은 크롭 뒤");
+        Assert.Contains("워터마크 크롭 105%", r.Message, StringComparison.Ordinal);
+        Assert.False(File.Exists(Path.Combine(_dir, "ex_full.mp4") + FFmpegVideoStitchService.CropTempSuffix));
+
+        calls.Clear();
+        var off = await svc.StitchCutsAsync(cuts, Path.Combine(_dir, "ex_off.mp4"), null, null, null, burnSubtitles: false);
+        Assert.True(off.Ok, off.Message);
+        Assert.DoesNotContain(calls, c => Array.IndexOf(c, StoryboardStitchService.WatermarkCropFilter) >= 0);   // 기본 OFF 불변
     }
 
     private sealed class SyncProgress<T>(Action<T> onReport) : IProgress<T>

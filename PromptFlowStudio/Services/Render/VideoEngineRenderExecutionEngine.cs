@@ -401,6 +401,12 @@ public sealed class VideoEngineRenderExecutionEngine : IRenderExecutionEngine, I
             if (r.Status is WanTaskStatus.Failed or WanTaskStatus.Canceled) journal?.Remove(journalTaskId);   // 원격 종료 실패 — 복구 대상 아님
             return new RenderExecutionResult(false, kind, null, DescribeFailure(kind, r.Message, r.TaskId));
         }
+        // 🧹 스토리보드 마지막 컷 성공 → 60초 유휴 대기 없이 즉시 ComfyUI /free(유휴 타이머는 비상 폴백 유지)
+        if (engine is ComfyUiVideoEngine comfyEngine && ShouldReleaseVramAfter(job))
+        {
+            try { comfyEngine.Vram.ReleaseNow(); }
+            catch (Exception ex) { Program.Log("RenderExec.VramRelease", ex); }
+        }
 
         var output = r.VideoUrl;
         if (IsRemote(output) && !string.IsNullOrWhiteSpace(job.OutputPath) && Path.IsPathRooted(job.OutputPath))
@@ -436,6 +442,20 @@ public sealed class VideoEngineRenderExecutionEngine : IRenderExecutionEngine, I
         journal?.Remove(journalTaskId);   // 로컬 저장 완료 → 저널 안전 제거
         return new RenderExecutionResult(true, kind, output, r.Message);
     }
+
+    /// <summary>스토리보드 그룹의 마지막 컷(CutIndex ≥ 그룹 컷 수) — 직렬 로컬 컷 루프 종료 판정.</summary>
+    public static bool IsFinalCut(BatchRenderJob job)
+        => job is not null && job.CutIndex is int i && i > 0 && i >= MultiDurationPlanner.ShotCountOf(job);
+
+    /// <summary>
+    /// 사용자 '이 컷만 재생성'/재시도로 재적재된 단건 컷 — 뒤따르는 연속 컷이 없으므로 마지막 컷으로 간주.
+    /// (<see cref="BatchRenderJob.UserRetryCount"/> 또는 재생성 누적 메타가 있으면 true)
+    /// </summary>
+    public static bool IsSingleCutRerender(BatchRenderJob job)
+        => job is not null && (job.UserRetryCount > 0 || MultiDurationPlanner.MetaOf(job, MultiCutContinuity.MetaRegenCount) is { Length: > 0 });
+
+    /// <summary>🧹 컷 성공 직후 즉시 VRAM 해제 대상 — 스토리보드 마지막 컷 또는 단건 재렌더 완료.</summary>
+    public static bool ShouldReleaseVramAfter(BatchRenderJob job) => IsFinalCut(job) || IsSingleCutRerender(job);
 
     /// <summary>체크포인트 적중 → 작업 OutputPath 로 복사 후 경로 반환, 미스/실패 null.</summary>
     private string? TryReuseCheckpoint(string cutKey, string outputPath)
@@ -581,7 +601,8 @@ public sealed class VideoEngineRenderExecutionEngine : IRenderExecutionEngine, I
     public const string ComfyQueueClearJson = "{\"clear\":true}";
 
     /// <summary>
-    /// 🧹 취소 · 정체 중단 시 ComfyUI 정리(best-effort) — <c>POST /interrupt</c>(실행 중 GPU 즉시 해제) → <c>POST /queue {"clear":true}</c>(잔류 대기 항목 삭제).
+    /// 🧹 취소 · 정체 중단 시 ComfyUI 정리(best-effort) — <c>POST /interrupt</c>(실행 중 GPU 즉시 해제) → <c>POST /queue {"clear":true}</c>(잔류 대기 항목 삭제)
+    ///   → <c>POST /free</c>(연속 컷 동안 유지한 모델 VRAM 언로드).
     /// 각 요청은 독립 격리 — 하나가 실패해도 다음을 시도, 서버 미기동 · 타임아웃은 무시. 다음 제작이 이전 취소분 뒤에서 기다리지 않게 한다.
     /// </summary>
     public static async Task InterruptAndClearComfyQueueAsync(HttpMessageInvoker http, string baseUrl, CancellationToken ct)
@@ -591,6 +612,7 @@ public sealed class VideoEngineRenderExecutionEngine : IRenderExecutionEngine, I
         if (root.Length == 0) return;
         await TryPostAsync(http, root + "/interrupt", "", ct).ConfigureAwait(false);
         await TryPostAsync(http, root + "/queue", ComfyQueueClearJson, ct).ConfigureAwait(false);
+        await TryPostAsync(http, root + "/free", ComfyVramKeeper.FreeJson, ct).ConfigureAwait(false);   // --keep-model 로 남긴 모델 VRAM 해제
     }
 
     private static async Task TryPostAsync(HttpMessageInvoker http, string url, string json, CancellationToken ct)

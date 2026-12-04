@@ -40,10 +40,37 @@
     <div class="es-videoeng">
         <span class="es-ve-lbl">🎞️ 로컬 렌더 품질</span>
         <select class="es-ve-sel es-q-sel" value="@Engines.LocalVideoQualityMode" @onchange="OnLocalQualityChange">
+            <option value="@LocalVideoQuality.Balanced">균형 품질 (10-step · 컷당 약 5분)</option>
             <option value="@LocalVideoQuality.High">기업 홍보 고품질 (20-step · 흔들림 억제)</option>
             <option value="@LocalVideoQuality.Fast">빠른 초안 (4-step)</option>
         </select>
-        <span class="es-ve-hint">로컬 Wan 2.2 CLI(comfy_wan_cli)에 <code>--quality</code> 로 전달. 고품질은 컷당 약 6~9분(RTX 5050), 초안은 약 2~4분.</span>
+        <span class="es-ve-hint">로컬 Wan 2.2 CLI(comfy_wan_cli)에 <code>--quality</code> 로 전달. 균형은 컷당 약 4~6분, 고품질은 약 6~9분(RTX 5050), 초안은 약 2~4분.</span>
+    </div>
+
+    @* 🎛️ 로컬 Wan 렌더 토글(환경변수 불필요 · engines.json "LocalRender") + ⚡ 3초 사전 진단 *@
+    <div class="es-videoeng es-lr" data-local-render-panel="1">
+        <span class="es-ve-lbl">🎛️ 로컬 Wan 렌더 옵션</span>
+        <div class="es-lr-grid">
+            <label class="es-lr-chk"><input type="checkbox" data-lr-toggle="@(EngineConfigService.ToggleWatermarkCrop)" checked="@Engines.WatermarkCropEnabled" @onchange="e => OnToggle(EngineConfigService.ToggleWatermarkCrop, e)" /> 우측 하단 워터마크 자동 크롭 (105% 확대)</label>
+            <label class="es-lr-chk"><input type="checkbox" data-lr-toggle="@(EngineConfigService.ToggleCinematicMastering)" checked="@Engines.CinematicMasteringEnabled" @onchange="e => OnToggle(EngineConfigService.ToggleCinematicMastering, e)" /> 시네마틱 색보정 &amp; 1080p 샤프닝 마스터링</label>
+            <label class="es-lr-chk"><input type="checkbox" data-lr-toggle="@(EngineConfigService.ToggleAutoQcRerender)" checked="@Engines.AutoQcRerenderEnabled" @onchange="e => OnToggle(EngineConfigService.ToggleAutoQcRerender, e)" /> Auto-QC 불량 컷 1회 자동 재렌더</label>
+            <label class="es-lr-chk"><input type="checkbox" data-lr-toggle="@(EngineConfigService.ToggleComfyAutoLaunch)" checked="@Engines.ComfyAutoLaunchEnabled" @onchange="e => OnToggle(EngineConfigService.ToggleComfyAutoLaunch, e)" /> ComfyUI 미실행 시 자동 시작</label>
+        </div>
+        <div class="es-pathrow es-lr-path">
+            <input class="es-in mono" @bind="_launchScript" spellcheck="false" placeholder="@LaunchPlaceholder" title="ComfyUI 실행 배치(.bat) — 비우면 자동 탐색" />
+            <button class="es-browse" @onclick="BrowseLaunch" title="실행 배치 찾기">📁 찾기</button>
+            <button class="es-browse" @onclick="SaveLaunch" title="실행 배치 경로 저장">💾</button>
+        </div>
+        <div class="es-testrow">
+            <button class="es-test" data-local-diag="1" @onclick="RunDiag" disabled="@_diagRunning">@(_diagRunning ? "진단 중…" : "⚡ 로컬 엔진 사전 진단")</button>
+            @if (_diag is { } d)
+            {
+                <span class="es-badge @(DiagCls(d.Comfy.Level))" data-diag-item="comfy" title="@d.Comfy.Detail">@(DiagDot(d.Comfy.Level)) ① ComfyUI · @d.Comfy.Detail</span>
+                <span class="es-badge @(DiagCls(d.Gpu.Level))" data-diag-item="gpu" title="@d.Gpu.Detail">@(DiagDot(d.Gpu.Level)) ② GPU · @d.Gpu.Detail</span>
+                <span class="es-badge @(DiagCls(d.Cli.Level))" data-diag-item="cli" title="@d.Cli.Detail">@(DiagDot(d.Cli.Level)) ③ CLI · @d.Cli.Detail</span>
+                <span class="es-testmsg">@(d.Elapsed.TotalSeconds.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture))초</span>
+            }
+        </div>
     </div>
 
     <div class="es-grid">
@@ -103,6 +130,11 @@
     .es-ve-sel{border-radius:9px;border:1px solid var(--line,rgba(148,163,184,.28));background:rgba(8,13,24,.55);color:var(--ink,#e6eefc);padding:8px 11px;font-size:12.5px;font-family:inherit}
     .es-ve-sel:focus{outline:none;border-color:var(--accent,#f59e0b)}
     .es-ve-hint{flex:1;min-width:200px;font-size:11px;color:var(--sub,#93a3b8);line-height:1.5}
+    .es-lr{flex-direction:column;align-items:stretch}
+    .es-lr-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:6px 14px}
+    .es-lr-chk{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--ink,#e6eefc);cursor:pointer}
+    .es-lr-chk input{accent-color:var(--accent,#f59e0b);width:15px;height:15px}
+    .es-lr .es-badge{white-space:normal;max-width:100%}
     .es-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:14px}
     .es-card{border:1px solid var(--line,rgba(148,163,184,.18));border-radius:14px;background:var(--card,#111a2e);padding:15px 16px;display:flex;flex-direction:column;gap:9px}
     .es-card-h{display:flex;align-items:center;gap:10px}
@@ -161,6 +193,7 @@
     protected override void OnInitialized()
     {
         Engines.OnChange += OnEngChange;
+        _launchScript = Engines.ComfyUiLaunchScriptPathSetting;
         Load();
     }
 
@@ -177,6 +210,47 @@
 
     private void OnLocalQualityChange(ChangeEventArgs e)
         => Engines.SetLocalVideoQuality(e.Value?.ToString());
+
+    // ── 🎛️ 로컬 렌더 토글 · ComfyUI 실행 배치 · ⚡ 사전 진단 ──
+    private string _launchScript = "";
+    private bool _diagRunning;
+    private PromptFlowStudio.Services.Wan.LocalEngineDiagReport? _diag;
+
+    private string LaunchPlaceholder => Engines.ComfyUiLaunchScriptPath is { } p
+        ? "자동 탐색: " + p
+        : "ComfyUI 실행 배치 미발견 — run_nvidia_gpu.bat 경로 지정";
+
+    private void OnToggle(string key, ChangeEventArgs e)
+    {
+        var on = e.Value is bool b ? b : string.Equals(e.Value?.ToString(), "true", StringComparison.OrdinalIgnoreCase);
+        Engines.SetLocalRenderToggle(key, on);
+    }
+
+    private void BrowseLaunch()
+    {
+        var p = Picker.PickFile("ComfyUI 실행 배치 선택", "배치 파일 (*.bat;*.cmd)|*.bat;*.cmd|모든 파일 (*.*)|*.*");
+        if (!string.IsNullOrEmpty(p)) { _launchScript = p; SaveLaunch(); }
+    }
+
+    private void SaveLaunch()
+    {
+        Engines.SetComfyUiLaunchScriptPath(_launchScript);
+        ShowToast(string.IsNullOrWhiteSpace(_launchScript) ? "🔎 ComfyUI 실행 배치: 자동 탐색" : "💾 ComfyUI 실행 배치 저장됨");
+    }
+
+    private async Task RunDiag()
+    {
+        _diagRunning = true; StateHasChanged();
+        try { _diag = await new PromptFlowStudio.Services.Wan.LocalEngineDiagnostics(Engines).RunAsync(CancellationToken.None); }
+        catch (Exception ex) { Program.Log("EngineSettings.Diag", ex); }
+        finally { _diagRunning = false; StateHasChanged(); }
+    }
+
+    private static string DiagCls(PromptFlowStudio.Services.Wan.DiagLevel l)
+        => l == PromptFlowStudio.Services.Wan.DiagLevel.Ok ? "ok" : l == PromptFlowStudio.Services.Wan.DiagLevel.Warn ? "warn" : "bad";
+
+    private static string DiagDot(PromptFlowStudio.Services.Wan.DiagLevel l)
+        => l == PromptFlowStudio.Services.Wan.DiagLevel.Ok ? "🟢" : l == PromptFlowStudio.Services.Wan.DiagLevel.Warn ? "🟡" : "🔴";
 
     private void Load() => _rows = EngineConfigService.Descriptors.Select(d => new Row
     {

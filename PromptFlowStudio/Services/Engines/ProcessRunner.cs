@@ -244,12 +244,19 @@ public static class ProcessRunner
     ///   ▸ 루트 파일 경로는 작업 디렉터리 = 파일 폴더. 핸들 즉시 Dispose. 예외(실행 파일 부재 등)는 로그 후 false — 절대 throw 하지 않음.
     /// </summary>
     public static bool LaunchExternal(string? target, string? arguments = "", bool openWithShell = true)
+        => LaunchExternalCore(target, arguments, openWithShell, minimized: false);
+
+    /// <summary>🗕 셸 실행을 최소화 창으로(예: ComfyUI 실행 배치) — <see cref="LaunchExternal"/> 와 동일 검증 · 예외 격리.</summary>
+    public static bool LaunchExternalMinimized(string? target) => LaunchExternalCore(target, "", openWithShell: true, minimized: true);
+
+    private static bool LaunchExternalCore(string? target, string? arguments, bool openWithShell, bool minimized)
     {
         if (!ValidateExternalTarget(target, arguments) || !ProcessCompat.IsSupported) return false;
         var t = target!.Trim();
         try
         {
             var psi = new ProcessStartInfo(t) { UseShellExecute = openWithShell };
+            if (minimized && openWithShell) psi.WindowStyle = ProcessWindowStyle.Minimized;
             if (!string.IsNullOrEmpty(arguments)) psi.Arguments = arguments;
             if (!openWithShell) psi.CreateNoWindow = true;
             if (Path.IsPathRooted(t) && File.Exists(t)) psi.WorkingDirectory = Path.GetDirectoryName(Path.GetFullPath(t)) ?? "";

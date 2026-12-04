@@ -41,14 +41,21 @@ public static class LocalVideoQuality
     public const string High = "high";
     /// <summary>빠른 초안: FastWan 4-step LoRA(CFG 1).</summary>
     public const string Fast = "fast";
+    /// <summary>균형 품질(기본): LoRA 미사용 10-step UniPC · CFG 3.5 · shift 6.0/4.5 · 흔들림 억제 네거티브 · crf 18 단일 인코딩.</summary>
+    public const string Balanced = "balanced";
 
-    /// <summary>"fast"/"draft"/"4step" → fast, 그 외(빈 값 포함) → high.</summary>
+    /// <summary>"fast"/"draft"/"4step" → fast, "high"/"cf"/"commercial"/"hq" → high, 그 외(빈 값 포함) → balanced.</summary>
     public static string Normalize(string? mode)
     {
         var m = mode?.Trim();
-        return string.Equals(m, Fast, StringComparison.OrdinalIgnoreCase)
+        if (string.Equals(m, Fast, StringComparison.OrdinalIgnoreCase)
             || string.Equals(m, "draft", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(m, "4step", StringComparison.OrdinalIgnoreCase) ? Fast : High;
+            || string.Equals(m, "4step", StringComparison.OrdinalIgnoreCase)) return Fast;
+        if (string.Equals(m, High, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(m, "cf", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(m, "commercial", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(m, "hq", StringComparison.OrdinalIgnoreCase)) return High;
+        return Balanced;
     }
 }
 
@@ -110,7 +117,7 @@ public sealed class EngineConfigService
     private readonly string _appsettingsPath;  // best-effort 미러: 앱 폴더 appsettings.json
     private volatile IReadOnlyDictionary<string, EngineState> _s;
     private volatile string _videoEngine = "Wan";   // 선택된 비디오 생성 엔진 키(기본 Wan · engines.json 의 "VideoEngine")
-    private volatile string _localQuality = LocalVideoQuality.High;   // 로컬 CLI 품질(engines.json 의 "LocalVideoQuality")
+    private volatile string _localQuality = LocalVideoQuality.Balanced;   // 로컬 CLI 품질(engines.json 의 "LocalVideoQuality")
 
     public event Action? OnChange;
     public string FilePath => _path;
@@ -151,7 +158,7 @@ public sealed class EngineConfigService
         OnChange?.Invoke();
     }
 
-    /// <summary>로컬 비디오 CLI 품질 모드(<see cref="LocalVideoQuality.High"/> 기본 · <see cref="LocalVideoQuality.Fast"/>) — CLI 에 <c>--quality</c> 로 전달.</summary>
+    /// <summary>로컬 비디오 CLI 품질 모드(<see cref="LocalVideoQuality.Balanced"/> 기본 · <see cref="LocalVideoQuality.High"/> · <see cref="LocalVideoQuality.Fast"/>) — CLI 에 <c>--quality</c> 로 전달.</summary>
     public string LocalVideoQualityMode => _localQuality;
 
     /// <summary>로컬 비디오 CLI 품질 모드 변경·영속(engines.json 최상위 "LocalVideoQuality"). OnChange 방송.</summary>
@@ -190,6 +197,139 @@ public sealed class EngineConfigService
         catch (Exception ex) { Program.Log("EngineConfig.LoadLocalQuality", ex); }
         return LocalVideoQuality.Normalize(cfg["Engines:LocalVideoQuality"]);
     }
+
+    // ══════════════════════ 🎛️ 로컬 렌더 토글(환경변수 없이 UI 제어 · engines.json "LocalRender") ══════════════════════
+    public const string ToggleWatermarkCrop = "WatermarkCrop", ToggleCinematicMastering = "CinematicMastering",
+                        ToggleAutoQcRerender = "AutoQcRerender", ToggleComfyAutoLaunch = "ComfyAutoLaunch";
+    private const string LocalRenderKey = "LocalRender", LaunchScriptKey = "ComfyUiLaunchScriptPath";
+
+    private volatile bool _wmCrop = true, _mastering = true, _autoQc = true, _comfyAutoLaunch = true;
+    private volatile string _comfyLaunchScript = "";
+    private bool _localRenderLoaded;
+
+    /// <summary>✂️ 우측 하단 워터마크 자동 크롭(105% 확대) — 기본 ON.</summary>
+    public bool WatermarkCropEnabled { get { EnsureLocalRender(); return _wmCrop; } }
+    /// <summary>🎨 시네마틱 색보정 + 1080p 샤프닝 마스터링 — 기본 ON.</summary>
+    public bool CinematicMasteringEnabled { get { EnsureLocalRender(); return _mastering; } }
+    /// <summary>🔁 Auto-QC 불량 컷 1회 자동 재렌더(comfy_wan_cli <c>--qc on|off</c>) — 기본 ON.</summary>
+    public bool AutoQcRerenderEnabled { get { EnsureLocalRender(); return _autoQc; } }
+    /// <summary>🚀 ComfyUI 미실행 시 자동 시작(배치 파일 최소화 실행 + /system_stats 폴링) — 기본 ON.</summary>
+    public bool ComfyAutoLaunchEnabled { get { EnsureLocalRender(); return _comfyAutoLaunch; } }
+
+    /// <summary>사용자가 지정한 ComfyUI 실행 배치 경로(빈 값 = 자동 탐색).</summary>
+    public string ComfyUiLaunchScriptPathSetting { get { EnsureLocalRender(); return _comfyLaunchScript; } }
+
+    /// <summary>실효 ComfyUI 실행 배치 경로 — 사용자 지정(존재 시) → 흔한 설치 경로 자동 탐색. 없으면 null.</summary>
+    public string? ComfyUiLaunchScriptPath
+    {
+        get
+        {
+            var s = ComfyUiLaunchScriptPathSetting;
+            if (s.Length > 0 && File.Exists(s)) return s;
+            return AutoDetectComfyLaunchScript(File.Exists);
+        }
+    }
+
+    /// <summary>ComfyUI 실행 배치 자동 탐색 후보(포터블 · 수동 설치 · 드라이브 루트).</summary>
+    public static readonly string[] ComfyLaunchScriptCandidates =
+    {
+        @"D:\AI\ComfyUI_windows_portable\run_nvidia_gpu.bat",
+        @"D:\ComfyUI_windows_portable\run_nvidia_gpu.bat",
+        @"D:\ComfyUI\run_nvidia_gpu.bat",
+        @"C:\ComfyUI_windows_portable\run_nvidia_gpu.bat",
+        @"C:\ComfyUI\run_nvidia_gpu.bat",
+        @"C:\AI\ComfyUI_windows_portable\run_nvidia_gpu.bat",
+        @"E:\ComfyUI_windows_portable\run_nvidia_gpu.bat",
+        @"E:\ComfyUI\run_nvidia_gpu.bat",
+        @"D:\AI\ComfyUI_windows_portable\run_cpu.bat",
+        @"D:\ComfyUI\run_cpu.bat",
+    };
+
+    /// <summary>후보 목록에서 첫 존재 배치 파일(예외 격리) — 없으면 null.</summary>
+    public static string? AutoDetectComfyLaunchScript(Func<string, bool> exists)
+    {
+        ArgumentNullException.ThrowIfNull(exists);
+        for (int i = 0; i < ComfyLaunchScriptCandidates.Length; i++)
+        {
+            try { if (exists(ComfyLaunchScriptCandidates[i])) return ComfyLaunchScriptCandidates[i]; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { }
+        }
+        return null;
+    }
+
+    /// <summary>로컬 렌더 토글 변경·영속(engines.json "LocalRender"). 알 수 없는 키는 false. OnChange 방송.</summary>
+    public bool SetLocalRenderToggle(string key, bool value)
+    {
+        EnsureLocalRender();
+        switch (key)
+        {
+            case ToggleWatermarkCrop: _wmCrop = value; break;
+            case ToggleCinematicMastering: _mastering = value; break;
+            case ToggleAutoQcRerender: _autoQc = value; break;
+            case ToggleComfyAutoLaunch: _comfyAutoLaunch = value; break;
+            default: return false;
+        }
+        PersistLocalRender(key, JsonValue.Create(value));
+        OnChange?.Invoke();
+        return true;
+    }
+
+    /// <summary>ComfyUI 실행 배치 경로 지정·영속(빈 값 = 자동 탐색 복귀). OnChange 방송.</summary>
+    public void SetComfyUiLaunchScriptPath(string? path)
+    {
+        EnsureLocalRender();
+        var p = (path ?? "").Trim().Trim('"');
+        _comfyLaunchScript = p;
+        PersistLocalRender(LaunchScriptKey, JsonValue.Create(p));
+        OnChange?.Invoke();
+    }
+
+    private void PersistLocalRender(string key, JsonNode? value)
+    {
+        lock (_gate)
+        {
+            try
+            {
+                var root = ReadRoot(_path);
+                var lr = root[LocalRenderKey] as JsonObject;
+                if (lr is null) { lr = new JsonObject(); root[LocalRenderKey] = lr; }
+                lr[key] = value;
+                var dir = Path.GetDirectoryName(_path);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                var tmp = _path + ".tmp";
+                File.WriteAllText(tmp, root.ToJsonString(JsonOpts), new UTF8Encoding(false));
+                File.Copy(tmp, _path, overwrite: true);
+                try { File.Delete(tmp); } catch { /* 무시 */ }
+            }
+            catch (Exception ex) { Program.Log("EngineConfig.PersistLocalRender", ex); }
+        }
+    }
+
+    /// <summary>지연 로드(첫 접근 1회) — 생성자 I/O 를 늘리지 않음. 부재/손상 키는 기본 ON 유지.</summary>
+    private void EnsureLocalRender()
+    {
+        if (Volatile.Read(ref _localRenderLoaded)) return;
+        lock (_gate)
+        {
+            if (_localRenderLoaded) return;
+            try
+            {
+                if (File.Exists(_path) && (JsonNode.Parse(File.ReadAllText(_path)) as JsonObject)?[LocalRenderKey] is JsonObject lr)
+                {
+                    _wmCrop = Bool(lr, ToggleWatermarkCrop, true);
+                    _mastering = Bool(lr, ToggleCinematicMastering, true);
+                    _autoQc = Bool(lr, ToggleAutoQcRerender, true);
+                    _comfyAutoLaunch = Bool(lr, ToggleComfyAutoLaunch, true);
+                    _comfyLaunchScript = (Str(lr, LaunchScriptKey) ?? "").Trim();
+                }
+            }
+            catch (Exception ex) { Program.Log("EngineConfig.LoadLocalRender", ex); }
+            Volatile.Write(ref _localRenderLoaded, true);
+        }
+    }
+
+    private static bool Bool(JsonObject o, string key, bool fallback)
+        => o[key] is JsonValue v && v.TryGetValue<bool>(out var b) ? b : fallback;
 
     private string LoadVideoEngine(IConfiguration cfg)
     {

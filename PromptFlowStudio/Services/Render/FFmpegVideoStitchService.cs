@@ -698,14 +698,44 @@ public sealed class FFmpegVideoStitchService
     /// 합본 옆 <c>.srt</c> 를 기록하고 나레이션·BGM 믹싱이 끝난 합본에 하단 중앙(반투명 검은 박스 + 흰 글씨 · 한글 폰트) 번인.
     /// 번인 실패는 자막 없는 합본 + <c>.srt</c> 유지(Ok 유지 · 메시지에 사유). 가상 병합은 <c>.srt</c> 만.
     /// </summary>
-    public async Task<VideoStitchResult> StitchCutsAsync(IReadOnlyList<StitchCut> cuts, string outputPath, ITtsSynthesisService? tts, SubtitleGeneratorService? subtitles, StitchBgm? bgm, bool burnSubtitles, CancellationToken ct = default)
+    public Task<VideoStitchResult> StitchCutsAsync(IReadOnlyList<StitchCut> cuts, string outputPath, ITtsSynthesisService? tts, SubtitleGeneratorService? subtitles, StitchBgm? bgm, bool burnSubtitles, CancellationToken ct = default)
+        => StitchCutsAsync(cuts, outputPath, tts, subtitles, bgm, burnSubtitles, watermarkCrop: false, ct);
+
+    /// <summary>
+    /// ✂️ <paramref name="watermarkCrop"/>=true 면 합본 직후(나레이션·BGM·자막 번인 '이전') <see cref="StoryboardStitchService.WatermarkCropFilter"/>
+    /// (좌상단 기준 105% 크롭 · 원본 크기)로 영상만 재인코딩 — 자막은 크롭 뒤에 입혀져 잘리지 않는다. 크롭 실패는 원본 합본 유지(Ok 유지 · 메시지에 사유).
+    /// </summary>
+    public Task<VideoStitchResult> StitchCutsAsync(IReadOnlyList<StitchCut> cuts, string outputPath, ITtsSynthesisService? tts, SubtitleGeneratorService? subtitles, StitchBgm? bgm, bool burnSubtitles, bool watermarkCrop, CancellationToken ct = default)
+        => StitchCutsAsync(cuts, outputPath, tts, subtitles, bgm, burnSubtitles, watermarkCrop ? StoryboardStitchService.WatermarkCropFilter : null, ct);
+
+    /// <summary>
+    /// 🎬 <paramref name="videoFilter"/>(예: <see cref="StoryboardStitchService.BuildExtrasVideoFilter"/> — 워터마크 크롭 · 1080p · 색보정 · 페이드)를
+    /// 합본 직후(나레이션·BGM·자막 번인 '이전') 영상에만 1회 재인코딩 적용. null/빈 값이면 생략. 실패는 원본 합본 유지(Ok 유지 · 메시지에 사유).
+    /// </summary>
+    public async Task<VideoStitchResult> StitchCutsAsync(IReadOnlyList<StitchCut> cuts, string outputPath, ITtsSynthesisService? tts, SubtitleGeneratorService? subtitles, StitchBgm? bgm, bool burnSubtitles, string? videoFilter, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(cuts);
-        SweepStaleIntermediates(outputPath);   // 🧯 강제 종료로 남은 .mux/.bgm/.sub 임시본 정리
+        SweepStaleIntermediates(outputPath);   // 🧯 강제 종료로 남은 .mux/.bgm/.sub/.crop 임시본 정리
         var parts = new string[cuts.Count];
         for (var i = 0; i < parts.Length; i++) parts[i] = cuts[i].VideoPath;
         var r = await StitchAsync(parts, outputPath, ct).ConfigureAwait(false);
         if (!r.Ok || ct.IsCancellationRequested) return r;
+
+        // ⏱ ffprobe 실측 컷 길이 → 자막 타임코드 · 나레이션 · BGM 페이드 아웃(끝 1.5초)을 실제 클립 경계에 정렬(측정 실패 컷은 계획 길이 유지)
+        var synced = 0;
+        if (!r.IsVirtual)
+        {
+            (cuts, synced) = await MeasureCutDurationsAsync(cuts, ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
+        }
+
+        var cropped = false;
+        var wantFilter = !string.IsNullOrWhiteSpace(videoFilter);
+        if (wantFilter && !r.IsVirtual && r.OutputPath is not null)
+        {
+            cropped = await ApplyVideoFilterAsync(r.OutputPath, videoFilter!, ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
+        }
 
         var muxed = false;
         if (!r.IsVirtual && tts is not null && r.OutputPath is not null && HasAnyScript(cuts))
@@ -746,13 +776,75 @@ public sealed class FFmpegVideoStitchService
             }
         }
         var msg = r.Message;
+        if (cropped) msg += videoFilter!.Contains("scale=1920:1080", StringComparison.Ordinal) ? " · 🎬 시네마틱 마스터(1080p)" : "";
+        if (cropped && videoFilter!.Contains(StoryboardStitchService.WatermarkCropFilter, StringComparison.Ordinal)) msg += " · ✂️ 워터마크 크롭 105%";
+        else if (!cropped && wantFilter && !r.IsVirtual) msg += " · 마스터 필터 생략(ffmpeg 재인코딩 실패)";
         if (muxed) msg += " · 대본 음성 믹싱(AAC)";
         if (bgmMixed) msg += " · BGM 믹싱(" + StitchBgm.ClampVolume(bgm!.VolumePct).ToString(System.Globalization.CultureInfo.InvariantCulture) + "%)";
         else if (bgmSkip is not null) msg += " · BGM 생략(" + bgmSkip + ")";
         if (burned) msg += " · 📝 자막 번인";
         else if (burnSkip is not null) msg += " · 자막 번인 생략(" + burnSkip + ")";
         if (srt is not null) msg += " · 자막 " + Path.GetFileName(srt);
+        if (synced > 0) msg += " · ⏱ ffprobe 싱크 보정 " + synced.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷";
         return r with { Message = msg, SubtitlePath = srt, AudioMuxed = muxed, BgmMixed = bgmMixed, SubtitlesBurned = burned };
+    }
+
+    /// <summary>컷 실제 재생 시간 측정기(초) — null/0 이하 = 측정 실패.</summary>
+    public delegate Task<double?> FfmpegDurationProber(string ffmpegExe, string videoPath, CancellationToken ct);
+
+    /// <summary>
+    /// ⏱ 컷 길이 측정기. null 이면 기본 실행기일 때만 ffprobe <c>format=duration</c>(주입 실행기 = 측정 생략 · 계획 길이 사용).
+    /// </summary>
+    public FfmpegDurationProber? DurationProber { get; init; }
+
+    /// <summary>계획 길이와 실측이 이 값(초) 이상 다를 때만 보정.</summary>
+    public const double DurationSyncToleranceSec = 0.01;
+
+    /// <summary>
+    /// 실측 길이 반영 — <paramref name="measured"/>[i] 가 유한 양수이고 계획과 <see cref="DurationSyncToleranceSec"/> 이상 다르면 교체.
+    /// 반환 = (보정된 컷 목록, 보정 컷 수). 측정 실패 컷은 계획 길이 유지.
+    /// </summary>
+    public static (IReadOnlyList<StitchCut> Cuts, int Synced) ApplyMeasuredDurations(IReadOnlyList<StitchCut> cuts, IReadOnlyList<double?> measured)
+    {
+        ArgumentNullException.ThrowIfNull(cuts);
+        ArgumentNullException.ThrowIfNull(measured);
+        StitchCut[]? copy = null;
+        var n = 0;
+        for (var i = 0; i < cuts.Count && i < measured.Count; i++)
+        {
+            if (measured[i] is not double d || !(d > 0) || !double.IsFinite(d)) continue;
+            if (Math.Abs(d - cuts[i].DurationSec) < DurationSyncToleranceSec) continue;
+            if (copy is null) { copy = new StitchCut[cuts.Count]; for (var k = 0; k < copy.Length; k++) copy[k] = cuts[k]; }
+            copy[i] = cuts[i] with { DurationSec = d };
+            n++;
+        }
+        return (copy ?? cuts, n);
+    }
+
+    private async Task<(IReadOnlyList<StitchCut>, int)> MeasureCutDurationsAsync(IReadOnlyList<StitchCut> cuts, CancellationToken ct)
+    {
+        var prober = DurationProber ?? (_defaultRunner ? DefaultDurationProbeAsync : null);
+        if (prober is null || cuts.Count == 0) return (cuts, 0);
+        var ffmpeg = SafeResolve();
+        if (ffmpeg is null) return (cuts, 0);
+        var measured = new double?[cuts.Count];
+        for (var i = 0; i < measured.Length; i++)
+        {
+            try { measured[i] = await prober(ffmpeg, cuts[i].VideoPath, ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return (cuts, 0); }
+            catch (Exception ex) { Program.Log("Stitch.DurationProbe", ex); measured[i] = null; }
+        }
+        return ApplyMeasuredDurations(cuts, measured);
+    }
+
+    /// <summary>ffmpeg 옆 ffprobe(없으면 PATH) <c>-show_entries format=duration</c> — 실패는 null.</summary>
+    private static async Task<double?> DefaultDurationProbeAsync(string ffmpeg, string video, CancellationToken ct)
+    {
+        var dir = Path.GetDirectoryName(ffmpeg);
+        var name = OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe";
+        var probe = !string.IsNullOrEmpty(dir) && File.Exists(Path.Combine(dir, name)) ? Path.Combine(dir, name) : name;
+        var pr = await ProcessRunner.RunAsync(probe, ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", video], ProcessCategory.LightweightProbe, ct: ct).ConfigureAwait(false);
+        return pr.Ok && double.TryParse(pr.StdOut.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var d) && d > 0 ? d : null;
     }
 
     /// <summary>
@@ -865,7 +957,43 @@ public sealed class FFmpegVideoStitchService
         finally { TryDelete(tmp); }   // 🧯 실패/취소 시 부분 .sub.mp4 잔존 방지
     }
 
-    /// <summary>이전 실행이 강제 종료돼 합본 옆에 남은 임시본(<c>.mux.mp4</c> · <c>.bgm.mp4</c> · <c>.sub.mp4</c>) 제거 — 다음 실행 파일 잠금·디스크 누수 방지.</summary>
+    /// <summary>워터마크 크롭 임시 산출물 접미사.</summary>
+    public const string CropTempSuffix = ".crop.mp4";
+
+    /// <summary>✂️ 워터마크 크롭 인자 — 영상만 libx264 재인코딩, 오디오 <c>-c:a copy</c>(무음은 <c>0:a?</c> 로 생략).</summary>
+    public static string[] BuildWatermarkCropArgs(string videoPath, string outputPath)
+        => BuildVideoFilterArgs(videoPath, StoryboardStitchService.WatermarkCropFilter, outputPath);
+
+    /// <summary>단일 영상 필터 재인코딩 인자 — 영상만 libx264, 오디오 <c>-c:a copy</c>(무음은 <c>0:a?</c> 로 생략).</summary>
+    public static string[] BuildVideoFilterArgs(string videoPath, string videoFilter, string outputPath) =>
+    [
+        "-y", "-hide_banner", "-loglevel", "error", "-i", videoPath, "-vf", videoFilter,
+        "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+        "-c:a", "copy", "-movflags", "+faststart", outputPath,
+    ];
+
+    private async Task<bool> ApplyVideoFilterAsync(string videoPath, string videoFilter, CancellationToken ct)
+    {
+        var ffmpeg = SafeResolve();
+        if (ffmpeg is null) return false;
+        var tmp = videoPath + CropTempSuffix;
+        try
+        {
+            var ran = await _run(ffmpeg, BuildVideoFilterArgs(Path.GetFullPath(videoPath), videoFilter, tmp), ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested || !ran || !File.Exists(tmp) || new FileInfo(tmp).Length == 0) return false;
+            File.Move(tmp, videoPath, overwrite: true);
+            return true;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return false; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Program.Log("Stitch.WatermarkCrop", ex);
+            return false;
+        }
+        finally { TryDelete(tmp); }   // 🧯 실패/취소 시 부분 .crop.mp4 잔존 방지
+    }
+
+    /// <summary>이전 실행이 강제 종료돼 합본 옆에 남은 임시본(<c>.mux.mp4</c> · <c>.bgm.mp4</c> · <c>.sub.mp4</c> · <c>.crop.mp4</c>) 제거 — 다음 실행 파일 잠금·디스크 누수 방지.</summary>
     public static void SweepStaleIntermediates(string? outputPath)
     {
         if (string.IsNullOrWhiteSpace(outputPath)) return;
@@ -875,6 +1003,7 @@ public sealed class FFmpegVideoStitchService
         TryDelete(full + MuxTempSuffix);
         TryDelete(full + BgmTempSuffix);
         TryDelete(full + SubtitleTempSuffix);
+        TryDelete(full + CropTempSuffix);
     }
 
     /// <summary>합본 총 길이(초) — 컷 길이 합(0 이하 컷은 <see cref="MultiDurationPlanner.ShotSeconds"/>).</summary>

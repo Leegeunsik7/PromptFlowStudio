@@ -144,8 +144,199 @@ public sealed class StoryboardStitchService
         "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", outputPath,
     ];
 
+    /// <summary>
+    /// ✂️ 워터마크 크롭 필터(원본 해상도 유지) — 105% 확대 후 좌상단 기준 원본 크기로 잘라 우측·하단 가장자리 ≈4.8% 제거
+    /// (레퍼런스 이미지 우측 하단 모서리 워터마크 제거). 짝수 정렬.
+    /// </summary>
+    public const string WatermarkCropFilter =
+        "scale=iw*21/20:ih*21/20,crop=trunc(iw*10/21+0.5)*2:trunc(ih*10/21+0.5)*2:0:0,setsar=1";   // 105% → 원본 크기(짝수 반올림 · 832x480/1280x720/세로 검증)
+
+    /// <summary>정규화 폴백용 워터마크 크롭 — 1344x756(105%) 커버 확대 → 좌상단 기준 1280x720 크롭.</summary>
+    public const string WatermarkCropNormalizeFilter =
+        "scale=1344:756:force_original_aspect_ratio=increase,crop=1280:720:0:0,setsar=1";
+
+    /// <summary>✂️ 최종 합본 워터마크 자동 크롭(105% 안전 확대) — DI 등록 인스턴스는 <see cref="WatermarkCropDefault"/>(기본 ON).</summary>
+    public bool WatermarkCrop { get => _watermarkCrop && ReadLive(WatermarkCropLive, true); init => _watermarkCrop = value; }
+    private readonly bool _watermarkCrop;
+
+    /// <summary>🎛️ 워터마크 크롭 라이브 토글(UI · EngineConfigService) — init 값(DI 기본 ON)과 AND(UI OFF 즉시 반영).</summary>
+    public Func<bool>? WatermarkCropLive { get; init; }
+
+    /// <summary>🎛️ 시네마틱 색보정 + 1080p 샤프닝 마스터링 라이브 토글 — <see cref="CinematicGrading"/>·<see cref="Upscale1080"/> init 값과 AND.</summary>
+    public Func<bool>? MasteringLive { get; init; }
+
+    private static bool ReadLive(Func<bool>? live, bool fallback)
+    {
+        if (live is null) return fallback;
+        try { return live(); }
+        catch (Exception ex) { Program.Log("StoryboardStitch.LiveToggle", ex); return fallback; }
+    }
+
+    /// <summary>워터마크 크롭 기본값 — 환경변수 <c>PFS_WATERMARK_CROP</c> 가 0/off/false 면 OFF, 그 외 ON.</summary>
+    public static bool WatermarkCropDefault() => EnvFlagDefaultOn("PFS_WATERMARK_CROP");
+
+    /// <summary>기본 ON 환경 토글 — 값이 0/off/false 면 OFF, 비었거나 그 외 ON.</summary>
+    public static bool EnvFlagDefaultOn(string name)
+    {
+        var v = Environment.GetEnvironmentVariable(name);
+        if (string.IsNullOrWhiteSpace(v)) return true;
+        v = v.Trim();
+        return !(v == "0" || v.Equals("off", StringComparison.OrdinalIgnoreCase) || v.Equals("false", StringComparison.OrdinalIgnoreCase));
+    }
+
+    // ══════════════════════ 🎬 시네마틱 CF 마스터링 ══════════════════════
+    public const int MasterWidth = 1920, MasterHeight = 1080, MasterFps = 24;
+    public const double CrossfadeSec = 0.35, FadeInSec = 0.4, FadeOutSec = 0.6;
+
+    /// <summary>1080p 커버 업스케일(lanczos) — 832x480 등 생성본을 1920x1080 으로(종횡비 차이는 중앙 크롭).</summary>
+    public const string UpscaleFilter = "scale=1920:1080:force_original_aspect_ratio=increase:flags=lanczos,crop=1920:1080";
+
+    /// <summary>미세 선명도(업스케일 뒤 디테일 복원).</summary>
+    public const string SharpenFilter = "unsharp=5:5:0.6:3:3:0.0";
+
+    /// <summary>기업 홍보 CF 색감 — 미세 S-커브(암부 -0.03 · 명부 +0.03) 대비 + 은은한 비네팅.</summary>
+    public const string GradingFilter = "curves=all='0/0 0.25/0.22 0.5/0.5 0.75/0.78 1/1',vignette=angle=PI/6";
+
+    /// <summary>🎨 시네마틱 색보정(기본 ON — DI).</summary>
+    public bool CinematicGrading { get => _cinematicGrading && ReadLive(MasteringLive, true); init => _cinematicGrading = value; }
+    private readonly bool _cinematicGrading;
+
+    /// <summary>🖥️ 1920x1080 lanczos 업스케일 + unsharp(기본 ON — DI).</summary>
+    public bool Upscale1080 { get => _upscale1080 && ReadLive(MasteringLive, true); init => _upscale1080 = value; }
+    private readonly bool _upscale1080;
+
+    /// <summary>🎞️ 컷 사이 0.35초 크로스 디졸브 + 시작 0.4초 페이드 인 · 종료 0.6초 페이드 아웃(기본 ON — DI).</summary>
+    public bool CrossfadeTransitions { get; init; }
+
+    /// <summary>마스터링 경로 사용 여부(색보정 · 업스케일 · 디졸브 중 하나라도 ON).</summary>
+    public bool UsesMaster => CinematicGrading || Upscale1080 || CrossfadeTransitions;
+
+    private static double CutSec(StoryboardStitchCut c) => c.DurationSec > 0 && double.IsFinite(c.DurationSec) ? c.DurationSec : 5d;
+
+    /// <summary>마스터 총 길이 — 컷 길이 합 − 디졸브 겹침((n−1)×0.35s, 디졸브 OFF 면 0).</summary>
+    public double MasterDuration(IReadOnlyList<StoryboardStitchCut> cuts)
+    {
+        double s = 0;
+        for (var i = 0; i < cuts.Count; i++) s += CutSec(cuts[i]);
+        return CrossfadeTransitions && cuts.Count > 1 ? s - (cuts.Count - 1) * CrossfadeSec : s;
+    }
+
+    private static string F(double v) => v.ToString("0.###", CultureInfo.InvariantCulture);
+
+    /// <summary>합본 후 공통 마감 필터(색보정 → 선명도 → 페이드) — 없으면 빈 문자열.</summary>
+    private string BuildFinishChain(double totalSec)
+    {
+        var sb = new StringBuilder(160);
+        if (CinematicGrading) sb.Append(GradingFilter);
+        if (Upscale1080) { if (sb.Length > 0) sb.Append(','); sb.Append(SharpenFilter); }
+        if (CrossfadeTransitions)
+        {
+            if (sb.Length > 0) sb.Append(',');
+            sb.Append("fade=t=in:st=0:d=").Append(F(FadeInSec));
+            sb.Append(",fade=t=out:st=").Append(F(Math.Max(0, totalSec - FadeOutSec))).Append(":d=").Append(F(FadeOutSec));
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// 🎬 마스터 인자 — 컷별 [워터마크 크롭] → 1080p lanczos(또는 1280x720 레터박스) · 24fps CFR · 정확한 길이(tpad 복제 + trim)
+    /// → 0.35초 <c>xfade=transition=fade</c> 체인(또는 하드 concat) → 색보정 · unsharp · 페이드 인/아웃. 영상 전용(<c>-an</c> — Wan 컷은 무음,
+    /// 나레이션 · BGM 은 BGM/자막 합본 경로가 담당).
+    /// </summary>
+    public string[] BuildMasterArgs(IReadOnlyList<StoryboardStitchCut> cuts, string outputPath)
+    {
+        ArgumentNullException.ThrowIfNull(cuts);
+        var inv = CultureInfo.InvariantCulture;
+        var args = new List<string>(16 + cuts.Count * 2) { "-y", "-hide_banner", "-loglevel", "error" };
+        for (var i = 0; i < cuts.Count; i++) { args.Add("-i"); args.Add(Path.GetFullPath(cuts[i].VideoPath)); }
+        var g = new StringBuilder(256 * cuts.Count + 256);
+        var fit = Upscale1080 ? UpscaleFilter : "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2";
+        for (var i = 0; i < cuts.Count; i++)
+        {
+            g.Append('[').Append(i.ToString(inv)).Append(":v]");
+            if (WatermarkCrop) g.Append(WatermarkCropFilter).Append(',');
+            g.Append(fit).Append(",setsar=1,fps=").Append(MasterFps.ToString(inv)).Append(",format=yuv420p,tpad=stop_mode=clone:stop_duration=1,trim=duration=")
+             .Append(F(CutSec(cuts[i]))).Append(",setpts=PTS-STARTPTS[v").Append(i.ToString(inv)).Append("];");
+        }
+        string last;
+        if (cuts.Count == 1) last = "v0";
+        else if (CrossfadeTransitions)
+        {
+            double offset = 0;
+            last = "v0";
+            for (var i = 1; i < cuts.Count; i++)
+            {
+                offset += CutSec(cuts[i - 1]) - CrossfadeSec;
+                var o = "x" + i.ToString(inv);
+                g.Append('[').Append(last).Append("][v").Append(i.ToString(inv)).Append("]xfade=transition=fade:duration=").Append(F(CrossfadeSec))
+                 .Append(":offset=").Append(F(offset)).Append('[').Append(o).Append("];");
+                last = o;
+            }
+        }
+        else
+        {
+            for (var i = 0; i < cuts.Count; i++) g.Append("[v").Append(i.ToString(inv)).Append(']');
+            g.Append("concat=n=").Append(cuts.Count.ToString(inv)).Append(":v=1:a=0[cat];");
+            last = "cat";
+        }
+        var finish = BuildFinishChain(MasterDuration(cuts));
+        g.Append('[').Append(last).Append(']').Append(finish.Length > 0 ? finish : "null").Append(",format=yuv420p[vout]");
+        args.Add("-filter_complex"); args.Add(g.ToString());
+        args.AddRange(new[] { "-map", "[vout]", "-an", "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-r", MasterFps.ToString(inv), "-movflags", "+faststart", outputPath });
+        return args.ToArray();
+    }
+
+    /// <summary>
+    /// BGM/자막 합본 경로(이미 하드 concat 된 단일 영상)용 마스터 필터 — [워터마크 크롭] → [1080p 업스케일] → 색보정 · unsharp · 페이드.
+    /// 전부 OFF 면 null(재인코딩 생략).
+    /// </summary>
+    public string? BuildExtrasVideoFilter(double totalSec)
+    {
+        var sb = new StringBuilder(320);
+        if (WatermarkCrop) sb.Append(WatermarkCropFilter);
+        if (Upscale1080) { if (sb.Length > 0) sb.Append(','); sb.Append(UpscaleFilter).Append(",setsar=1"); }
+        var finish = BuildFinishChain(totalSec > 0 && double.IsFinite(totalSec) ? totalSec : 0);
+        if (finish.Length > 0) { if (sb.Length > 0) sb.Append(','); sb.Append(finish); }
+        return sb.Length == 0 ? null : sb.ToString();
+    }
+
+    private string MasterLabel()
+    {
+        var sb = new StringBuilder(64);
+        if (Upscale1080) sb.Append("1080p");
+        if (CrossfadeTransitions) { if (sb.Length > 0) sb.Append(" · "); sb.Append("디졸브 0.35s"); }
+        if (CinematicGrading) { if (sb.Length > 0) sb.Append(" · "); sb.Append("색보정"); }
+        if (WatermarkCrop) { if (sb.Length > 0) sb.Append(" · "); sb.Append("워터마크 크롭"); }
+        return sb.ToString();
+    }
+
+    /// <summary>원본 해상도 유지 + 워터마크 크롭 재인코딩(스트림 복사 대신 1차 시도).</summary>
+    public static string[] BuildWatermarkCropArgs(string listPath, string outputPath) =>
+    [
+        "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "concat", "-safe", "0", "-i", listPath,
+        "-vf", WatermarkCropFilter,
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", outputPath,
+    ];
+
+    /// <summary>1280x720 정규화 + 워터마크 크롭(해상도 불일치 폴백).</summary>
+    public static string[] BuildWatermarkCropNormalizeArgs(string listPath, string outputPath) =>
+    [
+        "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "concat", "-safe", "0", "-i", listPath,
+        "-vf", WatermarkCropNormalizeFilter,
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", outputPath,
+    ];
+
     /// <summary>컷별 누적 타임스탬프 메타(길이 0 이하는 5초 가정).</summary>
     public static StoryboardStitchMeta BuildMeta(IReadOnlyList<StoryboardStitchCut> cuts, string outputPath, bool normalized, DateTime createdUtc)
+        => BuildMeta(cuts, outputPath, normalized, createdUtc, 0);
+
+    /// <param name="overlapSec">컷 사이 디졸브 겹침(초) — 다음 컷 시작이 그만큼 앞당겨진다.</param>
+    public static StoryboardStitchMeta BuildMeta(IReadOnlyList<StoryboardStitchCut> cuts, string outputPath, bool normalized, DateTime createdUtc, double overlapSec)
     {
         var list = new List<StoryboardStitchMetaCut>(cuts.Count);
         var t = 0d;
@@ -153,7 +344,7 @@ public sealed class StoryboardStitchService
         {
             var d = cuts[i].DurationSec > 0 ? cuts[i].DurationSec : 5d;
             list.Add(new StoryboardStitchMetaCut(i + 1, cuts[i].Prompt?.Trim() ?? "", Math.Round(t, 3), Math.Round(t + d, 3), Path.GetFileName(cuts[i].VideoPath)));
-            t += d;
+            t += i < cuts.Count - 1 ? d - overlapSec : d;
         }
         return new StoryboardStitchMeta(Path.GetFileName(outputPath), createdUtc, Math.Round(t, 3), normalized, list);
     }
@@ -178,14 +369,35 @@ public sealed class StoryboardStitchService
         var list = full + ".concat.txt";
         try
         {
+            // 🎬 시네마틱 마스터(1080p · 디졸브 · 색보정) 우선 — 실패 시 기존 크롭/복사 → 정규화 폴백
+            if (UsesMaster)
+            {
+                var mastered = await SafeRunAsync(ffmpeg, BuildMasterArgs(cuts, temp), ct).ConfigureAwait(false) && IsValidOutput(temp);
+                if (ct.IsCancellationRequested) { TryDelete(temp); return new(false, null, null, false, "취소됨"); }
+                if (mastered)
+                {
+                    File.Move(temp, full, overwrite: true);
+                    if (IsValidOutput(full))
+                    {
+                        var overlap = CrossfadeTransitions && cuts.Count > 1 ? CrossfadeSec : 0;
+                        string? mp = full + MetaExt;
+                        try { File.WriteAllText(mp, JsonSerializer.Serialize(BuildMeta(cuts, full, false, DateTime.UtcNow, overlap), JsonOpts), new UTF8Encoding(false)); }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Program.Log("StoryboardStitch.Meta", ex); mp = null; }
+                        return new(true, full, mp, false, cuts.Count.ToString(CultureInfo.InvariantCulture) + "컷 시네마틱 마스터 합성 완료(" + MasterLabel() + ")");
+                    }
+                }
+                TryDelete(temp);
+                Program.Log("StoryboardStitch.Master", new InvalidOperationException("시네마틱 마스터 실패 → 기본 합본 폴백"));
+            }
             File.WriteAllText(list, BuildConcatList(cuts), new UTF8Encoding(false));
             var normalized = false;
-            var ok = await SafeRunAsync(ffmpeg, BuildCopyArgs(list, temp), ct).ConfigureAwait(false) && IsValidOutput(temp);
+            var crop = WatermarkCrop;
+            var ok = await SafeRunAsync(ffmpeg, crop ? BuildWatermarkCropArgs(list, temp) : BuildCopyArgs(list, temp), ct).ConfigureAwait(false) && IsValidOutput(temp);
             if (!ok && !ct.IsCancellationRequested)
             {
                 TryDelete(temp);
                 normalized = true;
-                ok = await SafeRunAsync(ffmpeg, BuildNormalizeArgs(list, temp), ct).ConfigureAwait(false) && IsValidOutput(temp);
+                ok = await SafeRunAsync(ffmpeg, crop ? BuildWatermarkCropNormalizeArgs(list, temp) : BuildNormalizeArgs(list, temp), ct).ConfigureAwait(false) && IsValidOutput(temp);
             }
             if (ct.IsCancellationRequested) { TryDelete(temp); return new(false, null, null, normalized, "취소됨"); }
             if (!ok) { TryDelete(temp); return new(false, null, null, normalized, "ffmpeg 합성 실패(스트림 복사 · 정규화 재인코딩 모두 실패)."); }
@@ -198,7 +410,7 @@ public sealed class StoryboardStitchService
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Program.Log("StoryboardStitch.Meta", ex); metaPath = null; }
 
             var n = cuts.Count.ToString(CultureInfo.InvariantCulture);
-            return new(true, full, metaPath, normalized, n + "컷 마스터 합성 완료" + (normalized ? "(1280x720 정규화)" : "(스트림 복사)"));
+            return new(true, full, metaPath, normalized, n + "컷 마스터 합성 완료" + (normalized ? "(1280x720 정규화)" : crop ? "" : "(스트림 복사)") + (crop ? "(워터마크 크롭 105%)" : ""));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
