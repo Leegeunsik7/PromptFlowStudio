@@ -214,6 +214,86 @@ public sealed class ProductionDeliveryKitTests : IDisposable
     }
 
     [Fact]
+    public async Task StitchCuts_BrandOutroWithBgm_MixesBgmAfterOutro_OverExtendedDuration()
+    {
+        var c1 = Path.Combine(_dir, "b1.mp4"); File.WriteAllText(c1, "v1");
+        var c2 = Path.Combine(_dir, "b2.mp4"); File.WriteAllText(c2, "v2");
+        var c3 = Path.Combine(_dir, "b3.mp4"); File.WriteAllText(c3, "v3");
+        var bgmFile = Path.Combine(_dir, "bgm.wav"); File.WriteAllBytes(bgmFile, new byte[2048]);
+        var cuts = new[] { new StitchCut(c1, 5, null, "하나"), new StitchCut(c2, 5, null, "둘"), new StitchCut(c3, 5, null, "셋") };
+        var calls = new List<string[]>();
+        var failOutro = false;
+        FFmpegVideoStitchService Make(BrandOutro? o) => new(() => "ffmpeg", (_, a, _) =>
+        {
+            var arr = a.ToArray();
+            calls.Add(arr);
+            var isOutro = arr[^1].EndsWith(FFmpegVideoStitchService.OutroTempSuffix, StringComparison.Ordinal);
+            if (isOutro && failOutro) return Task.FromResult(false);
+            File.WriteAllText(arr[^1], "out");
+            return Task.FromResult(true);
+        }, (_, _, _) => Task.FromResult<StitchProbe?>(new StitchProbe(1920, 1080, false, 30)))
+        { SubtitleFontResolver = () => null, OutroFontResolver = () => null, BrandOutroProvider = () => o };
+
+        var output = Path.Combine(_dir, "bgm_full.mp4");
+        var r = await Make(new BrandOutro(null, "ANG", null)).StitchCutsAsync(cuts, output, null, null, new StitchBgm(bgmFile, 35), burnSubtitles: true, videoFilter: null);
+        Assert.True(r.Ok, r.Message);
+        Assert.True(r.BgmMixed, r.Message);
+        var outroIdx = calls.FindIndex(a => a[^1].EndsWith(FFmpegVideoStitchService.OutroTempSuffix, StringComparison.Ordinal));
+        var bgmIdx = calls.FindIndex(a => a[^1].EndsWith(FFmpegVideoStitchService.BgmTempSuffix, StringComparison.Ordinal));
+        Assert.True(outroIdx >= 0 && bgmIdx > outroIdx, "BGM 은 아웃트로 이후");
+        var bgmArgs = calls[bgmIdx];
+        Assert.Equal("16.5", bgmArgs[Array.IndexOf(bgmArgs, "-t") + 1]);              // 15초 본편 + 1.5초 아웃트로
+        Assert.Contains("afade=t=out:st=15:d=1.5", bgmArgs[Array.IndexOf(bgmArgs, "-filter_complex") + 1], StringComparison.Ordinal);
+        Assert.Contains("BGM 연장", r.Message, StringComparison.Ordinal);
+
+        calls.Clear();
+        failOutro = true;                                                              // 아웃트로 실패 → BGM 은 본편 길이로 정상 믹싱
+        var r2 = await Make(new BrandOutro(null, "ANG", null)).StitchCutsAsync(cuts, output, null, null, new StitchBgm(bgmFile, 35), burnSubtitles: false, videoFilter: null);
+        Assert.True(r2.BgmMixed, r2.Message);
+        var b2 = calls.Find(a => a[^1].EndsWith(FFmpegVideoStitchService.BgmTempSuffix, StringComparison.Ordinal))!;
+        Assert.Equal("15", b2[Array.IndexOf(b2, "-t") + 1]);
+        Assert.Contains("브랜드 아웃트로 생략", r2.Message, StringComparison.Ordinal);
+
+        calls.Clear();                                                                 // 아웃트로 OFF → 기존 순서(BGM 본편 길이)
+        var r3 = await Make(null).StitchCutsAsync(cuts, output, null, null, new StitchBgm(bgmFile, 35), burnSubtitles: false, videoFilter: null);
+        Assert.True(r3.BgmMixed, r3.Message);
+        Assert.DoesNotContain(calls, a => a[^1].EndsWith(FFmpegVideoStitchService.OutroTempSuffix, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void BrandOutro_FindDefaultLogo_WalksUpParents()
+    {
+        var root = Path.Combine(_dir, "repo");
+        var exe = Path.Combine(root, "PromptFlowStudio", "bin", "Release", "net8.0-windows");
+        Directory.CreateDirectory(exe);
+        Assert.Null(BrandOutro.FindDefaultLogo(exe));
+        Assert.Null(BrandOutro.FindDefaultLogo(null));
+        File.WriteAllText(Path.Combine(root, "logo_main.png"), "p");
+        File.WriteAllText(Path.Combine(root, "logo.png"), "p");
+        File.WriteAllText(Path.Combine(root, "logo.txt"), "x");
+        Assert.Equal(Path.Combine(root, "logo.png"), BrandOutro.FindDefaultLogo(exe));     // 서수 정렬 첫 파일
+        File.WriteAllText(Path.Combine(exe, "logo_exe.png"), "p");
+        Assert.Equal(Path.Combine(exe, "logo_exe.png"), BrandOutro.FindDefaultLogo(exe)); // 실행 폴더 우선
+        Assert.Null(BrandOutro.FindDefaultLogo(exe, _ => throw new UnauthorizedAccessException()));
+    }
+
+    [Fact]
+    public void DefaultCorporateTemplate_ThreeCuts_Captions_CinematicBgm_RoundTrips()
+    {
+        var t = StoryboardPresetService.DefaultCorporateTemplate();
+        Assert.Equal(3, t.Cuts.Count);
+        Assert.All(t.Cuts, c => { Assert.False(string.IsNullOrWhiteSpace(c.Prompt)); Assert.False(string.IsNullOrWhiteSpace(c.Caption)); Assert.DoesNotContain('\n', c.Caption!); Assert.Equal(5, c.DurationSec); });
+        Assert.True(t.AutoSubtitles);
+        Assert.NotNull(BuiltInBgmLibraryService.Find(t.BgmChoice!));
+        Assert.True(StoryboardPresetService.TryDeserialize(StoryboardPresetService.Serialize(t), out var back, out var err), err);
+        Assert.Equal(3, back!.Cuts.Count);
+        Assert.False(StoryboardPresetService.HasSavedPresets(_dir));
+        Assert.False(StoryboardPresetService.HasSavedPresets(null));
+        Assert.NotNull(StoryboardPresetService.Save(_dir, t, DateTime.Now));
+        Assert.True(StoryboardPresetService.HasSavedPresets(_dir));
+    }
+
+    [Fact]
     public void EngineConfig_BrandOutro_DefaultOff_PersistsAndRestores()
     {
         var cfg = new EngineConfigService(new ConfigurationBuilder().Build());
@@ -307,6 +387,12 @@ public sealed class ProductionDeliveryKitTests : IDisposable
         Assert.Contains("📁 결과 폴더 열기", sb, StringComparison.Ordinal);
         Assert.Contains("FolderLink.Reveal(path)", sb, StringComparison.Ordinal);
         Assert.Contains("EngineCfg.BrandOutro is not null", sb, StringComparison.Ordinal);
+        // 🎬 재합성 = 일반 제작과 동일 단일 마스터링 경로(워터마크 크롭 · 시네마틱 색보정 · 자막 백드롭 번인 · BGM · 아웃트로)
+        Assert.Contains("Vm.BuildStitchBgm(), burn,", sb, StringComparison.Ordinal);
+        Assert.Contains("SbStitch.BuildExtrasVideoFilter(", sb, StringComparison.Ordinal);
+        Assert.Contains("data-sb-preset-default=\"1\"", sb, StringComparison.Ordinal);
+        Assert.Contains("StoryboardPresetService.HasSavedPresets(dir)", sb, StringComparison.Ordinal);
+        Assert.Contains("TryAutoFillOutroLogo()", File.ReadAllText(Path.Combine(root, "PromptFlowStudio", "Blazor", "Components", "Common", "EngineSettingsPanel.razor")), StringComparison.Ordinal);
         var panel = File.ReadAllText(Path.Combine(root, "PromptFlowStudio", "Blazor", "Components", "Common", "EngineSettingsPanel.razor"));
         Assert.Contains("EngineConfigService.ToggleBrandOutro", panel, StringComparison.Ordinal);
         Assert.Contains("Engines.SetBrandOutroContent(", panel, StringComparison.Ordinal);

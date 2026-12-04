@@ -31,6 +31,37 @@ public sealed record BrandOutro(string? LogoPath, string? Company, string? Sloga
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { return false; }
     }
 
+    /// <summary>로고 자동 탐색 상위 폴더 단계 수 — 실행 폴더(bin\Release\net8.0-windows) → 프로젝트 → 레포 루트까지.</summary>
+    public const int LogoSearchLevels = 5;
+
+    /// <summary>
+    /// 🔎 로고 자동 탐색 — <paramref name="startDir"/> 부터 상위 <see cref="LogoSearchLevels"/>단계까지 <c>logo*.png</c> 첫 파일(이름 서수 정렬).
+    /// 없거나 접근 불가면 null(예외 미전파).
+    /// </summary>
+    public static string? FindDefaultLogo(string? startDir, Func<string, IEnumerable<string>>? enumerate = null)
+    {
+        if (string.IsNullOrWhiteSpace(startDir)) return null;
+        enumerate ??= static d => Directory.Exists(d) ? Directory.EnumerateFiles(d, "logo*.png", SearchOption.TopDirectoryOnly) : [];
+        DirectoryInfo? dir;
+        try { dir = new DirectoryInfo(startDir); }
+        catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException) { return null; }
+        for (var level = 0; dir is not null && level <= LogoSearchLevels; level++, dir = dir.Parent)
+        {
+            try
+            {
+                string? best = null;
+                foreach (var f in enumerate(dir.FullName))
+                {
+                    if (!f.EndsWith(".png", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (best is null || string.CompareOrdinal(Path.GetFileName(f), Path.GetFileName(best)) < 0) best = f;
+                }
+                if (best is not null) return best;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException) { }
+        }
+        return null;
+    }
+
     /// <summary>문구 정리 — 개행·제어문자 제거 · 최대 <see cref="MaxTextLength"/>자 · 공백뿐이면 null.</summary>
     public static string? CleanText(string? text)
     {

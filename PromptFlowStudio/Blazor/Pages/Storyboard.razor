@@ -427,7 +427,8 @@
         @* 💾 3컷 프로젝트 구성 저장/불러오기 — 컷 이미지 경로 · 프롬프트 · 1줄 자막 · 컷 길이 · BGM 선택 · 자동 자막(JSON) *@
         <div class="sb-actions" data-sb-preset="1">
             <button class="sb-tbtn" data-sb-preset-save="1" @onclick="SavePreset" disabled="@(Vm.Cuts.Count == 0)" title="현재 컷 구성(이미지 경로·프롬프트·자막·BGM)을 JSON 으로 저장하고 탐색기에서 보여줍니다">💾 구성 저장</button>
-            <button class="sb-tbtn" data-sb-preset-load="1" @onclick="LoadPresetAsync" disabled="@(QsInFlight || _stitching || _autoStitching)" title="저장한 구성(.pfspreset.json)을 불러와 컷·자막·BGM 을 그대로 복원">📂 구성 불러오기</button>
+            <button class="sb-tbtn" data-sb-preset-load="1" @onclick="LoadPresetAsync" disabled="@(QsInFlight || _stitching || _autoStitching)" title="저장한 구성(.pfspreset.json)을 불러와 컷·자막·BGM 을 그대로 복원 — 저장 파일이 없으면 기업 CF 기본 템플릿">📂 구성 불러오기</button>
+            <button class="sb-tbtn" data-sb-preset-default="1" @onclick="LoadDefaultTemplateAsync" disabled="@(QsInFlight || _stitching || _autoStitching)" title="기업 CF 기본 템플릿(3컷 구도 · 1줄 자막 · 시네마틱 BGM)으로 즉시 채움">🏢 기본 템플릿</button>
         </div>
         @if (Vm.Cuts.Count == 0)
         {
@@ -3725,11 +3726,28 @@
         {
             if (SbServices.GetService(typeof(IFilePickerService)) is not IFilePickerService picker) { ShowToast("이 환경에서는 파일 선택을 지원하지 않습니다."); return; }
             var dir = PresetDirectory;
+            if (!PromptFlowStudio.Services.Storyboard.StoryboardPresetService.HasSavedPresets(dir))
+            { await LoadDefaultTemplateAsync(); return; }   // 🏢 저장 파일 없음 → 기본 기업 CF 템플릿 즉시 채움
             var file = picker.PickFile("구성 불러오기", "PromptFlow 구성 (*.pfspreset.json)|*.pfspreset.json|JSON (*.json)|*.json", Directory.Exists(dir) ? dir : null);
             if (string.IsNullOrEmpty(file)) return;
             if (!PromptFlowStudio.Services.Storyboard.StoryboardPresetService.TryLoad(file, out var preset, out var err) || preset is null)
             { ShowToast("❌ 구성 불러오기 실패 — " + err); return; }
+            await ApplyPresetAsync(preset, "📂 구성 불러오기");
+        }
+        catch (Exception ex) { Program.Log("Storyboard.LoadPreset", ex); ShowToast("❌ 구성 불러오기 실패"); }
+    }
 
+    /// <summary>🏢 기본 기업 CF 템플릿(3컷 구도 · 1줄 자막 · 시네마틱 BGM) 즉시 채움.</summary>
+    private async Task LoadDefaultTemplateAsync()
+    {
+        if (QsInFlight || _stitching || _autoStitching) return;
+        try { await ApplyPresetAsync(PromptFlowStudio.Services.Storyboard.StoryboardPresetService.DefaultCorporateTemplate(), "🏢 기업 CF 기본 템플릿"); }
+        catch (Exception ex) { Program.Log("Storyboard.DefaultTemplate", ex); ShowToast("❌ 기본 템플릿 적용 실패"); }
+    }
+
+    private async Task ApplyPresetAsync(PromptFlowStudio.Services.Storyboard.StoryboardPreset preset, string label)
+    {
+        {
             Vm.Cuts.Clear();
             var missingImages = 0;
             foreach (var pc in preset.Cuts)
@@ -3758,10 +3776,9 @@
             }
             if (Vm.StitchBgmPath is not null) Vm.StitchBgmVolumePct = preset.BgmVolumePct;
 
-            ShowToast("📂 구성 불러오기 — " + preset.Cuts.Count.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷"
+            ShowToast(label + " — " + preset.Cuts.Count.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷"
                       + (missingImages > 0 ? " · ⚠ 이미지 " + missingImages.ToString(System.Globalization.CultureInfo.InvariantCulture) + "개 없음(텍스트 컷)" : ""));
         }
-        catch (Exception ex) { Program.Log("Storyboard.LoadPreset", ex); ShowToast("❌ 구성 불러오기 실패"); }
     }
 
     private void PlayMaster()

@@ -27,6 +27,36 @@ public static class StoryboardPresetService
     public const string PresetFolderName = "presets";
     public const string Kind = "PromptFlowStudio.StoryboardPreset";
 
+    /// <summary>🏢 기본 기업 CF 템플릿 BGM — 내장 시네마틱 앰비언트.</summary>
+    public const string DefaultTemplateBgmId = "blue_hour_ambient";
+    public const int DefaultTemplateBgmVolumePct = 35;
+
+    /// <summary>
+    /// 🏢 기본 기업 CF 템플릿 — 저장 파일이 없어도 즉시 채우는 3컷 구도(와이드 전경 → 디테일 → 히어로 클로징) · 컷당 1줄 자막 · 시네마틱 BGM · 자동 자막 ON.
+    /// </summary>
+    public static StoryboardPreset DefaultCorporateTemplate(string? title = null)
+        => new(string.IsNullOrWhiteSpace(title) ? "기업 홍보 CF" : title,
+            new StoryboardPresetCut[]
+            {
+                new(null, "Cinematic aerial wide shot of a modern corporate headquarters at blue hour, glass facade reflecting city lights, slow dolly-in, premium commercial look", "기술로 내일을 설계합니다", 5),
+                new(null, "Close-up of engineers collaborating over a glowing product prototype in a clean high-tech lab, shallow depth of field, soft key light, smooth orbit", "현장에서 검증된 혁신", 5),
+                new(null, "Hero shot of the flagship product on a reflective pedestal, volumetric light sweep, confident slow push-in, brand commercial finale", "함께 만드는 더 나은 미래", 5),
+            },
+            DefaultTemplateBgmId, null, DefaultTemplateBgmVolumePct, AutoSubtitles: true);
+
+    /// <summary>디렉터리에 저장된 구성 파일(.pfspreset.json)이 하나라도 있으면 true(접근 불가 = false).</summary>
+    public static bool HasSavedPresets(string? directory)
+    {
+        if (string.IsNullOrWhiteSpace(directory)) return false;
+        try
+        {
+            if (!Directory.Exists(directory)) return false;
+            using var e = Directory.EnumerateFiles(directory, "*" + FileExtension, SearchOption.TopDirectoryOnly).GetEnumerator();
+            return e.MoveNext();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { return false; }
+    }
+
     private static readonly JsonSerializerOptions WriteOpts = new() { WriteIndented = true, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
     public static string Serialize(StoryboardPreset preset)

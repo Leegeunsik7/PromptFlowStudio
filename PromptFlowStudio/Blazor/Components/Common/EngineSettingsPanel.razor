@@ -243,6 +243,21 @@
     {
         var on = e.Value is bool b ? b : string.Equals(e.Value?.ToString(), "true", StringComparison.OrdinalIgnoreCase);
         Engines.SetLocalRenderToggle(key, on);
+        if (on && key == EngineConfigService.ToggleBrandOutro && string.IsNullOrWhiteSpace(_outroLogo))
+            TryAutoFillOutroLogo();
+    }
+
+    /// <summary>🔎 아웃트로 ON + 로고 비어 있음 → 실행 폴더·상위 프로젝트 폴더의 logo*.png 자동 채움.</summary>
+    private void TryAutoFillOutroLogo()
+    {
+        try
+        {
+            if (PromptFlowStudio.Services.Render.BrandOutro.FindDefaultLogo(AppContext.BaseDirectory) is not { } logo) return;
+            _outroLogo = logo;
+            Engines.SetBrandOutroContent(logo, null, null);
+            ShowToast("🔎 로고 자동 탐색 — " + Path.GetFileName(logo));
+        }
+        catch (Exception ex) { Program.Log("EngineSettings.OutroLogoAuto", ex); }
     }
 
     private void BrowseLaunch()

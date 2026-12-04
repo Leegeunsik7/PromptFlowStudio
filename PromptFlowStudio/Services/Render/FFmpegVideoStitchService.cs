@@ -742,12 +742,14 @@ public sealed partial class FFmpegVideoStitchService
             muxed = await MuxNarrationAsync(r.OutputPath, cuts, tts, ct).ConfigureAwait(false);
         if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
 
+        // 🏁 아웃트로 ON + BGM → BGM 은 아웃트로 덧붙임 '이후' 본편+1.5초 전체에 믹싱(아웃트로 끝까지 이어지고 마지막 1.5초 afade=t=out).
+        var outro = !r.IsVirtual && r.OutputPath is not null ? SafeBrandOutro() : null;
         var bgmMixed = false;
         string? bgmSkip = null;
         if (bgm is not null && !r.IsVirtual && r.OutputPath is not null)
         {
             bgmSkip = StitchBgm.Validate(bgm.Path);
-            if (bgmSkip is null)
+            if (bgmSkip is null && outro is null)
             {
                 bgmMixed = await MixBgmAsync(r.OutputPath, bgm, TotalDurationOf(cuts), muxed, ct).ConfigureAwait(false);
                 if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
@@ -775,6 +777,21 @@ public sealed partial class FFmpegVideoStitchService
                 if (!burned) burnSkip = "ffmpeg 자막 번인 실패";
             }
         }
+        // 🏁 선택형 브랜드 엔딩 아웃트로(1.5초 다크 네이비 카드) — 자막 번인 '이후' 마지막 컷 뒤에 덧붙임. 실패는 원본 유지.
+        var appended = false;
+        if (outro is not null && r.OutputPath is not null)
+        {
+            appended = await AppendBrandOutroAsync(r.OutputPath, outro, muxed, ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
+            if (bgm is not null && bgmSkip is null)
+            {
+                var total = TotalDurationOf(cuts) + (appended ? BrandOutro.DurationSec : 0);
+                bgmMixed = await MixBgmAsync(r.OutputPath, bgm, total, muxed, ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
+                if (!bgmMixed) bgmSkip = "ffmpeg BGM 믹싱 실패";
+            }
+        }
+
         var msg = r.Message;
         if (cropped) msg += videoFilter!.Contains("scale=1920:1080", StringComparison.Ordinal) ? " · 🎬 시네마틱 마스터(1080p)" : "";
         if (cropped && videoFilter!.Contains(StoryboardStitchService.WatermarkCropFilter, StringComparison.Ordinal)) msg += " · ✂️ 워터마크 크롭 105%";
@@ -787,14 +804,7 @@ public sealed partial class FFmpegVideoStitchService
         if (srt is not null) msg += " · 자막 " + Path.GetFileName(srt);
         if (synced > 0) msg += " · ⏱ ffprobe 싱크 보정 " + synced.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷";
 
-        // 🏁 선택형 브랜드 엔딩 아웃트로(1.5초 다크 네이비 카드) — 자막 번인 '이후' 마지막 컷 뒤에 덧붙임. 실패는 원본 유지.
-        var outro = SafeBrandOutro();
-        if (outro is not null && !r.IsVirtual && r.OutputPath is not null)
-        {
-            var appended = await AppendBrandOutroAsync(r.OutputPath, outro, muxed || bgmMixed, ct).ConfigureAwait(false);
-            if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
-            msg += appended ? " · 🏁 브랜드 아웃트로 1.5초" : " · 브랜드 아웃트로 생략(ffmpeg 합성 실패)";
-        }
+        if (outro is not null) msg += appended ? (bgmMixed ? " · 🏁 브랜드 아웃트로 1.5초(BGM 연장·페이드아웃)" : " · 🏁 브랜드 아웃트로 1.5초") : " · 브랜드 아웃트로 생략(ffmpeg 합성 실패)";
         return r with { Message = msg, SubtitlePath = srt, AudioMuxed = muxed, BgmMixed = bgmMixed, SubtitlesBurned = burned };
     }
 
