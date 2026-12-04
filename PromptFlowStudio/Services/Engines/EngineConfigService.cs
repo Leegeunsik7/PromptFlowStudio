@@ -34,6 +34,24 @@ public static class EngineKeys
     public const string FoleyAudio = "FoleyAudio";   // 생성형 폴리(텍스트→효과음) CLI — 미설정 시 내장 Sfx 라이브러리로 폴백
 }
 
+/// <summary>로컬 비디오 CLI 품질 모드 — <c>comfy_wan_cli.py --quality</c> 값.</summary>
+public static class LocalVideoQuality
+{
+    /// <summary>기업 홍보 고품질: 20-step UniPC · CFG 5 · 4-step LoRA 미사용 · 흔들림 억제 네거티브 · deflicker.</summary>
+    public const string High = "high";
+    /// <summary>빠른 초안: FastWan 4-step LoRA(CFG 1).</summary>
+    public const string Fast = "fast";
+
+    /// <summary>"fast"/"draft"/"4step" → fast, 그 외(빈 값 포함) → high.</summary>
+    public static string Normalize(string? mode)
+    {
+        var m = mode?.Trim();
+        return string.Equals(m, Fast, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(m, "draft", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(m, "4step", StringComparison.OrdinalIgnoreCase) ? Fast : High;
+    }
+}
+
 /// <summary>
 /// [PromptFlowStudio] AI 엔진 동적 설정 저장소 — 관리자 UI 에서 편집한 각 엔진의 Exe 경로/Args 를 재시작 없이 적용(외부 NuGet 0).
 ///   ▸ 권위 저장소: <c>%LocalAppData%\PromptFlowStudio\engines.json</c>(항상 쓰기 가능 · 앱 업데이트에도 보존) — 구조보존 <see cref="JsonNode"/>.
@@ -92,6 +110,7 @@ public sealed class EngineConfigService
     private readonly string _appsettingsPath;  // best-effort 미러: 앱 폴더 appsettings.json
     private volatile IReadOnlyDictionary<string, EngineState> _s;
     private volatile string _videoEngine = "Wan";   // 선택된 비디오 생성 엔진 키(기본 Wan · engines.json 의 "VideoEngine")
+    private volatile string _localQuality = LocalVideoQuality.High;   // 로컬 CLI 품질(engines.json 의 "LocalVideoQuality")
 
     public event Action? OnChange;
     public string FilePath => _path;
@@ -103,6 +122,7 @@ public sealed class EngineConfigService
         _appsettingsPath = Path.Combine(AppContext.BaseDirectory, "appsettings.json");
         _s = LoadInitial(cfg);
         _videoEngine = LoadVideoEngine(cfg);
+        _localQuality = LoadLocalQuality(cfg);
     }
 
     /// <summary>선택된 비디오 생성 엔진 키(기본 "Wan").</summary>
@@ -129,6 +149,46 @@ public sealed class EngineConfigService
             catch (Exception ex) { Program.Log("EngineConfig.SetVideoEngine", ex); }
         }
         OnChange?.Invoke();
+    }
+
+    /// <summary>로컬 비디오 CLI 품질 모드(<see cref="LocalVideoQuality.High"/> 기본 · <see cref="LocalVideoQuality.Fast"/>) — CLI 에 <c>--quality</c> 로 전달.</summary>
+    public string LocalVideoQualityMode => _localQuality;
+
+    /// <summary>로컬 비디오 CLI 품질 모드 변경·영속(engines.json 최상위 "LocalVideoQuality"). OnChange 방송.</summary>
+    public void SetLocalVideoQuality(string? mode)
+    {
+        var q = LocalVideoQuality.Normalize(mode);
+        lock (_gate)
+        {
+            _localQuality = q;
+            try
+            {
+                var root = ReadRoot(_path);
+                root["LocalVideoQuality"] = q;
+                var dir = Path.GetDirectoryName(_path);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                var tmp = _path + ".tmp";
+                File.WriteAllText(tmp, root.ToJsonString(JsonOpts), new UTF8Encoding(false));
+                File.Copy(tmp, _path, overwrite: true);
+                try { File.Delete(tmp); } catch { /* 무시 */ }
+            }
+            catch (Exception ex) { Program.Log("EngineConfig.SetLocalVideoQuality", ex); }
+        }
+        OnChange?.Invoke();
+    }
+
+    private string LoadLocalQuality(IConfiguration cfg)
+    {
+        try
+        {
+            if (File.Exists(_path))
+            {
+                var v = (JsonNode.Parse(File.ReadAllText(_path)) as JsonObject)?["LocalVideoQuality"];
+                if (v is JsonValue jv && jv.TryGetValue<string>(out var s) && !string.IsNullOrWhiteSpace(s)) return LocalVideoQuality.Normalize(s);
+            }
+        }
+        catch (Exception ex) { Program.Log("EngineConfig.LoadLocalQuality", ex); }
+        return LocalVideoQuality.Normalize(cfg["Engines:LocalVideoQuality"]);
     }
 
     private string LoadVideoEngine(IConfiguration cfg)

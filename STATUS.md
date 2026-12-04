@@ -1,16 +1,19 @@
-# STATUS (2026-12-04) — 로컬 CLI 하트비트 · 1200초 상한 · ComfyUI 대기열 정리
+# STATUS (2026-12-04) — 로컬 Wan 2.2 품질 모드(기업 홍보 고품질 / 빠른 초안)
 ## 증상
-- 1컷(5초) 로컬 CLI(`comfy_wan_cli.py`) 제작이 600초에 `컷 #1 응답 없음` — 이전 취소분이 ComfyUI 대기열에 남아 새 컷이 뒤에서 대기 + CLI 가 진행률을 내보내지 않음
+- 4-step FastWan LoRA(CFG 1.0) 렌더가 프레임 간 흔들림/깜빡임 · 네거티브 프롬프트 무시 · 추상 T2V 단어(crane 등) 오해석
 ## 변경
-- `StoryboardQuickStart.LocalCliCutWaitSeconds = 1200`(`MaxLocalCutWaitSeconds` 동일) · 클라우드 240초 유지
-- `ComfyUiVideoEngine`: stdout `PROGRESS: NN%` 파싱(`TryParseProgressLine`, 할당 0) → 실제 진행률 · 10초 하트비트 10→90%
-- `VideoEngineRenderExecutionEngine.InterruptAndClearComfyQueueAsync` — 취소/정체 중단 시 `/interrupt` → `/queue {"clear":true}`(각각 격리 · best-effort · 비차단), 프로세스 트리 킬은 기존 `ProcessRunner` 유지
-- `D:\Project\PromptFlowStudioTools\comfy_wan_cli.py`(레포 밖): `PROGRESS: NN%` flush 출력(대기 5 · 실행 10 → 95 · 완료 100), 제출 전 `pfs/` 고아 항목 삭제/중단(`--keep-stale` · `PFS_COMFY_CLEAR_STALE=0` 해제, `--clear-pending` 전체), SIGINT/TERM/BREAK 시 자기 프롬프트 취소
+- `comfy_wan_cli.py`(레포 밖): `--quality high|fast`(기본 high · `PFS_WAN_QUALITY` · `cf`=high 별칭)
+  - high: LoRA 미사용 · 20-step UniPC · CFG 5.0 · shift 8.0(T2V)/5.0(I2V 구조 고정) · 흔들림 억제 네거티브 상시 병합 · 안정 촬영 힌트 · 타임아웃 1800초
+  - high 후처리: ffmpeg `deflicker=mode=am:size=5` + libx264 crf 16 yuv420p(`--smooth auto|on|off` · 실패 시 원본 유지)
+  - fast: 기존 4-step LoRA(CFG 1.0) · VHS 출력 crf 19→16 · `PROGRESS: NN%` 단조 유지(스무딩 91→98→100)
+- `LocalVideoQuality`(High/Fast/Normalize) · `EngineConfigService.LocalVideoQualityMode`/`SetLocalVideoQuality`(engines.json "LocalVideoQuality")
+- `ComfyUiVideoEngine.BuildQualityTemplate`: comfy_wan_cli 템플릿에만 `--quality {quality}` 자동 추가(명시 템플릿·타 CLI 불변)
+- AI 엔진 설정 패널: 「🎞️ 로컬 렌더 품질」 선택(기업 홍보 고품질 20-step · 흔들림 억제 / 빠른 초안 4-step)
+- 1200초 컷 정체 상한 · 10초 하트비트 그대로
 ## 테스트
-- `LocalCli_StallBudget_Is1200Seconds_CloudStays240` · `LocalCli_TryParseProgressLine_*`(7) · `LocalCli_CancelCleanup_InterruptsThenClearsComfyQueue`(2)
-- 직렬 3컷 하트비트 테스트를 컷당 1500초(>1200)로 강화 · 기존 600초 단정 → 1200초
-- `comfy_wan_cli.py` py_compile + 스텁 서버 스모크(진행률 단조 · 사용자 항목 보존 · 고아 삭제/중단) OK
+- `LocalCli_QualityFlag_IsAppendedAndSubstitutedForWanWrapper`(7) · `..._RespectsExplicitTemplate_AndSkipsForeignCli` · `LocalCli_QualityMode_DefaultsHigh_AndPersists`
+- py_compile OK · 스텁 그래프 검증(high 20/5.0/uni_pc/LoRA 없음/I2V shift 5.0 · fast 4/1.0/euler/LoRA) · deflicker 실 ffmpeg OK
 ## 검증
-- Release `-warnaserror` 0W/0E(Desktop · Tests → `bin\Release`) · 대상 xUnit 95/95 PASS · 전체 2043/2043 PASS(18분 20초)
+- Release `-warnaserror` 0W/0E(앱 실행 중 잠금 → Desktop `bin\VerifyRelease`, Tests `bin\Verify`) · 대상 37/37 · Pluto/Parity+품질 550/550 PASS
 ## 불변식
 - Pluto 미변경 · DI 신규 등록 없음(MainForm/MauiProgram 무변경)

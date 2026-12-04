@@ -485,6 +485,69 @@ public sealed class StoryboardRenderPipelineE2eTests : IDisposable
         Assert.Equal(expected, p);
     }
 
+    private static readonly string[] WanTemplate =
+    {
+        "-s", @"D:\Project\PromptFlowStudioTools\comfy_wan_cli.py", "--prompt", "{prompt}", "--size", "{size}",
+        "--output", "{out}", "--seed", "{seed}", "--negative", "{negative}",
+    };
+
+    [Theory]
+    [InlineData("high", "high")]
+    [InlineData("fast", "fast")]
+    [InlineData("FAST", "fast")]
+    [InlineData("draft", "fast")]
+    [InlineData("", "high")]
+    [InlineData(null, "high")]
+    [InlineData("bogus", "high")]
+    public void LocalCli_QualityFlag_IsAppendedAndSubstitutedForWanWrapper(string? mode, string expected)
+    {
+        var tpl = ComfyUiVideoEngine.BuildQualityTemplate(WanTemplate, @"D:\AI\ComfyUI_windows_portable\python_embeded\python.exe");
+        Assert.Equal(WanTemplate.Length + 2, tpl.Count);
+        Assert.Equal("--quality", tpl[^2]);
+        var args = ProcessRunner.Substitute(tpl, new Dictionary<string, string>
+        {
+            ["prompt"] = "office", ["size"] = "1280*720", ["out"] = "o.mp4", ["quality"] = LocalVideoQuality.Normalize(mode),
+        });
+        Assert.Equal("--quality", args[^2]);
+        Assert.Equal(expected, args[^1]);
+        Assert.Single(args, a => a == "--quality");
+    }
+
+    [Fact]
+    public void LocalCli_QualityFlag_RespectsExplicitTemplate_AndSkipsForeignCli()
+    {
+        var explicitTpl = new List<string>(WanTemplate) { "--quality", "fast" };
+        Assert.Same(explicitTpl, ComfyUiVideoEngine.BuildQualityTemplate(explicitTpl, "python.exe"));   // 사용자가 고정한 값 유지
+        var placeholder = new List<string>(WanTemplate) { "--quality={quality}" };
+        Assert.Same(placeholder, ComfyUiVideoEngine.BuildQualityTemplate(placeholder, "python.exe"));
+        var foreign = new[] { "wan_cli.py", "--prompt", "{prompt}", "--output", "{out}" };
+        Assert.Same(foreign, ComfyUiVideoEngine.BuildQualityTemplate(foreign, "python.exe"));          // 모르는 CLI 에 플래그 주입 금지
+        var batWrapper = new[] { "--prompt", "{prompt}", "--output", "{out}" };
+        var viaBat = ComfyUiVideoEngine.BuildQualityTemplate(batWrapper, @"D:\Tools\run_comfy_wan_cli.bat");
+        Assert.Equal("{quality}", viaBat[^1]);                                                             // Exe 가 래퍼 .bat 이어도 인식
+        // I2V 결선과 합성해도 --image/--quality 가 각각 한 번씩
+        var both = ComfyUiVideoEngine.BuildQualityTemplate(ComfyUiVideoEngine.BuildI2vTemplate(WanTemplate, "ref.png"), "python.exe");
+        Assert.Single(both, a => a == "--image");
+        Assert.Single(both, a => a == "--quality");
+    }
+
+    [Fact]
+    public void LocalCli_QualityMode_DefaultsHigh_AndPersists()
+    {
+        var cfg = new EngineConfigService(new ConfigurationBuilder().Build());
+        var before = cfg.LocalVideoQualityMode;
+        try
+        {
+            cfg.SetLocalVideoQuality("fast");
+            Assert.Equal(LocalVideoQuality.Fast, cfg.LocalVideoQualityMode);
+            Assert.Equal(LocalVideoQuality.Fast, new EngineConfigService(new ConfigurationBuilder().Build()).LocalVideoQualityMode);
+            cfg.SetLocalVideoQuality(null);
+            Assert.Equal(LocalVideoQuality.High, new EngineConfigService(new ConfigurationBuilder().Build()).LocalVideoQualityMode);
+        }
+        finally { cfg.SetLocalVideoQuality(before); }
+        Assert.Equal(LocalVideoQuality.High, LocalVideoQuality.Normalize(new ConfigurationBuilder().Build()["Engines:LocalVideoQuality"]));
+    }
+
     private sealed class RecordingHandler(bool failFirst) : HttpMessageHandler
     {
         public readonly List<(string Url, string Body)> Calls = new();

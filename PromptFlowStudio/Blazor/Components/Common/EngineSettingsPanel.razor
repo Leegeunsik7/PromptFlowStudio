@@ -36,6 +36,16 @@
         <span class="es-ve-hint">기본은 Alibaba Wan 2.1. 로컬 CLI 엔진은 아래 [로컬 비디오 CLI] 경로 지정 후 선택하세요.</span>
     </div>
 
+    @* 로컬 Wan 2.2 CLI 품질 모드(--quality) *@
+    <div class="es-videoeng">
+        <span class="es-ve-lbl">🎞️ 로컬 렌더 품질</span>
+        <select class="es-ve-sel es-q-sel" value="@Engines.LocalVideoQualityMode" @onchange="OnLocalQualityChange">
+            <option value="@LocalVideoQuality.High">기업 홍보 고품질 (20-step · 흔들림 억제)</option>
+            <option value="@LocalVideoQuality.Fast">빠른 초안 (4-step)</option>
+        </select>
+        <span class="es-ve-hint">로컬 Wan 2.2 CLI(comfy_wan_cli)에 <code>--quality</code> 로 전달. 고품질은 컷당 약 6~9분(RTX 5050), 초안은 약 2~4분.</span>
+    </div>
+
     <div class="es-grid">
         @foreach (var row in _rows)
         {
@@ -164,6 +174,9 @@
 
     private void OnVideoEngineChange(ChangeEventArgs e)
         => Engines.SetVideoEngine(e.Value?.ToString() ?? "Wan");
+
+    private void OnLocalQualityChange(ChangeEventArgs e)
+        => Engines.SetLocalVideoQuality(e.Value?.ToString());
 
     private void Load() => _rows = EngineConfigService.Descriptors.Select(d => new Row
     {

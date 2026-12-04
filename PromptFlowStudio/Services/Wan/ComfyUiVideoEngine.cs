@@ -30,6 +30,8 @@ public sealed class ComfyUiVideoEngine(EngineConfigService engines) : IVideoGene
     public const long MaxImageBytes = 32L * 1024 * 1024;
     private const int DownloadAttempts = 3;
     private const string ImageVar = "{image}";
+    private const string QualityVar = "{quality}";
+    private const string WanCliMarker = "comfy_wan_cli";
 
     // 다운로드 전용(요청 타임아웃 30s · 지수 백오프 재시도는 PrepareI2vImageAsync 가 담당).
     private static readonly HttpClient s_http = new() { Timeout = TimeSpan.FromSeconds(30) };
@@ -67,7 +69,7 @@ public sealed class ComfyUiVideoEngine(EngineConfigService engines) : IVideoGene
             progress?.Report(new(WanTaskStatus.Running,
                 imagePath is not null ? "로컬 엔진 생성 중(I2V)…" : wantsI2v ? "⚠️ 참조 이미지 확보 실패 → 로컬 T2V 생성 중…" : "로컬 엔진 생성 중…", 20, 0, sw.Elapsed, null));
 
-            var template = BuildI2vTemplate(engines.Args(EngineKeys.VideoCli), imagePath);
+            var template = BuildQualityTemplate(BuildI2vTemplate(engines.Args(EngineKeys.VideoCli), imagePath), engines.Exe(EngineKeys.VideoCli));
             var vars = new Dictionary<string, string>
             {
                 ["prompt"] = prompt,
@@ -87,6 +89,7 @@ public sealed class ComfyUiVideoEngine(EngineConfigService engines) : IVideoGene
             if (!string.IsNullOrWhiteSpace(request.NegativePrompt)) vars["negative"] = request.NegativePrompt!.Trim();
             if (imagePath is not null) vars["image"] = imagePath;
             vars["mode"] = imagePath is not null ? "i2v" : "t2v";
+            vars["quality"] = LocalVideoQuality.Normalize(engines.LocalVideoQualityMode);
             var args = ProcessRunner.Substitute(template, vars);
 
             // 📈 CLI stdout 「PROGRESS: NN%」 → 실제 진행률(하트비트 겸) · 예외 격리
@@ -212,6 +215,28 @@ public sealed class ComfyUiVideoEngine(EngineConfigService engines) : IVideoGene
         }
         TryDelete(path);
         return (null, false);
+    }
+
+    /// <summary>
+    /// 품질 모드 결선 — Wan 래퍼(<c>comfy_wan_cli</c>)가 Exe/Args 에 보이고 템플릿에 <c>{quality}</c>·<c>--quality</c> 가 없으면
+    /// <c>--quality {quality}</c> 를 덧붙인다. 다른 CLI(모르는 플래그로 실패할 수 있음)와 사용자가 직접 지정한 템플릿은 그대로 둔다.
+    /// </summary>
+    public static IReadOnlyList<string> BuildQualityTemplate(IReadOnlyList<string> template, string? exe)
+    {
+        bool isWan = exe is not null && exe.Contains(WanCliMarker, StringComparison.OrdinalIgnoreCase);
+        for (int i = 0; i < template.Count; i++)
+        {
+            var t = template[i];
+            if (t.Contains(QualityVar, StringComparison.Ordinal) || string.Equals(t, "--quality", StringComparison.Ordinal)
+                || t.StartsWith("--quality=", StringComparison.Ordinal)) return template;
+            if (t.Contains(WanCliMarker, StringComparison.OrdinalIgnoreCase)) isWan = true;
+        }
+        if (!isWan) return template;
+        var withQuality = new List<string>(template.Count + 2);
+        withQuality.AddRange(template);
+        withQuality.Add("--quality");
+        withQuality.Add(QualityVar);
+        return withQuality;
     }
 
     /// <summary>
