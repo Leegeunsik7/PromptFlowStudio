@@ -328,6 +328,36 @@ public sealed class StoryboardRenderPipelineE2eTests : IDisposable
         Assert.Equal(CutWaitOutcome.AllDone, guard.Evaluate(cuts, g, t0.AddSeconds(700), queuePaused: false).Outcome);
     }
 
+    [Theory]
+    [InlineData("Wan", false, 240)]
+    [InlineData("Wan", true, 240)]
+    [InlineData("ComfyUI", false, 600)]
+    [InlineData("comfyui", true, 600)]
+    [InlineData("Router", false, 240)]
+    [InlineData("Router", true, 600)]
+    [InlineData(null, true, 240)]
+    public void CutWaitSecondsFor_LocalGpuEngine_AllowsSixHundredSecondsPerCut(string? key, bool localCli, int expected)
+    {
+        Assert.Equal(expected, StoryboardQuickStart.CutWaitSecondsFor(key, localCli));
+        var guard = new CutWaitGuard(StoryboardQuickStart.CutWaitSecondsFor(key, localCli));
+        Assert.Equal(expected, guard.MaxWaitSeconds);
+    }
+
+    [Fact]
+    public void CutWaitGuard_LocalGpuBudget_DoesNotStallAt240Seconds()
+    {
+        const string g = "grp-local-gpu";
+        var cuts = new[] { Cut(g, 1, BatchJobStatus.Processing, pct: 20) };   // 로컬 CLI 는 생성 중 진행률이 20%에 머문다
+        var guard = new CutWaitGuard(StoryboardQuickStart.MaxLocalCutWaitSeconds);
+        var t0 = DateTimeOffset.UtcNow;
+        Assert.Equal(CutWaitOutcome.Waiting, guard.Evaluate(cuts, g, t0, queuePaused: false).Outcome);
+        Assert.Equal(CutWaitOutcome.Waiting, guard.Evaluate(cuts, g, t0.AddSeconds(241), queuePaused: false).Outcome);
+        Assert.Equal(CutWaitOutcome.Waiting, guard.Evaluate(cuts, g, t0.AddSeconds(599), queuePaused: false).Outcome);
+        var v = guard.Evaluate(cuts, g, t0.AddSeconds(601), queuePaused: false);
+        Assert.Equal(CutWaitOutcome.Stalled, v.Outcome);
+        Assert.StartsWith("컷 #1 응답 없음: 600초", v.Reason, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task CancelJobGroup_AfterCutFailure_CancelsSiblingsAndKeepsCompletedCutMp4()
     {

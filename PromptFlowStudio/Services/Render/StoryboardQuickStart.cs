@@ -381,6 +381,24 @@ public static class StoryboardQuickStart
     /// <summary>컷 그룹 상태 변화 없음 허용 상한(초) — 초과 시 정체로 판정해 대기 중단.</summary>
     public const int MaxCutWaitSeconds = 240;
 
+    /// <summary>로컬 GPU(ComfyUI · Wan 2.2 TI2V-5B) 컷 정체 상한(초) — 8GB 노트북 GPU 는 컷당 수 분이 걸리므로 240초에 끊지 않는다.</summary>
+    public const int MaxLocalCutWaitSeconds = 600;
+
+    /// <summary>
+    /// 활성 비디오 엔진별 정체 상한 — 로컬 CLI(ComfyUI) 직접 선택이거나, 멀티 엔진 루터(Router)인데 로컬 CLI 가 구성돼 있으면 600초, 그 외(클라우드) 240초.
+    /// </summary>
+    public static int CutWaitSecondsFor(string? videoEngineKey, bool localCliConfigured)
+    {
+        if (string.Equals(videoEngineKey, RenderEngineKind.ComfyUi, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(videoEngineKey, "LocalCli", StringComparison.OrdinalIgnoreCase))
+            return MaxLocalCutWaitSeconds;
+        if (localCliConfigured
+            && (string.Equals(videoEngineKey, "Router", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(videoEngineKey, "MultiEngine", StringComparison.OrdinalIgnoreCase)))
+            return MaxLocalCutWaitSeconds;
+        return MaxCutWaitSeconds;
+    }
+
     /// <summary>무료 할당량 소진 안내 — Wan(DashScope) 403 AllocationQuota.FreeTierOnly.</summary>
     public const string QuotaExhaustedHint = "무료 할당량 소진(AllocationQuota) — 잔여 무료 모델(사진 첨부 I2V)만 사용하거나 스튜디오 설정에서 로컬 GPU로 전환하세요";
 
