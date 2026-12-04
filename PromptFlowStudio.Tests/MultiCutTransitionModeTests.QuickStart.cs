@@ -159,7 +159,7 @@ public partial class MultiCutTransitionModeTests
         Assert.Contains("✅ 15초 영상 완성!", sb, StringComparison.Ordinal);
         Assert.Contains("▶ 바로 재생", sb, StringComparison.Ordinal);
         Assert.Contains("🖼️ 로그인 배경으로 적용", sb, StringComparison.Ordinal);
-        Assert.Contains("📂 폴더 열기", sb, StringComparison.Ordinal);
+        Assert.Contains("📁 결과 폴더 열기", sb, StringComparison.Ordinal);
         Assert.Contains("TryStitchWithExtrasAsync(group, _autoStitchCts.Token)", sb, StringComparison.Ordinal);
         Assert.Contains("settings?tab=loginbg&bg=", sb.Replace("SettingsRoute + \"?tab=loginbg&bg=\"", "settings?tab=loginbg&bg=", StringComparison.Ordinal), StringComparison.Ordinal);
     }

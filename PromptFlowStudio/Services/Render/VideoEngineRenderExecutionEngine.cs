@@ -293,9 +293,19 @@ public sealed class VideoEngineRenderExecutionEngine : IRenderExecutionEngine, I
                && string.Equals(PromptFlowStudio.Services.Configuration.AppSettingsManager.NormalizeMode(mode), RenderEngineKind.Cloud, StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>☕ 렌더 중 Windows 절전/화면 끄기 방지(<see cref="RenderWakeLockService"/>) — null 이면 미적용(테스트·모바일 기본).</summary>
+    public RenderWakeLockService? WakeLock { get; init; }
+
     public async Task<RenderExecutionResult> ExecuteAsync(BatchRenderJob job, IProgress<int> progress, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(job);
+        // ☕ 단일 컷·3컷 배치 모두 — 실행 중 절전 진입 차단, 완료·취소·예외 시 using 해제(동시 컷은 참조 카운트)
+        using var wake = WakeLock?.Acquire();
+        return await ExecuteCoreAsync(job, progress, ct).ConfigureAwait(false);
+    }
+
+    private async Task<RenderExecutionResult> ExecuteCoreAsync(BatchRenderJob job, IProgress<int> progress, CancellationToken ct)
+    {
         await EnsureFastProbeAsync(ct).ConfigureAwait(false);   // ⚡ 첫 클릭 400ms 프로브 → 오프라인이면 즉시 Cloud
         var engine = ResolveForJob(job, out var autoCloud);
         var kind = KindOf(engine);

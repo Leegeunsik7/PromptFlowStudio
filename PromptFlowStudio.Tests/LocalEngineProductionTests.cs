@@ -51,7 +51,8 @@ public sealed class LocalEngineProductionTests : IDisposable
         Assert.Equal(ComfyLaunchOutcome.Launched, await wd.EnsureRunningAsync(bat, CancellationToken.None));
         Assert.Equal(bat, launchedPath);
         Assert.Equal(1, wd.LaunchCount);
-        Assert.Equal(ComfyUiLaunchWatchdog.DefaultWait, new ComfyUiLaunchWatchdog().MaxWait);   // 기본 45초
+        Assert.Equal(ComfyUiLaunchWatchdog.DefaultWait, new ComfyUiLaunchWatchdog().MaxWait);   // 기본 90초
+        Assert.True(ComfyUiLaunchWatchdog.DefaultWait >= TimeSpan.FromMilliseconds(90_000));
     }
 
     [Fact]

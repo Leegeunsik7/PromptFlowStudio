@@ -72,7 +72,7 @@ public sealed class ComfyUiVideoEngine(EngineConfigService engines) : IVideoGene
 
             var cfgExe = engines.Exe(EngineKeys.VideoCli);
             var rawArgs = engines.Args(EngineKeys.VideoCli);
-            // 🚀 ComfyUI 자동 기동 워치독: /system_stats 무응답 → 배치 최소화 실행 + 최대 45초 폴링(실패해도 CLI 자체 기동 폴백)
+            // 🚀 ComfyUI 자동 기동 워치독: /system_stats 무응답 → 배치 최소화 실행 + 최대 90초 폴링(실패해도 CLI 자체 기동 폴백)
             if (engines.ComfyAutoLaunchEnabled && IsComfyBacked(rawArgs, cfgExe))
             {
                 var launch = await Watchdog.EnsureRunningAsync(engines.ComfyUiLaunchScriptPath, ct).ConfigureAwait(false);

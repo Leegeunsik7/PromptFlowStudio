@@ -200,11 +200,43 @@ public sealed class EngineConfigService
 
     // ══════════════════════ 🎛️ 로컬 렌더 토글(환경변수 없이 UI 제어 · engines.json "LocalRender") ══════════════════════
     public const string ToggleWatermarkCrop = "WatermarkCrop", ToggleCinematicMastering = "CinematicMastering",
-                        ToggleAutoQcRerender = "AutoQcRerender", ToggleComfyAutoLaunch = "ComfyAutoLaunch";
+                        ToggleAutoQcRerender = "AutoQcRerender", ToggleComfyAutoLaunch = "ComfyAutoLaunch",
+                        ToggleBrandOutro = "EnableBrandOutro";
     private const string LocalRenderKey = "LocalRender", LaunchScriptKey = "ComfyUiLaunchScriptPath";
+    public const string BrandOutroLogoKey = "BrandOutroLogoPath", BrandOutroCompanyKey = "BrandOutroCompany", BrandOutroSloganKey = "BrandOutroSlogan";
 
-    private volatile bool _wmCrop = true, _mastering = true, _autoQc = true, _comfyAutoLaunch = true;
+    private volatile bool _wmCrop = true, _mastering = true, _autoQc = true, _comfyAutoLaunch = true, _brandOutro;
     private volatile string _comfyLaunchScript = "";
+    private volatile string _outroLogo = "", _outroCompany = "", _outroSlogan = "";
+
+    /// <summary>🏁 브랜드 엔딩 아웃트로(1.5초 다크 네이비 카드) — 기본 OFF.</summary>
+    public bool BrandOutroEnabled { get { EnsureLocalRender(); return _brandOutro; } }
+    public string BrandOutroLogoPath { get { EnsureLocalRender(); return _outroLogo; } }
+    public string BrandOutroCompany { get { EnsureLocalRender(); return _outroCompany; } }
+    public string BrandOutroSlogan { get { EnsureLocalRender(); return _outroSlogan; } }
+
+    /// <summary>실효 아웃트로 — OFF 이거나 로고/문구가 모두 없으면 null(합본 시 생략).</summary>
+    public PromptFlowStudio.Services.Render.BrandOutro? BrandOutro
+    {
+        get
+        {
+            if (!BrandOutroEnabled) return null;
+            var o = new PromptFlowStudio.Services.Render.BrandOutro(_outroLogo.Length == 0 ? null : _outroLogo,
+                                                                   _outroCompany.Length == 0 ? null : _outroCompany,
+                                                                   _outroSlogan.Length == 0 ? null : _outroSlogan);
+            return o.IsUsable(File.Exists) ? o : null;
+        }
+    }
+
+    /// <summary>🏁 아웃트로 로고 경로 · 기업명 · 슬로건 지정·영속(null = 변경 없음). OnChange 방송.</summary>
+    public void SetBrandOutroContent(string? logoPath, string? company, string? slogan)
+    {
+        EnsureLocalRender();
+        if (logoPath is not null) { _outroLogo = logoPath.Trim().Trim('"'); PersistLocalRender(BrandOutroLogoKey, JsonValue.Create(_outroLogo)); }
+        if (company is not null) { _outroCompany = PromptFlowStudio.Services.Render.BrandOutro.CleanText(company) ?? ""; PersistLocalRender(BrandOutroCompanyKey, JsonValue.Create(_outroCompany)); }
+        if (slogan is not null) { _outroSlogan = PromptFlowStudio.Services.Render.BrandOutro.CleanText(slogan) ?? ""; PersistLocalRender(BrandOutroSloganKey, JsonValue.Create(_outroSlogan)); }
+        OnChange?.Invoke();
+    }
     private bool _localRenderLoaded;
 
     /// <summary>✂️ 우측 하단 워터마크 자동 크롭(105% 확대) — 기본 ON.</summary>
@@ -267,6 +299,7 @@ public sealed class EngineConfigService
             case ToggleCinematicMastering: _mastering = value; break;
             case ToggleAutoQcRerender: _autoQc = value; break;
             case ToggleComfyAutoLaunch: _comfyAutoLaunch = value; break;
+            case ToggleBrandOutro: _brandOutro = value; break;
             default: return false;
         }
         PersistLocalRender(key, JsonValue.Create(value));
@@ -321,6 +354,10 @@ public sealed class EngineConfigService
                     _autoQc = Bool(lr, ToggleAutoQcRerender, true);
                     _comfyAutoLaunch = Bool(lr, ToggleComfyAutoLaunch, true);
                     _comfyLaunchScript = (Str(lr, LaunchScriptKey) ?? "").Trim();
+                    _brandOutro = Bool(lr, ToggleBrandOutro, false);
+                    _outroLogo = (Str(lr, BrandOutroLogoKey) ?? "").Trim();
+                    _outroCompany = PromptFlowStudio.Services.Render.BrandOutro.CleanText(Str(lr, BrandOutroCompanyKey)) ?? "";
+                    _outroSlogan = PromptFlowStudio.Services.Render.BrandOutro.CleanText(Str(lr, BrandOutroSloganKey)) ?? "";
                 }
             }
             catch (Exception ex) { Program.Log("EngineConfig.LoadLocalRender", ex); }

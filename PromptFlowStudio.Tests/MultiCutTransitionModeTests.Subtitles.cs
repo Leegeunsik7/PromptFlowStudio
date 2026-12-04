@@ -83,7 +83,9 @@ public partial class MultiCutTransitionModeTests
         var vf = args[Array.IndexOf(args, "-vf") + 1];
         Assert.StartsWith(@"subtitles=filename='C\:/out/deck_full.srt':charenc=UTF-8:fontsdir='C\:/Windows/Fonts':force_style='FontName=Malgun Gothic,", vf);
         Assert.Contains("BorderStyle=3", vf);                 // 박스
-        Assert.Contains("BackColour=&H80000000", vf);         // 반투명 검정
+        Assert.Contains("BackColour=&H73000000", vf);         // 반투명 다크 백드롭(시네마틱 가독성 표준)
+        Assert.Contains("Outline=6", vf);                     // 박스 여백
+        Assert.Contains("MarginV=68", vf);                    // 하단 안전 여백
         Assert.Contains("PrimaryColour=&H00FFFFFF", vf);      // 흰 글씨
         Assert.Contains("Alignment=2", vf);                   // 하단 중앙
         Assert.EndsWith("'", vf);

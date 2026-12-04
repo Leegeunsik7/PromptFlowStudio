@@ -61,6 +61,22 @@
             <button class="es-browse" @onclick="BrowseLaunch" title="실행 배치 찾기">📁 찾기</button>
             <button class="es-browse" @onclick="SaveLaunch" title="실행 배치 경로 저장">💾</button>
         </div>
+        @* 🏁 선택형 브랜드 엔딩 아웃트로(1.5초 다크 네이비 카드 · 기본 OFF) *@
+        <div class="es-lr-grid" data-brand-outro-panel="1">
+            <label class="es-lr-chk"><input type="checkbox" data-lr-toggle="@(EngineConfigService.ToggleBrandOutro)" checked="@Engines.BrandOutroEnabled" @onchange="e => OnToggle(EngineConfigService.ToggleBrandOutro, e)" /> 🏁 브랜드 엔딩 아웃트로 1.5초 (마지막 컷 뒤 로고 + 기업명/슬로건)</label>
+        </div>
+        @if (Engines.BrandOutroEnabled)
+        {
+            <div class="es-pathrow es-lr-path">
+                <input class="es-in mono" @bind="_outroLogo" spellcheck="false" placeholder="로고 이미지(.png/.jpg) — 비우면 문구만" title="아웃트로 중앙 로고 이미지" />
+                <button class="es-browse" @onclick="BrowseOutroLogo" title="로고 이미지 찾기">📁 찾기</button>
+            </div>
+            <div class="es-pathrow es-lr-path">
+                <input class="es-in" @bind="_outroCompany" maxlength="60" placeholder="기업명 (예: ANG TECH)" title="아웃트로 하단 기업명" />
+                <input class="es-in" @bind="_outroSlogan" maxlength="60" placeholder="슬로건 (선택)" title="아웃트로 하단 슬로건" />
+                <button class="es-browse" data-brand-outro-save="1" @onclick="SaveOutro" title="아웃트로 로고·문구 저장">💾</button>
+            </div>
+        }
         <div class="es-testrow">
             <button class="es-test" data-local-diag="1" @onclick="RunDiag" disabled="@_diagRunning">@(_diagRunning ? "진단 중…" : "⚡ 로컬 엔진 사전 진단")</button>
             @if (_diag is { } d)
@@ -194,6 +210,9 @@
     {
         Engines.OnChange += OnEngChange;
         _launchScript = Engines.ComfyUiLaunchScriptPathSetting;
+        _outroLogo = Engines.BrandOutroLogoPath;
+        _outroCompany = Engines.BrandOutroCompany;
+        _outroSlogan = Engines.BrandOutroSlogan;
         Load();
     }
 
@@ -236,6 +255,21 @@
     {
         Engines.SetComfyUiLaunchScriptPath(_launchScript);
         ShowToast(string.IsNullOrWhiteSpace(_launchScript) ? "🔎 ComfyUI 실행 배치: 자동 탐색" : "💾 ComfyUI 실행 배치 저장됨");
+    }
+
+    // ── 🏁 브랜드 아웃트로 ──
+    private string _outroLogo = "", _outroCompany = "", _outroSlogan = "";
+
+    private void BrowseOutroLogo()
+    {
+        var p = Picker.PickFile("아웃트로 로고 이미지 선택", "이미지 (*.png;*.jpg;*.jpeg;*.webp)|*.png;*.jpg;*.jpeg;*.webp|모든 파일 (*.*)|*.*");
+        if (!string.IsNullOrEmpty(p)) { _outroLogo = p; SaveOutro(); }
+    }
+
+    private void SaveOutro()
+    {
+        Engines.SetBrandOutroContent(_outroLogo, _outroCompany, _outroSlogan);
+        ShowToast(Engines.BrandOutro is null ? "⚠ 아웃트로: 로고 파일 또는 문구를 지정해야 합성됩니다" : "💾 브랜드 아웃트로 저장됨");
     }
 
     private async Task RunDiag()

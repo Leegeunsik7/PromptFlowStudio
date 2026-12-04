@@ -110,7 +110,7 @@ public delegate Task<RenderFrameSamples?> RenderFrameSampler(string ffmpegExe, s
 ///   ▸ 번인: <see cref="CommercialBrandService.BuildOverlayArgs"/> 필터(로고 overlay 세이프존 + drawtext 디스클레이머) — 실패/부재 시 원본 유지.
 ///   ▸ 취소는 <see cref="ProcessRunner"/> 가 프로세스 트리 종료.
 /// </summary>
-public sealed class FFmpegVideoStitchService
+public sealed partial class FFmpegVideoStitchService
 {
     /// <summary>렌더 작업 메타 — 합본 그룹 키(스토리보드 일괄 전송 · 숏폼 세션 단위).</summary>
     public const string MetaGroup = "stitch.group";
@@ -786,6 +786,15 @@ public sealed class FFmpegVideoStitchService
         else if (burnSkip is not null) msg += " · 자막 번인 생략(" + burnSkip + ")";
         if (srt is not null) msg += " · 자막 " + Path.GetFileName(srt);
         if (synced > 0) msg += " · ⏱ ffprobe 싱크 보정 " + synced.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷";
+
+        // 🏁 선택형 브랜드 엔딩 아웃트로(1.5초 다크 네이비 카드) — 자막 번인 '이후' 마지막 컷 뒤에 덧붙임. 실패는 원본 유지.
+        var outro = SafeBrandOutro();
+        if (outro is not null && !r.IsVirtual && r.OutputPath is not null)
+        {
+            var appended = await AppendBrandOutroAsync(r.OutputPath, outro, muxed || bgmMixed, ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
+            msg += appended ? " · 🏁 브랜드 아웃트로 1.5초" : " · 브랜드 아웃트로 생략(ffmpeg 합성 실패)";
+        }
         return r with { Message = msg, SubtitlePath = srt, AudioMuxed = muxed, BgmMixed = bgmMixed, SubtitlesBurned = burned };
     }
 
@@ -872,11 +881,13 @@ public sealed class FFmpegVideoStitchService
     public const string DefaultSubtitleFont = "Malgun Gothic";
 
     /// <summary>
-    /// libass <c>force_style</c> — 하단 중앙(<c>Alignment=2</c>) · 흰 글씨 · 반투명 검은 박스(<c>BorderStyle=3</c>, 알파 0x80).
+    /// libass <c>force_style</c> — 시네마틱 가독성 표준: 하단 중앙(<c>Alignment=2</c>) · 흰 글씨 · 반투명 다크 백드롭
+    /// (<c>BorderStyle=3</c> 박스 · <c>BackColour=&amp;H73000000</c> ≈ 55% 불투명 · <c>Outline=6</c> 박스 여백) · <c>MarginV=68</c>(하단 UI/크롭 안전 여백).
+    /// 밝은 배경(하늘·흰 벽)에서도 자막 대비 확보.
     /// </summary>
     public static string BuildSubtitleForceStyle(string fontFamily)
-        => "FontName=" + SanitizeStyleValue(fontFamily) + ",FontSize=16,Bold=0,PrimaryColour=&H00FFFFFF,OutlineColour=&H80000000,BackColour=&H80000000,"
-         + "BorderStyle=3,Outline=1,Shadow=0,Alignment=2,MarginV=24,WrapStyle=0";
+        => "FontName=" + SanitizeStyleValue(fontFamily) + ",FontSize=16,Bold=0,PrimaryColour=&H00FFFFFF,OutlineColour=&H73000000,BackColour=&H73000000,"
+         + "BorderStyle=3,Outline=6,Shadow=0,Alignment=2,MarginV=68,WrapStyle=0";
 
     // 스타일 값에는 ASS 구분자(, : ' \ =)가 들어가면 안 됨.
     private static string SanitizeStyleValue(string v)
@@ -1004,6 +1015,7 @@ public sealed class FFmpegVideoStitchService
         TryDelete(full + BgmTempSuffix);
         TryDelete(full + SubtitleTempSuffix);
         TryDelete(full + CropTempSuffix);
+        TryDelete(full + OutroTempSuffix);
     }
 
     /// <summary>합본 총 길이(초) — 컷 길이 합(0 이하 컷은 <see cref="MultiDurationPlanner.ShotSeconds"/>).</summary>

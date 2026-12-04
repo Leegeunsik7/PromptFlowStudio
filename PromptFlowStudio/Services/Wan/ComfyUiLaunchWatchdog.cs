@@ -27,13 +27,13 @@ public enum ComfyLaunchOutcome
 /// <summary>
 /// [PromptFlowStudio] 🚀 ComfyUI 자동 기동 워치독 — 렌더 직전 <c>GET /system_stats</c> 가 응답하지 않으면 설정된 배치 파일
 /// (<c>run_nvidia_gpu.bat</c> 등)을 최소화 창(<c>UseShellExecute=true</c>, <c>WindowStyle=Minimized</c>)으로 실행하고,
-/// 최대 <see cref="DefaultWait"/>(45초) 동안 지수 증가 간격으로 API 응답을 폴링한다.
+/// 최대 <see cref="DefaultWait"/>(90초) 동안 지수 증가 간격으로 API 응답을 폴링한다.
 ///   ▸ 동시 컷이 겹쳐도 기동은 1회(게이트 직렬화 + 최근 기동 후 재실행 억제).
 ///   ▸ 모든 실패는 격리 — 반환값으로만 보고(렌더는 CLI 자체 기동 폴백으로 계속 진행 가능).
 /// </summary>
 public sealed class ComfyUiLaunchWatchdog
 {
-    public static readonly TimeSpan DefaultWait = TimeSpan.FromSeconds(45);
+    public static readonly TimeSpan DefaultWait = TimeSpan.FromSeconds(90);   // 콜드 스타트(모델 로드) 대비 최소 90초
     public static readonly TimeSpan DefaultProbeTimeout = TimeSpan.FromSeconds(2);
 
     private static readonly HttpClient s_http = new() { Timeout = DefaultProbeTimeout };
@@ -108,7 +108,7 @@ public sealed class ComfyUiLaunchWatchdog
         ComfyLaunchOutcome.Launched => "🚀 ComfyUI 자동 시작 완료",
         ComfyLaunchOutcome.NoScript => "ComfyUI 실행 배치 미발견 — CLI 자체 기동으로 진행",
         ComfyLaunchOutcome.LaunchFailed => "⚠️ ComfyUI 배치 실행 실패 — CLI 자체 기동으로 진행",
-        ComfyLaunchOutcome.Timeout => "⚠️ ComfyUI 45초 내 응답 없음 — CLI 자체 기동으로 진행",
+        ComfyLaunchOutcome.Timeout => "⚠️ ComfyUI 90초 내 응답 없음 — CLI 자체 기동으로 진행",
         _ => "취소됨",
     };
 
