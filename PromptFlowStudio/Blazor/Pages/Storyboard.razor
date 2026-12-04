@@ -3986,7 +3986,7 @@
         if (_liveTimer is not null) return;
         _liveCts = new CancellationTokenSource();
         _liveTimer = new PeriodicTimer(PromptFlowStudio.Services.Render.StoryboardQuickStart.LivePollInterval);
-        // ⛔ 제작마다 정체 시계 새로 시작 — 로컬 GPU(ComfyUI) 엔진이면 컷당 600초, 클라우드는 240초
+        // ⛔ 제작마다 정체 시계 새로 시작 — 로컬 GPU(ComfyUI) 엔진이면 컷당 1200초(하트비트 기준), 클라우드는 240초
         _cutWaitGuard = new PromptFlowStudio.Services.Render.CutWaitGuard(
             PromptFlowStudio.Services.Render.StoryboardQuickStart.CutWaitSecondsFor(
                 EngineCfg.VideoEngineKey, EngineCfg.Resolve(PromptFlowStudio.Services.Engines.EngineKeys.VideoCli) is not null));

@@ -1,16 +1,16 @@
-# STATUS (2026-12-04) — 로컬 CLI(ComfyUI) 스토리보드 컷 직렬화 + 프로세스 하트비트
+# STATUS (2026-12-04) — 로컬 CLI 하트비트 · 1200초 상한 · ComfyUI 대기열 정리
 ## 증상
-- 로컬 CLI(`comfy_wan_cli.py`) 3컷 제작: 컷 #1 완료(~205초) 후 컷 #2 `600초 동안 진행 변화 없음` — 렌더 모드가 Cloud 면 3컷 동시 투입 · CLI 는 생성 중 진행률 20% 고정
+- 1컷(5초) 로컬 CLI(`comfy_wan_cli.py`) 제작이 600초에 `컷 #1 응답 없음` — 이전 취소분이 ComfyUI 대기열에 남아 새 컷이 뒤에서 대기 + CLI 가 진행률을 내보내지 않음
 ## 변경
-- `StoryboardQuickStart.IsLocalVideoEngine(key, localCliConfigured)` — ComfyUI/LocalCli 또는 Router/MultiEngine+로컬 CLI; `CutWaitSecondsFor` 가 재사용
-- `RenderQueueService.ConcurrencyFor(renderMode, localVideoEngine)` — 로컬 CLI 면 동시 1(컷 직렬); `MainForm` 공급자 결선(Resolve 는 Router 계열만)
-- `BatchRenderJob.Heartbeat` — `JobProgress.Report` 가 처리 중이면 진행률 불변이어도 증가
-- `EvaluateCutGroup` 서명에 처리 중 컷의 Heartbeat 만 반영(대기 컷은 시계 무관)
-- `ComfyUiVideoEngine.HeartbeatWhileRunningAsync` — CLI 프로세스 생존 중 10초마다 Running 보고(20→95%)
+- `StoryboardQuickStart.LocalCliCutWaitSeconds = 1200`(`MaxLocalCutWaitSeconds` 동일) · 클라우드 240초 유지
+- `ComfyUiVideoEngine`: stdout `PROGRESS: NN%` 파싱(`TryParseProgressLine`, 할당 0) → 실제 진행률 · 10초 하트비트 10→90%
+- `VideoEngineRenderExecutionEngine.InterruptAndClearComfyQueueAsync` — 취소/정체 중단 시 `/interrupt` → `/queue {"clear":true}`(각각 격리 · best-effort · 비차단), 프로세스 트리 킬은 기존 `ProcessRunner` 유지
+- `D:\Project\PromptFlowStudioTools\comfy_wan_cli.py`(레포 밖): `PROGRESS: NN%` flush 출력(대기 5 · 실행 10 → 95 · 완료 100), 제출 전 `pfs/` 고아 항목 삭제/중단(`--keep-stale` · `PFS_COMFY_CLEAR_STALE=0` 해제, `--clear-pending` 전체), SIGINT/TERM/BREAK 시 자기 프롬프트 취소
 ## 테스트
-- `LocalCli_ThreeCuts_RunSequentially_AndHeartbeatsKeepStallGuardFromTrippingQueuedCuts` · `LocalCli_HeartbeatWhileRunning_ReportsUntilProcessExits_ThenStops`
+- `LocalCli_StallBudget_Is1200Seconds_CloudStays240` · `LocalCli_TryParseProgressLine_*`(7) · `LocalCli_CancelCleanup_InterruptsThenClearsComfyQueue`(2)
+- 직렬 3컷 하트비트 테스트를 컷당 1500초(>1200)로 강화 · 기존 600초 단정 → 1200초
+- `comfy_wan_cli.py` py_compile + 스텁 서버 스모크(진행률 단조 · 사용자 항목 보존 · 고아 삭제/중단) OK
 ## 검증
-- Release `-warnaserror` 0W/0E(Desktop · Tests → `bin/VerifyRelease`, 앱 실행 중 bin\Release 잠김)
-- 대상 xUnit 85/85 PASS · 전체 2032/2033(18분) — 실패 1건 `LiveCommerce_SalesPitch_And_Compliance_Check` 프레임 예산(중앙 틱 22.9ms, 앱 동시 실행 부하) · 단독 재실행 2/2 PASS · 변경 무관
+- Release `-warnaserror` 0W/0E(Desktop · Tests → `bin\Release`) · 대상 xUnit 95/95 PASS · 전체 2043/2043 PASS(18분 20초)
 ## 불변식
-- Pluto 파일/허브 미변경 · DI 신규 등록 없음(모바일은 ConcurrencyProvider 미설정 = 직렬)
+- Pluto 미변경 · DI 신규 등록 없음(MainForm/MauiProgram 무변경)

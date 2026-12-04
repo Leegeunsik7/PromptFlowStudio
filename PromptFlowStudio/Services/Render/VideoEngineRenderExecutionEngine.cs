@@ -574,10 +574,34 @@ public sealed class VideoEngineRenderExecutionEngine : IRenderExecutionEngine, I
         if (!string.Equals(kind, RenderEngineKind.ComfyUi, StringComparison.Ordinal)) return;
         var baseUrl = ComfyBaseUrl?.Invoke() is { Length: > 0 } cfg ? cfg.TrimEnd('/')
             : Environment.GetEnvironmentVariable("PFS_COMFY_URL") is { Length: > 0 } u ? u.TrimEnd('/') : "http://127.0.0.1:8188";
+        await InterruptAndClearComfyQueueAsync(s_http, baseUrl, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>ComfyUI 대기열 비우기 페이로드 — 대기(pending) 항목 전부 삭제(실행 중 항목은 /interrupt 가 담당).</summary>
+    public const string ComfyQueueClearJson = "{\"clear\":true}";
+
+    /// <summary>
+    /// 🧹 취소 · 정체 중단 시 ComfyUI 정리(best-effort) — <c>POST /interrupt</c>(실행 중 GPU 즉시 해제) → <c>POST /queue {"clear":true}</c>(잔류 대기 항목 삭제).
+    /// 각 요청은 독립 격리 — 하나가 실패해도 다음을 시도, 서버 미기동 · 타임아웃은 무시. 다음 제작이 이전 취소분 뒤에서 기다리지 않게 한다.
+    /// </summary>
+    public static async Task InterruptAndClearComfyQueueAsync(HttpMessageInvoker http, string baseUrl, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        var root = (baseUrl ?? "").TrimEnd('/');
+        if (root.Length == 0) return;
+        await TryPostAsync(http, root + "/interrupt", "", ct).ConfigureAwait(false);
+        await TryPostAsync(http, root + "/queue", ComfyQueueClearJson, ct).ConfigureAwait(false);
+    }
+
+    private static async Task TryPostAsync(HttpMessageInvoker http, string url, string json, CancellationToken ct)
+    {
         try
         {
-            using var content = new StringContent("");
-            using var _ = await s_http.PostAsync(baseUrl + "/interrupt", content, ct).ConfigureAwait(false);
+            using var req = new HttpRequestMessage(HttpMethod.Post, url)
+            {
+                Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json"),
+            };
+            using var _ = await http.SendAsync(req, ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or OperationCanceledException or InvalidOperationException) { }
     }

@@ -382,10 +382,13 @@ public static class StoryboardQuickStart
     public const int MaxCutWaitSeconds = 240;
 
     /// <summary>로컬 GPU(ComfyUI · Wan 2.2 TI2V-5B) 컷 정체 상한(초) — 8GB 노트북 GPU 는 컷당 수 분이 걸리므로 240초에 끊지 않는다.</summary>
-    public const int MaxLocalCutWaitSeconds = 600;
+    public const int MaxLocalCutWaitSeconds = LocalCliCutWaitSeconds;
+
+    /// <summary>로컬 CLI(ComfyUI/CogVideoX · 단일 GPU) 컷 정체 상한(초) — 하트비트가 끊긴 뒤 1200초(20분) 무변화일 때만 정체. 클라우드는 <see cref="MaxCutWaitSeconds"/>(240) 유지.</summary>
+    public const int LocalCliCutWaitSeconds = 1200;
 
     /// <summary>
-    /// 활성 비디오 엔진별 정체 상한 — 로컬 CLI(ComfyUI) 직접 선택이거나, 멀티 엔진 루터(Router)인데 로컬 CLI 가 구성돼 있으면 600초, 그 외(클라우드) 240초.
+    /// 활성 비디오 엔진별 정체 상한 — 로컬 CLI(ComfyUI) 직접 선택이거나, 멀티 엔진 루터(Router)인데 로컬 CLI 가 구성돼 있으면 1200초, 그 외(클라우드) 240초.
     /// </summary>
     public static int CutWaitSecondsFor(string? videoEngineKey, bool localCliConfigured)
         => IsLocalVideoEngine(videoEngineKey, localCliConfigured) ? MaxLocalCutWaitSeconds : MaxCutWaitSeconds;

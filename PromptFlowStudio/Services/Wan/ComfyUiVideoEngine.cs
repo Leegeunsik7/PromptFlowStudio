@@ -89,7 +89,14 @@ public sealed class ComfyUiVideoEngine(EngineConfigService engines) : IVideoGene
             vars["mode"] = imagePath is not null ? "i2v" : "t2v";
             var args = ProcessRunner.Substitute(template, vars);
 
-            var runTask = ProcessRunner.RunAsync(exe, args, workingDir: Path.GetDirectoryName(exe), ct: ct);
+            // 📈 CLI stdout 「PROGRESS: NN%」 → 실제 진행률(하트비트 겸) · 예외 격리
+            Action<bool, string>? onLine = progress is null ? null : (isErr, line) =>
+            {
+                if (!TryParseProgressLine(line, out var pct)) return;
+                try { progress.Report(new(WanTaskStatus.Running, "로컬 GPU 렌더 중…", pct, 0, sw.Elapsed, null)); }
+                catch (Exception ex) { Program.Log("ComfyUiVideoEngine.Progress", ex); }
+            };
+            var runTask = ProcessRunner.RunAsync(exe, args, workingDir: Path.GetDirectoryName(exe), onLine: onLine, ct: ct);
             await HeartbeatWhileRunningAsync(runTask, progress, sw, HeartbeatInterval, ct).ConfigureAwait(false);
             var r = await runTask.ConfigureAwait(false);
             if (ct.IsCancellationRequested)
@@ -110,14 +117,32 @@ public sealed class ComfyUiVideoEngine(EngineConfigService engines) : IVideoGene
         catch (Exception ex) { Program.Log("ComfyUiVideoEngine.Generate", ex); return new(false, WanTaskStatus.Failed, null, "로컬 엔진 실패: " + ex.Message, null, sw.Elapsed); }
     }
 
-    /// <summary>💓 로컬 CLI 프로세스 생존 하트비트 주기 — 컷 정체 가드(600초)보다 충분히 짧게.</summary>
+    /// <summary>💓 로컬 CLI 프로세스 생존 하트비트 주기 — 컷 정체 가드(1200초)보다 충분히 짧게.</summary>
     public static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(10);
 
-    /// <summary>로컬 CLI 하트비트 진행률 — 20%에서 시작해 경과 8초당 +1, 95% 상한(완료 100%는 성공 보고에서만).</summary>
+    /// <summary>로컬 CLI 하트비트 진행률 — 10%에서 시작해 경과 8초당 +1, 90% 상한(완료 100%는 성공 보고에서만).</summary>
     public static int HeartbeatPercent(TimeSpan elapsed)
     {
-        var p = 20 + (int)(elapsed.TotalSeconds / 8);
-        return p < 20 ? 20 : p > 95 ? 95 : p;
+        var p = 10 + (int)(elapsed.TotalSeconds / 8);
+        return p < 10 ? 10 : p > 90 ? 90 : p;
+    }
+
+    /// <summary>
+    /// CLI 진행 라인 파싱 — <c>PROGRESS: 15%</c> / <c>[comfy_wan_cli] PROGRESS: 42%</c>(대소문자 무시 · 선행 접두 허용). 0~99 로 클램프(100 은 성공 보고에서만). 할당 0.
+    /// </summary>
+    public static bool TryParseProgressLine(string? line, out int percent)
+    {
+        percent = 0;
+        if (string.IsNullOrEmpty(line)) return false;
+        var s = line.AsSpan();
+        var i = s.IndexOf("PROGRESS:", StringComparison.OrdinalIgnoreCase);
+        if (i < 0) return false;
+        s = s.Slice(i + 9).TrimStart();
+        var n = 0;
+        while (n < s.Length && n < 4 && char.IsAsciiDigit(s[n])) n++;
+        if (n == 0 || !int.TryParse(s.Slice(0, n), NumberStyles.None, CultureInfo.InvariantCulture, out var v)) return false;
+        percent = v > 99 ? 99 : v;
+        return true;
     }
 
     /// <summary>
