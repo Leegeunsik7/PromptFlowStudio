@@ -16,6 +16,7 @@ namespace PromptFlowStudio.Tests;
 
 /// <summary>#46 Remotion 무의존성 · #52 Openverse CC0/PDM 전용 + 1초 폴백 + credits.md · #13 시네마틱 모션 5종.</summary>
 [Trait("Category", "FastUnit")]
+[Collection("SerialWallClock")]   // 벽시계 예산 단언 4건(Openverse 1초 폴백 · 백오프 · 캐시 적중) — 병렬 풀 경합 차단
 public class CommercialLicenseSafetyTests
 {
     private const string Id1 = "11111111-1111-1111-1111-111111111111";

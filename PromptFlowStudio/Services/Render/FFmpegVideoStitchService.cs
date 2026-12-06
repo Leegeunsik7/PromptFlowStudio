@@ -644,7 +644,7 @@ public sealed partial class FFmpegVideoStitchService
         var ffmpeg = SafeResolve();
         if (ffmpeg is null) return WriteVirtualManifest(parts, full);
 
-        var list = full + ".concat.txt";
+        var list = SessionTemp(full + ".concat.txt");
         var count = parts.Count.ToString(System.Globalization.CultureInfo.InvariantCulture);
         try
         {
@@ -729,6 +729,21 @@ public sealed partial class FFmpegVideoStitchService
     {
         ArgumentNullException.ThrowIfNull(cuts);
         SweepStaleIntermediates(outputPath);   // 🧯 강제 종료로 남은 .mux/.bgm/.sub/.crop 임시본 정리
+        // 🧪 원자적 샌드박스 — TS 세그먼트 · concat 목록 · 중간 오디오 믹스는 전용 세션 디렉터리에서만 만들고, 완성본만 합본 자리로 이동(같은 볼륨 rename).
+        //    성공·실패·취소·예외 어느 경로로 끝나든 아래 finally 가 세션을 통째로 지운다.
+        var session = TryCreateSessionDir(outputPath);
+        s_sessionDir.Value = session;
+        try { return await StitchCutsInSessionAsync(cuts, outputPath, tts, subtitles, bgm, burnSubtitles, videoFilter, transitionSfx, ct).ConfigureAwait(false); }
+        finally
+        {
+            s_sessionDir.Value = null;
+            DeleteSessionDir(session);
+        }
+    }
+
+    private async Task<VideoStitchResult> StitchCutsInSessionAsync(IReadOnlyList<StitchCut> cuts, string outputPath, ITtsSynthesisService? tts, SubtitleGeneratorService? subtitles, StitchBgm? bgm, bool burnSubtitles, string? videoFilter,
+                                                                   PromptFlowStudio.Services.AI.TransitionSfxClip? transitionSfx, CancellationToken ct)
+    {
         // ⚡ 하이브리드 합본 — 모션/휩 팬 컷만 표준 규격으로 렌더, 표준 컷은 직통 복사. 미적용/실패(Result null)면 아래 종전 경로.
         var hybrid = await TryHybridStitchAsync(cuts, outputPath, ct).ConfigureAwait(false);
         VideoStitchResult r;
@@ -762,7 +777,7 @@ public sealed partial class FFmpegVideoStitchService
         var wantFilter = !string.IsNullOrWhiteSpace(videoFilter);
         if (wantFilter && !r.IsVirtual && r.OutputPath is not null)
         {
-            cropped = await ApplyVideoFilterAsync(r.OutputPath, videoFilter!, ct).ConfigureAwait(false);
+            cropped = await ApplyVideoFilterAsync(r.OutputPath, BuildMasteringVideoFilter(videoFilter), ct).ConfigureAwait(false);   // 🌈 gradfun 밴딩 제거 + 🔬 cas 적응형 선명화 결합
             if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
         }
 
@@ -1148,8 +1163,8 @@ public sealed partial class FFmpegVideoStitchService
         f.Append("[1:a]").Append(norm).Append(",atrim=0:").Append(ds).Append(",asetpts=PTS-STARTPTS,volume=").Append(vol.ToString("0.###", inv))
          .Append(",afade=t=in:st=0:d=").Append(fin.ToString("0.###", inv))
          .Append(",afade=t=out:st=").Append(Math.Max(0, d - fout).ToString("0.###", inv)).Append(":d=").Append(fout.ToString("0.###", inv));
-        if (BuildDuckVolumeFilter(duckWindows) is { } duckFilter) f.Append(',').Append(duckFilter);
-        var mixOut = masterLimiter ? "[mix];[mix]" + MasterLimiterFilter + "[aout]" : "[aout]";
+        if ((masterLimiter ? BuildDuckChain(duckWindows) : BuildDuckVolumeFilter(duckWindows)) is { } duckFilter) f.Append(',').Append(duckFilter);   // 🎙 마스터링 = 2.2kHz EQ + 전체 볼륨
+        var mixOut = masterLimiter ? "[mix];[mix]" + MasterOutputChain + "[aout]" : "[aout]";   // 📺 리미터 → EBU R128 −14 LUFS
         if (videoHasAudio)
         {
             f.Append("[bgm];[0:a]").Append(norm).Append(",apad,atrim=0:").Append(ds).Append(",asetpts=PTS-STARTPTS[orig];")
@@ -1178,7 +1193,7 @@ public sealed partial class FFmpegVideoStitchService
         _lastBgmMastered = false;
         var ffmpeg = SafeResolve();
         if (ffmpeg is null) return false;
-        var tmp = videoPath + BgmTempSuffix;
+        var tmp = SessionTemp(videoPath + BgmTempSuffix);
         try
         {
             var hasAudio = knownAudio || (await SafeProbeAsync(ffmpeg, videoPath, ct).ConfigureAwait(false))?.HasAudio == true;
@@ -1188,7 +1203,10 @@ public sealed partial class FFmpegVideoStitchService
             var legacy = hasAudio && !await SupportsAmixNormalizeAsync(ffmpeg, ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested) return false;
             // 🎚 1차: 덕킹 + 마스터 리미터. 실패(구버전 ffmpeg 의 alimiter/eval 미지원 등)면 아래 종전 인자로 폴백 — BGM 자체는 유지.
-            var ran = await _run(ffmpeg, BuildBgmMixArgs(videoPath, bgmFull, durationSec, bgm.VolumePct, hasAudio, tmp, legacy, duck, masterLimiter: true), ct).ConfigureAwait(false);
+            // 📺 실측 가능하면 2패스 선형 −14 LUFS(덕킹 보존), 아니면 단일 패스 loudnorm
+            var mastered = await WithMeasuredLoudnessAsync(ffmpeg, BuildBgmMixArgs(videoPath, bgmFull, durationSec, bgm.VolumePct, hasAudio, tmp, legacy, duck, masterLimiter: true), ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested) return false;
+            var ran = await _run(ffmpeg, mastered, ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested) return false;
             if (ran && File.Exists(tmp) && new FileInfo(tmp).Length > 0)
             {
@@ -1302,7 +1320,7 @@ public sealed partial class FFmpegVideoStitchService
         var ffmpeg = SafeResolve();
         if (ffmpeg is null) return false;
         var tmpDir = Path.Combine(Path.GetTempPath(), TtsTempPrefix + Guid.NewGuid().ToString("N"));
-        var muxOut = videoPath + MuxTempSuffix;
+        var muxOut = SessionTemp(videoPath + MuxTempSuffix);
         try
         {
             Directory.CreateDirectory(tmpDir);

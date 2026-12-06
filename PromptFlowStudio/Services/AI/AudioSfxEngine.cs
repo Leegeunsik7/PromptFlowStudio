@@ -12,7 +12,11 @@ namespace PromptFlowStudio.Services.AI;
 public sealed record AudioMuxResult(bool Ok, bool Applied, string OutputPath, string Message);
 
 /// <summary>컷 전환 효과음 음원 — <see cref="Credit"/> 가 있으면 Openverse(CC0/PDM) 음원이라 합본 폴더 <c>credits.md</c> 에 출처를 남긴다. null = 로컬 Sfx 폴더.</summary>
-public sealed record TransitionSfxClip(string Path, OpenverseSfxTrack? Credit, string Source);
+public sealed record TransitionSfxClip(string Path, OpenverseSfxTrack? Credit, string Source)
+{
+    /// <summary>효과음을 넣을 컷(0-기반)의 '진입 경계' 목록 — null = 모든 컷 경계(종전 동작). 예: [4, 9] = 4번·9번 컷으로 넘어가는 경계에만.</summary>
+    public IReadOnlyList<int>? OnlyCutIndices { get; init; }
+}
 
 /// <summary>영상 + 오디오 트랙 멀티플렉서 — 무음 Wan 2.1 클립에 효과음/앰비언스/BGM 을 입힌다.</summary>
 public interface IAudioMuxer

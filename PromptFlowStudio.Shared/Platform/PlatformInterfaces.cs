@@ -14,6 +14,13 @@ public interface IFilePickerService
 {
     /// <summary>파일을 고른다(데스크톱=OpenFileDialog · 모바일=FilePicker). 취소하면 null.</summary>
     string? PickFile(string title, string filter, string? initialDir = null);
+
+    /// <summary>
+    /// 파일을 여러 개 고른다(데스크톱 = OpenFileDialog 다중 선택). 취소하면 빈 배열.
+    /// 기본 구현 = 단일 선택 1건(다중 선택을 지원하지 않는 플랫폼·테스트 대역).
+    /// </summary>
+    string[] PickFiles(string title, string filter, string? initialDir = null)
+        => PickFile(title, filter, initialDir) is { Length: > 0 } one ? [one] : [];
 }
 
 /// <summary>텍스트를 시스템 클립보드에 복사하는 계약(1클릭 복사용).</summary>

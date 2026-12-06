@@ -309,6 +309,56 @@ public static class MotionFilterCompiler
         return args.ToArray();
     }
 
+    // ───────────── 📸 정지 사진 모션(포토 스토리) — 사진 1프레임 입력 → zoompan 이 컷 길이만큼 프레임 생성 ─────────────
+
+    /// <summary>부드러운 줌 인/아웃 프리셋 키(<see cref="CinematicMotionPresets"/> 5종 외 · 정지 사진 전용).</summary>
+    public const string ZoomInKey = "zoom_in", ZoomOutKey = "zoom_out";
+    /// <summary>부드러운 줌 총 변화량(1.00 ↔ 1.12) · 짧은 프리셋(오버슈트/스태거/휩 팬) 안착 뒤 컷 끝까지 이어지는 미세 푸시 인 양.</summary>
+    public const double SmoothZoomAmount = 0.12, StillDriftZoom = 0.04;
+
+    /// <summary>정지 사진 컷의 출력 프레임 수 — <c>round(길이 × fps)</c>(최소 1).</summary>
+    public static int StillFrameCount(double durationSec, double fps)
+        => double.IsFinite(durationSec) && double.IsFinite(fps) && durationSec > 0 && fps > 0 ? Math.Max(1, (int)Math.Round(durationSec * fps)) : 1;
+
+    /// <summary>C# 기준 구현 — 부드러운 줌의 프레임 <paramref name="frame"/>(0부터) 줌 배율. easeInOutSine · 시작/끝 정지 없이 미끄러지듯 가감속.</summary>
+    public static double SmoothZoomAt(bool zoomOut, int frame, int frames)
+    {
+        var p = frames <= 1 ? 1 : Math.Clamp(frame / (double)(frames - 1), 0, 1);
+        var e = (1 - Math.Cos(Math.PI * p)) / 2;
+        return zoomOut ? 1 + SmoothZoomAmount * (1 - e) : 1 + SmoothZoomAmount * e;
+    }
+
+    /// <summary>
+    /// 📸 정지 사진 1장(입력 1프레임)에 거는 모션 필터 — <c>zoompan</c> 의 <c>d</c> 를 컷 프레임 수로 두어 사진 한 장에서 컷 전체 프레임을 만든다(디코딩·전처리 1회 = 초고속).
+    ///   ▸ <see cref="ZoomInKey"/>/<see cref="ZoomOutKey"/> = 컷 길이 전체에 걸친 부드러운 줌(easeInOutSine).
+    ///   ▸ 그 외 = <see cref="Compile"/>(프리셋 5종)와 같은 식. 0.5초 안팎에 끝나는 오버슈트·스태거·휩 팬은 안착 뒤 화면이 멈추지 않도록 미세 푸시 인을 더한다.
+    /// 입력은 호출자가 이미 출력 크기의 2배 캔버스로 맞춘다고 가정(슈퍼샘플 — 정수 픽셀 떨림 완화)하므로 <see cref="Compile"/> 의 자체 2배 확대는 뺀다.
+    /// 키 불명 · 해상도/FPS/길이 이상치는 null.
+    /// </summary>
+    public static string? CompileStill(string? motionKey, int width, int height, double fps, double durationSec)
+    {
+        if (width < 16 || height < 16 || !double.IsFinite(fps) || fps < 1 || fps > 240 || !double.IsFinite(durationSec) || durationSec <= 0) return null;
+        var frames = StillFrameCount(durationSec, fps);
+        var n = frames.ToString(Inv);
+        var zoomIn = string.Equals(motionKey, ZoomInKey, StringComparison.OrdinalIgnoreCase);
+        if (zoomIn || string.Equals(motionKey, ZoomOutKey, StringComparison.OrdinalIgnoreCase))
+        {
+            var e = "(1-cos(PI*clip(on/" + Math.Max(1, frames - 1).ToString(Inv) + ",0,1)))/2";
+            var z = zoomIn ? "1+" + Num(SmoothZoomAmount) + "*" + e : "1+" + Num(SmoothZoomAmount) + "*(1-" + e + ")";
+            return "zoompan=z='" + z + "':x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2':d=" + n + ":s="
+                 + (width & ~1).ToString(Inv) + "x" + (height & ~1).ToString(Inv) + ":fps=" + Num(fps) + ",setsar=1,format=yuv420p";
+        }
+        var preset = CinematicMotionPresets.FindByKey(motionKey);
+        var f = Compile(motionKey, width, height, fps);
+        if (preset is null || f is null) return null;
+        const string supersample = "scale=iw*2:ih*2:flags=bicubic,";
+        if (f.StartsWith(supersample, StringComparison.Ordinal)) f = f[supersample.Length..];
+        f = f.Replace(":d=1:s=", ":d=" + n + ":s=", StringComparison.Ordinal);
+        if (preset.Kind is CinematicMotionKind.Overshoot or CinematicMotionKind.Stagger or CinematicMotionKind.WhipPan)
+            f = f.Replace("zoompan=z='", "zoompan=z='" + Num(StillDriftZoom) + "*on/" + n + "+", StringComparison.Ordinal);
+        return f;
+    }
+
     /// <summary>컷 1개 모션 선렌더 인자 — 영상만 <c>libx264</c> 재인코딩, 오디오는 있으면 그대로 복사.</summary>
     public static string[] BuildMotionArgs(string inputPath, string filter, string outputPath) =>
     [

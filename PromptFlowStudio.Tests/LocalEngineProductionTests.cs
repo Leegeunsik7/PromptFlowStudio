@@ -11,6 +11,7 @@ namespace PromptFlowStudio.Tests;
 /// UI 토글(engines.json) · Auto-QC 결선 · ⚡ 3초 사전 진단.
 /// </summary>
 [Trait("Category", "FastUnit")]
+[Collection("SerialWallClock")]   // 벽시계 예산 단언 2건(워치독 타임아웃 · 진단 3초) — 병렬 풀 경합 차단
 public sealed class LocalEngineProductionTests : IDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "pfs_localprod_" + Guid.NewGuid().ToString("N"));

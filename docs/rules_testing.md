@@ -32,7 +32,10 @@
   - GC 모드/프로세스 전역 GC 지표 → `[Collection("ProcessGcMode")]`
   - `Environment.SetEnvironmentVariable` → `[Collection("ProcessEnvironment")]`
 - 벽시계 상한은 `CiFrameBudget.Scaled(n)`(상한) · `CiFrameBudget.MeetsFloor(값, 하한)`(처리율 하한) — 기준 통과 시 탐침 0회, 미달 시에만 외부 경합 배수(≤ 3)로 재판정.
-- CI 워크플로는 `RunConfiguration.DisableParallelization=true` 로 계속 완전 직렬(보수적 게이트).
+  - 초 단위 타임아웃/폴백 벽시계 예산(`Stopwatch` 로 "N 초 안에 폴백·타임아웃" 단언) → `[Collection("SerialWallClock")]` — 풀 안에서는 async 연속 기아로 1.5 s 예산이 11.3 s 까지 밀린다. 반복 횟수·예산 값은 줄이지 않고 격리만.
+- **정식 테스트 명령(로컬) = 컬렉션 병렬**: `dotnet test PromptFlowStudio.Tests/PromptFlowStudio.Tests.csproj -c Release` — 2026-12-06 실측 2249/2249 PASS 2회 연속(8 m 32 s · 8 m 04 s, 직렬 14 m 31 s 대비 ≈ −43%).
+- CI 워크플로는 `RunConfiguration.MaxCpuCount=1 RunConfiguration.DisableParallelization=true` 로 계속 완전 직렬(보수적 게이트 · `TitanReleaseTests` 가 yml 문자열 고정).
+- 병렬 실행에서만 실패하는 벽시계 테스트가 새로 나오면 예산을 늘리지 말고 위 컬렉션으로 옮긴다.
 - 10 s 이상 테스트는 `[Trait("Speed", "Slow")]` — 빠른 내부 루프 `--filter "Speed!=Slow"`.
 
 ## 주기 스케줄러 · 타이머 (Step 36)
@@ -132,7 +135,7 @@
 - 측정: Pluto 루프 458/458(34 s) · 전체 **1433/1433(10 m 32 s · 첫 실행 종료 코드 0)**.
 
 ## 일관성 · 가림 처리 패치 (Step 45.1)
-- 정식 테스트 명령(CI 동일): `dotnet test PromptFlowStudio.Tests/PromptFlowStudio.Tests.csproj -c Release -- RunConfiguration.MaxCpuCount=1 RunConfiguration.DisableParallelization=true` — `CLAUDE.md` 반영.
+- (당시) 정식 테스트 명령 = 직렬 `… -c Release -- RunConfiguration.MaxCpuCount=1 RunConfiguration.DisableParallelization=true`. 2026-12-06 부터 로컬 정식 명령은 병렬(위 "정식 테스트 명령(로컬)" 항목), 직렬은 CI 전용.
 - `PlutoConsistencyAndRedactionTests`(병렬 풀 · 환경 변수 무변경): 소스 문자열 단언으로 10단계 문구 · 진단서 §1~§6 툴팁 · 예외 토스트 `Redact(ex.Message)` · 토글의 `EffectiveOn`/`ToggleStateKorean` 바인딩을 고정 + 순수 헬퍼(`ScopeModeAfterLatch` · `ComputeWorkspaceFingerprint` · `DescribeWorkspaceMismatch`) 단위 검증.
 - `PlutoYouTubeAnalyticsApiTests.ScopeLatchExpiry_StaysRechecking_…`(`ProcessEnvironment` · 킬 스위치 설정): 24h 래치 만료 → `RecheckingScope` → 재403 시 `AwaitingScope` 복귀 → 성공 조회로만 `Active` · 킬 스위치 시 두 토글 실효 OFF.
 - 규칙: UI 문구에 단계 수 · 섹션 목록을 하드코딩하면 상수(`StageCount` 등) 변경 시 문자열 단언을 함께 추가. UI 토스트의 예외 메시지는 항상 가림 헬퍼 경유.

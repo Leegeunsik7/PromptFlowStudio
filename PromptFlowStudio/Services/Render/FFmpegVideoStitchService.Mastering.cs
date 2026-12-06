@@ -28,6 +28,229 @@ public sealed partial class FFmpegVideoStitchService
     /// <summary>마스터 리미터 — 천장 0.95(≈ −0.45dBFS) · <c>level=0</c>(자동 메이크업 게인 금지 — 믹스 레벨 불변).</summary>
     public const string MasterLimiterFilter = "alimiter=limit=0.95:attack=5:release=50:level=0";
 
+    // ───────────── 📺 방송 표준 라우드니스(EBU R128) · 적응형 화질 · 대사 대역 EQ 덕킹 ─────────────
+
+    /// <summary>📺 EBU R128 라우드니스 정규화 — 통합 −14 LUFS · 트루 피크 −1.0 dBTP · 라우드니스 범위 11 LU(스트리밍 플랫폼 공통 목표).</summary>
+    public const string LoudnessNormalizeFilter = "loudnorm=I=-14:TP=-1.0:LRA=11";
+    /// <summary>
+    /// 오디오 최종 출력단 — 리미터(피크 안전망) → <see cref="LoudnessNormalizeFilter"/> → 44.1kHz 복원.
+    /// <c>loudnorm</c> 은 트루 피크 측정을 위해 내부에서 192kHz 로 올리므로 뒤에서 표준 샘플레이트로 되돌린다(AAC 192kHz 출력 방지).
+    /// </summary>
+    public const string MasterOutputChain = MasterLimiterFilter + "," + LoudnessNormalizeFilter + ",aresample=44100";
+
+    /// <summary><c>loudnorm</c> 1차 측정값(입력 통합 라우드니스 · 트루 피크 · 라우드니스 범위 · 게이트 임계 · 목표 오프셋).</summary>
+    public sealed record LoudnessMeasurement(double InputI, double InputTp, double InputLra, double InputThresh, double TargetOffset);
+
+    /// <summary>라우드니스 측정기 — <paramref name="measureArgs"/>(<see cref="BuildLoudnessMeasureArgs"/>)를 돌려 stderr 의 JSON 을 파싱. null = 측정 실패.</summary>
+    public delegate Task<LoudnessMeasurement?> FfmpegLoudnessProber(string ffmpegExe, IReadOnlyList<string> measureArgs, CancellationToken ct);
+
+    /// <summary>
+    /// 📺 라우드니스 측정기. null 이면 기본 실행기일 때만 실측(주입 실행기 = 측정 생략 → 단일 패스 <see cref="LoudnessNormalizeFilter"/>).
+    /// 실측이 되면 2패스 선형 정규화(<c>linear=true</c>) — 믹스 전체에 일정한 게인만 걸어 덕킹(−8dB)·페이드 같은 의도한 음량 변화를 보존한다.
+    /// 단일 패스(동적 모드)는 3초 창으로 음량을 따라가며 평준화하므로 BGM 만 있는 영상에서는 덕킹을 되돌려 버린다.
+    /// </summary>
+    public FfmpegLoudnessProber? LoudnessProber { get; init; }
+
+    /// <summary><c>loudnorm=…:print_format=json</c> 의 stderr 출력에서 마지막 JSON 객체를 파싱. 무음(<c>-inf</c>)·형식 위반은 null.</summary>
+    public static LoudnessMeasurement? ParseLoudnormJson(string? stderr)
+    {
+        if (string.IsNullOrEmpty(stderr)) return null;
+        var end = stderr.LastIndexOf('}');
+        var start = end < 0 ? -1 : stderr.LastIndexOf('{', end);
+        if (start < 0) return null;
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(stderr.AsMemory(start, end - start + 1));
+            var o = doc.RootElement;
+            if (o.ValueKind != System.Text.Json.JsonValueKind.Object) return null;
+            static double Num(System.Text.Json.JsonElement obj, string name)
+                => double.TryParse(JsonText(obj, name), NumberStyles.Float, CultureInfo.InvariantCulture, out var v) ? v : double.NaN;
+            double i = Num(o, "input_i"), tp = Num(o, "input_tp"), lra = Num(o, "input_lra"), th = Num(o, "input_thresh"), off = Num(o, "target_offset");
+            // loudnorm 이 받는 범위 밖(무음 −inf · 측정 불능)은 2패스 불가
+            if (!double.IsFinite(i) || !double.IsFinite(tp) || !double.IsFinite(lra) || !double.IsFinite(th) || !double.IsFinite(off)) return null;
+            if (i < -99 || i > 0 || tp < -99 || tp > 99 || lra < 0 || lra > 99 || th < -99 || th > 0 || off < -99 || off > 99) return null;
+            return new LoudnessMeasurement(i, tp, lra, th, off);
+        }
+        catch (System.Text.Json.JsonException) { return null; }
+    }
+
+    /// <summary>2패스 선형 정규화 필터 — <see cref="LoudnessNormalizeFilter"/> + 1차 측정값 + <c>linear=true</c>.</summary>
+    public static string BuildLinearLoudnessFilter(LoudnessMeasurement m)
+    {
+        ArgumentNullException.ThrowIfNull(m);
+        var inv = CultureInfo.InvariantCulture;
+        return LoudnessNormalizeFilter + ":measured_I=" + m.InputI.ToString("0.##", inv) + ":measured_TP=" + m.InputTp.ToString("0.##", inv)
+             + ":measured_LRA=" + m.InputLra.ToString("0.##", inv) + ":measured_thresh=" + m.InputThresh.ToString("0.##", inv)
+             + ":offset=" + m.TargetOffset.ToString("0.##", inv) + ":linear=true";
+    }
+
+    private const string MasterTail = MasterOutputChain + "[aout]";
+
+    /// <summary>
+    /// 마스터 믹스 인자 → 라우드니스 1차 측정 인자 — 같은 필터 그래프에서 출력단만 <c>loudnorm=…:print_format=json</c> 으로 바꾸고 오디오만 <c>-f null</c> 로 흘린다.
+    /// 마스터 출력단(<see cref="MasterOutputChain"/>)이 없는 인자(종전 폴백 인자)는 null.
+    /// </summary>
+    public static string[]? BuildLoudnessMeasureArgs(IReadOnlyList<string> mixArgs)
+    {
+        ArgumentNullException.ThrowIfNull(mixArgs);
+        var at = -1;
+        for (var i = 0; i < mixArgs.Count - 1 && at < 0; i++) if (mixArgs[i] == "-filter_complex") at = i + 1;
+        if (at < 0 || !mixArgs[at].EndsWith(MasterTail, StringComparison.Ordinal)) return null;
+        var args = new List<string>(at + 10);
+        for (var i = 0; i < at; i++) args.Add(mixArgs[i] == "error" && i > 0 && mixArgs[i - 1] == "-loglevel" ? "info" : mixArgs[i]);   // 측정 JSON 은 info 수준 로그
+        args.Add(mixArgs[at][..^MasterTail.Length] + MasterLimiterFilter + "," + LoudnessNormalizeFilter + ":print_format=json[aout]");
+        args.AddRange(["-map", "[aout]", "-vn"]);
+        for (var i = at + 1; i < mixArgs.Count - 1; i++)
+            if (mixArgs[i] == "-t") { args.Add("-t"); args.Add(mixArgs[i + 1]); break; }
+        args.AddRange(["-nostats", "-f", "null", "-"]);
+        return args.ToArray();
+    }
+
+    /// <summary>마스터 믹스 인자의 출력단을 2패스 선형 정규화로 교체(그 외 인자는 그대로). 마스터 출력단이 없으면 원본 반환.</summary>
+    public static string[] ApplyMeasuredLoudness(IReadOnlyList<string> mixArgs, LoudnessMeasurement m)
+    {
+        ArgumentNullException.ThrowIfNull(mixArgs);
+        var args = new string[mixArgs.Count];
+        for (var i = 0; i < args.Length; i++) args[i] = mixArgs[i];
+        for (var i = 0; i < args.Length - 1; i++)
+        {
+            if (args[i] != "-filter_complex" || !args[i + 1].EndsWith(MasterTail, StringComparison.Ordinal)) continue;
+            args[i + 1] = args[i + 1][..^MasterTail.Length] + MasterLimiterFilter + "," + BuildLinearLoudnessFilter(m) + ",aresample=44100[aout]";
+            break;
+        }
+        return args;
+    }
+
+    private static async Task<LoudnessMeasurement?> DefaultLoudnessProbeAsync(string ffmpeg, IReadOnlyList<string> measureArgs, CancellationToken ct)
+    {
+        var pr = await ProcessRunner.RunAsync(ffmpeg, measureArgs, ct: ct).ConfigureAwait(false);
+        return pr.Started && pr.ExitCode == 0 ? ParseLoudnormJson(pr.StdErr) : null;
+    }
+
+    /// <summary>실측 가능하면 2패스 선형 정규화 인자로, 아니면(주입 실행기 · 측정 실패 · 무음) 단일 패스 인자 그대로.</summary>
+    private async Task<string[]> WithMeasuredLoudnessAsync(string ffmpeg, string[] mixArgs, CancellationToken ct)
+    {
+        var prober = LoudnessProber ?? (_defaultRunner ? DefaultLoudnessProbeAsync : null);
+        if (prober is null || BuildLoudnessMeasureArgs(mixArgs) is not { } measureArgs) return mixArgs;
+        try
+        {
+            var m = await prober(ffmpeg, measureArgs, ct).ConfigureAwait(false);
+            return m is null || ct.IsCancellationRequested ? mixArgs : ApplyMeasuredLoudness(mixArgs, m);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return mixArgs; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            Program.Log("Stitch.LoudnessProbe", ex);
+            return mixArgs;
+        }
+    }
+
+    /// <summary>🌈 그라데이션 색 띠(밴딩) 제거 — 하늘·벽 같은 완만한 계조에 디더를 얹는다.</summary>
+    public const string DebandFilter = "gradfun=strength=1.2:radius=8";
+    /// <summary>🔬 적응형 선명화(CAS) — 대비가 낮은 곳만 강하게, 이미 선명한 윤곽은 약하게(후광 없음).</summary>
+    public const string AdaptiveSharpenFilter = "cas=strength=0.35";
+    /// <summary>적응형 화질 마감 체인 — 밴딩 제거 → 적응형 선명화(선명화가 디더를 다시 뭉개지 않는 순서).</summary>
+    public const string AdaptiveQualityChain = DebandFilter + "," + AdaptiveSharpenFilter;
+
+    /// <summary>
+    /// 🎬 마스터 비디오 필터 체인 — <paramref name="baseFilter"/>(1080p 업스케일 · 색보정 · 페이드) 뒤에 <see cref="AdaptiveQualityChain"/> 결합.
+    /// 마스터 마감(업스케일/색보정)이 없는 단순 필터(워터마크 크롭만)는 그대로 돌려준다 · null/빈 값 = 적응형 화질 체인 단독.
+    /// </summary>
+    public static string BuildMasteringVideoFilter(string? baseFilter)
+    {
+        if (string.IsNullOrWhiteSpace(baseFilter)) return AdaptiveQualityChain;
+        if (baseFilter.Contains(DebandFilter, StringComparison.Ordinal)) return baseFilter;   // 이미 결합됨(중복 방지)
+        var master = baseFilter.Contains(StoryboardStitchService.UpscaleFilter, StringComparison.Ordinal)
+                  || baseFilter.Contains(StoryboardStitchService.GradingFilter, StringComparison.Ordinal);
+        return master ? baseFilter + "," + AdaptiveQualityChain : baseFilter;
+    }
+
+    /// <summary>🎙 대사 핵심 대역(명료도) 중심 주파수(Hz) · Q · 감쇠량(dB) — 자막 활성 구간에 BGM 의 이 대역만 추가로 눌러 대사·자막 전달력을 확보.</summary>
+    public const int DuckEqFrequencyHz = 2200;
+    public const double DuckEqQ = 1.2, DuckEqGainDb = -6;
+
+    /// <summary>
+    /// 주파수 대역 분리형 EQ 덕킹 필터 — <c>equalizer=f=2200:t=q:w=1.2:g=-6:enable='between(t,s,e)+…'</c>.
+    /// 전체 볼륨 감쇠(<see cref="BuildDuckVolumeFilter"/>)와 같은 구간에 2.2kHz 대역만 선택 감쇠한다. 유효 구간이 없으면 null.
+    /// </summary>
+    public static string? BuildDuckEqFilter(IReadOnlyList<AudioDuckWindow>? windows)
+    {
+        if (windows is null || windows.Count == 0) return null;
+        var inv = CultureInfo.InvariantCulture;
+        var sb = new StringBuilder(64 + windows.Count * 28);
+        sb.Append("equalizer=f=").Append(DuckEqFrequencyHz.ToString(inv)).Append(":t=q:w=").Append(DuckEqQ.ToString("0.###", inv))
+          .Append(":g=").Append(DuckEqGainDb.ToString("0.###", inv)).Append(":enable='");
+        var n = 0;
+        for (var i = 0; i < windows.Count; i++)
+        {
+            var w = windows[i];
+            if (!double.IsFinite(w.StartSec) || !double.IsFinite(w.EndSec) || w.EndSec <= w.StartSec) continue;
+            if (n++ > 0) sb.Append('+');
+            sb.Append("between(t,").Append(Math.Max(0, w.StartSec).ToString("0.###", inv)).Append(',').Append(w.EndSec.ToString("0.###", inv)).Append(')');
+        }
+        return n == 0 ? null : sb.Append('\'').ToString();
+    }
+
+    /// <summary>BGM 트랙 덕킹 체인 — 대사 대역 EQ(<see cref="BuildDuckEqFilter"/>) → 전체 볼륨(<see cref="BuildDuckVolumeFilter"/>). 구간 없으면 null.</summary>
+    public static string? BuildDuckChain(IReadOnlyList<AudioDuckWindow>? windows)
+    {
+        var vol = BuildDuckVolumeFilter(windows);
+        if (vol is null) return null;
+        return BuildDuckEqFilter(windows) is { } eq ? eq + "," + vol : vol;
+    }
+
+    // ───────────── 🧪 원자적(Atomic) 합본 샌드박스 — 합본 1회 = 전용 임시 세션 디렉터리 1개 ─────────────
+
+    /// <summary>세션 디렉터리 이름 중간 표지 — <c>.{합본 파일명}.stitch-{8자리}</c>(합본과 같은 폴더 = 같은 볼륨 → 결과 반영은 원자적 이동).</summary>
+    public const string SessionDirInfix = ".stitch-";
+
+    /// <summary>현재 합본 호출의 세션 디렉터리(비동기 흐름별 — 동시 합본끼리 섞이지 않는다). null = 세션 밖(임시본은 합본 옆 종전 위치).</summary>
+    private static readonly AsyncLocal<string?> s_sessionDir = new();
+
+    /// <summary>합본 경로의 세션 디렉터리 이름 접두사(강제 종료 잔류 청소 대상 판정용).</summary>
+    public static string SessionDirPrefix(string outputFullPath) => "." + Path.GetFileName(outputFullPath) + SessionDirInfix;
+
+    /// <summary>세션 디렉터리 생성 — 실패(권한·경로 오류)는 null(= 종전 '합본 옆' 임시본 경로로 계속 · 합본 자체는 막지 않는다).</summary>
+    private static string? TryCreateSessionDir(string? outputPath)
+    {
+        if (string.IsNullOrWhiteSpace(outputPath)) return null;
+        try
+        {
+            var full = Path.GetFullPath(outputPath);
+            var parent = Path.GetDirectoryName(full);
+            if (string.IsNullOrEmpty(parent)) return null;
+            var dir = Path.Combine(parent, SessionDirPrefix(full) + Guid.NewGuid().ToString("N")[..8]);
+            var info = Directory.CreateDirectory(dir);
+            try { info.Attributes |= FileAttributes.Hidden; } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { }
+            return dir;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return null; }
+    }
+
+    /// <summary>임시 산출물 경로 — 세션 안이면 세션 디렉터리 아래 같은 파일명, 세션 밖이면 그대로(합본 옆).</summary>
+    private static string SessionTemp(string besidePath)
+        => s_sessionDir.Value is { } dir ? Path.Combine(dir, Path.GetFileName(besidePath)) : besidePath;
+
+    /// <summary>세션 디렉터리 통째 삭제(성공·실패·취소 공통 종료 경로) — 잠긴 파일이 남으면 다음 합본의 <see cref="SweepStaleSessionDirs"/> 가 다시 치운다.</summary>
+    private static void DeleteSessionDir(string? dir)
+    {
+        if (string.IsNullOrEmpty(dir)) return;
+        try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    }
+
+    /// <summary>강제 종료로 남은 같은 합본의 세션 디렉터리 정리(다른 합본의 세션은 이름 접두사가 달라 건드리지 않는다).</summary>
+    private static void SweepStaleSessionDirs(string full)
+    {
+        try
+        {
+            var parent = Path.GetDirectoryName(full);
+            if (string.IsNullOrEmpty(parent) || !Directory.Exists(parent)) return;
+            foreach (var d in Directory.EnumerateDirectories(parent, SessionDirPrefix(full) + "*")) DeleteSessionDir(d);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { }
+    }
+
     /// <summary>
     /// 덕킹 구간 산출 — 컷 i 가 활성 = (나레이션 믹싱됨 ∧ 대본 있음) ∨ (자막 문구 있음). 컷 경계는 <see cref="TotalDurationOf"/> 와 같은 길이 규칙으로 누적.
     /// 어택/릴리즈 램프가 겹치는 인접 구간은 병합(연속 자막 컷 = 1구간) → 구간 사이에서 BGM 이 펌핑하지 않는다.
@@ -115,7 +338,7 @@ public sealed partial class FFmpegVideoStitchService
             if (string.IsNullOrWhiteSpace(cuts[i].MotionKey)) continue;
             if (ct.IsCancellationRequested) break;
             if (string.IsNullOrWhiteSpace(parts[i]) || !File.Exists(parts[i])) { skipped++; continue; }   // 누락 컷은 StitchAsync 가 보고
-            var tmp = full + MotionFilterCompiler.TempInfix + i.ToString(CultureInfo.InvariantCulture) + ".mp4";
+            var tmp = SessionTemp(full + MotionFilterCompiler.TempInfix + i.ToString(CultureInfo.InvariantCulture) + ".mp4");
             temps.Add(tmp);
             try
             {
@@ -235,7 +458,7 @@ public sealed partial class FFmpegVideoStitchService
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { return default; }
 
         var temps = new List<string>(n);
-        var list = full + ".concat.txt";
+        var list = SessionTemp(full + ".concat.txt");
         var canceled = new HybridOutcome(new VideoStitchResult(false, false, null, n, "취소됨"), null, 0, 0, 0, 0, 0, 0);
         try
         {
@@ -275,7 +498,7 @@ public sealed partial class FFmpegVideoStitchService
                 var e = s;
                 while (e + 1 < n && whip[e + 1]) e++;
                 var src = Path.GetFullPath(cuts[s].VideoPath);
-                var tmp = full + MotionFilterCompiler.TempInfix + s.ToString(CultureInfo.InvariantCulture) + MotionFilterCompiler.SegmentExtension;
+                var tmp = SessionTemp(full + MotionFilterCompiler.TempInfix + s.ToString(CultureInfo.InvariantCulture) + MotionFilterCompiler.SegmentExtension);
 
                 // 묶음 첫 컷의 컷 내 모션(휩 팬 키가 2번째 이후 컷인데 전환 조건 미달이면 모션 없이 '생략')
                 string? motionFilter = null;
@@ -417,7 +640,7 @@ public sealed partial class FFmpegVideoStitchService
             f.Append("[1:a]").Append(norm).Append(",atrim=0:").Append(ds).Append(",asetpts=PTS-STARTPTS,volume=").Append((StitchBgm.ClampVolume(bgmVolumePct) / 100.0).ToString("0.###", inv))
              .Append(",afade=t=in:st=0:d=").Append(fin.ToString("0.###", inv))
              .Append(",afade=t=out:st=").Append(Math.Max(0, d - fout).ToString("0.###", inv)).Append(":d=").Append(fout.ToString("0.###", inv));
-            if (BuildDuckVolumeFilter(duckWindows) is { } duckFilter) f.Append(',').Append(duckFilter);
+            if (BuildDuckChain(duckWindows) is { } duckFilter) f.Append(',').Append(duckFilter);   // 🎙 2.2kHz 대사 대역 EQ + 전체 −8dB
             f.Append(",apad,atrim=0:").Append(ds).Append("[bgm];");
             tracks++;
         }
@@ -432,7 +655,7 @@ public sealed partial class FFmpegVideoStitchService
             if (legacyAmix) f.Append(",volume=").Append(tracks.ToString(inv)); else f.Append(":normalize=0");
             f.Append(',');
         }
-        f.Append(MasterLimiterFilter).Append("[aout]");
+        f.Append(MasterOutputChain).Append("[aout]");   // 📺 리미터 → EBU R128 −14 LUFS
         args.AddRange(["-filter_complex", f.ToString(), "-map", "0:v:0", "-map", "[aout]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-t", ds, "-movflags", "+faststart", outputPath]);
         return args.ToArray();
     }
@@ -447,6 +670,15 @@ public sealed partial class FFmpegVideoStitchService
         var durs = new double[cuts.Count];
         for (var i = 0; i < durs.Length; i++) durs[i] = cuts[i].DurationSec > 0 && double.IsFinite(cuts[i].DurationSec) ? cuts[i].DurationSec : MultiDurationPlanner.ShotSeconds;
         var boundaries = AudioSfxEngine.TransitionBoundaries(durs);
+        if (clip.OnlyCutIndices is { } only)
+        {
+            // 지정 컷의 진입 경계만 남긴다 — boundaries[k] = 컷 k → k+1 경계(= 컷 k+1 진입)
+            var picked = new List<double>(only.Count);
+            for (var k = 0; k < boundaries.Length; k++)
+                for (var j = 0; j < only.Count; j++)
+                    if (only[j] == k + 1) { picked.Add(boundaries[k]); break; }
+            boundaries = picked.ToArray();
+        }
         if (boundaries.Length == 0) return null;
         double? srcDur = null;
         var prober = DurationProber ?? (_defaultRunner ? DefaultDurationProbeAsync : null);
@@ -469,7 +701,7 @@ public sealed partial class FFmpegVideoStitchService
     {
         var ffmpeg = SafeResolve();
         if (ffmpeg is null) return false;
-        var tmp = videoPath + BgmTempSuffix;
+        var tmp = SessionTemp(videoPath + BgmTempSuffix);
         try
         {
             var hasAudio = knownAudio || (await SafeProbeAsync(ffmpeg, videoPath, ct).ConfigureAwait(false))?.HasAudio == true;
@@ -477,7 +709,9 @@ public sealed partial class FFmpegVideoStitchService
             var legacy = !await SupportsAmixNormalizeAsync(ffmpeg, ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested) return false;
             var bgmFull = bgm is null ? null : Path.GetFullPath(bgm.Path);
-            var ran = await _run(ffmpeg, BuildMasterMixArgs(videoPath, bgmFull, sfx, durationSec, bgm?.VolumePct ?? StitchBgm.DefaultVolumePct, hasAudio, tmp, legacy, duck), ct).ConfigureAwait(false);
+            var mixArgs = await WithMeasuredLoudnessAsync(ffmpeg, BuildMasterMixArgs(videoPath, bgmFull, sfx, durationSec, bgm?.VolumePct ?? StitchBgm.DefaultVolumePct, hasAudio, tmp, legacy, duck), ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested) return false;
+            var ran = await _run(ffmpeg, mixArgs, ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested || !ran || !File.Exists(tmp) || new FileInfo(tmp).Length == 0)
             {
                 if (!ct.IsCancellationRequested && sfx.Credit is not null) OpenverseSfxProvider.InvalidateCachedFile(sfx.Path);   // 병합 불가 캐시 음원 폐기
@@ -508,5 +742,6 @@ public sealed partial class FFmpegVideoStitchService
             foreach (var f in Directory.EnumerateFiles(dir, Path.GetFileName(full) + MotionFilterCompiler.TempInfix + "*" + MotionFilterCompiler.SegmentExtension)) TryDelete(f);   // 하이브리드 TS 세그먼트
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { }
+        SweepStaleSessionDirs(full);   // 🧪 강제 종료로 남은 샌드박스 세션
     }
 }

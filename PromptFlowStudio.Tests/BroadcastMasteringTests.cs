@@ -369,14 +369,14 @@ public sealed class BroadcastMasteringTests : IDisposable
         Assert.Contains(":eval=frame", bgmChain);
         Assert.DoesNotContain("eval=frame", origChain);                                      // 나레이션/원본 오디오는 그대로
         Assert.True(bgmChain.IndexOf("afade=t=out", StringComparison.Ordinal) < bgmChain.IndexOf("eval=frame", StringComparison.Ordinal));
-        Assert.EndsWith("amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mix];[mix]" + FFmpegVideoStitchService.MasterLimiterFilter + "[aout]", g);
+        Assert.EndsWith("amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mix];[mix]" + FFmpegVideoStitchService.MasterOutputChain + "[aout]", g);
         Assert.Contains("alimiter=limit=0.95", FFmpegVideoStitchService.MasterLimiterFilter);
         Assert.Contains("level=0", FFmpegVideoStitchService.MasterLimiterFilter);            // 자동 메이크업 게인 금지
 
         var silent = Graph(FFmpegVideoStitchService.BuildBgmMixArgs("v.mp4", "b.mp3", 8, 50, videoHasAudio: false, "o.mp4", legacyAmix: false, w, masterLimiter: true));
-        Assert.EndsWith("eval=frame[mix];[mix]" + FFmpegVideoStitchService.MasterLimiterFilter + "[aout]", silent);
+        Assert.EndsWith("eval=frame[mix];[mix]" + FFmpegVideoStitchService.MasterOutputChain + "[aout]", silent);
         var legacy = Graph(FFmpegVideoStitchService.BuildBgmMixArgs("v.mp4", "b.mp3", 8, 50, videoHasAudio: true, "o.mp4", legacyAmix: true, null, masterLimiter: true));
-        Assert.EndsWith("dropout_transition=0,volume=2[mix];[mix]" + FFmpegVideoStitchService.MasterLimiterFilter + "[aout]", legacy);
+        Assert.EndsWith("dropout_transition=0,volume=2[mix];[mix]" + FFmpegVideoStitchService.MasterOutputChain + "[aout]", legacy);
 
         // 종전 오버로드 = 마스터링 없음(바이트 동일)
         var old = Graph(FFmpegVideoStitchService.BuildBgmMixArgs("v.mp4", "b.mp3", 8, 50, videoHasAudio: true, "o.mp4"));

@@ -144,6 +144,8 @@ public sealed class MainForm : Form
         {
             BrandOutroProvider = sp.GetService<PromptFlowStudio.Services.Engines.EngineConfigService>() is { } outroCfg ? () => outroCfg.BrandOutro : null,   // 🏁 선택형 브랜드 아웃트로(기본 OFF)
         });   // 멀티 컷 합본(concat 무손실) · 커머셜 로고/디스클레이머 번인 · ffmpeg 부재 시 가상 병합
+        services.AddSingleton(_ => new PromptFlowStudio.Services.Render.PhotoStoryService());   // 📸 포토 스토리 합성 엔진(사진 → 표준 클립 병렬 렌더 → 합본·마스터링 직결)
+        services.AddSingleton(sp => new PromptFlowStudio.ViewModels.PhotoStoryViewModel(sp.GetRequiredService<PromptFlowStudio.Services.Render.PhotoStoryService>()));   // 📸 포토 스토리 카드 덱 상태(화면 재진입 유지)
         services.AddSingleton<PromptFlowStudio.Services.Configuration.AppSettingsManager>();   // [⚙️ 환경설정] user_settings.json 우선 → appsettings 번들 기본값(ComfyUI 주소 · 기본 렌더 모드)
         services.AddTransient<PromptFlowStudio.ViewModels.SettingsViewModel>();                 // 환경설정 폼(키는 Wan/Gemini 암호화 저장소 위임)
         services.AddSingleton<PromptFlowStudio.Services.Publishing.IYouTubeShortsPublisher>(sp => PromptFlowStudio.Services.Publishing.YouTubeShortsPublisher.Create(sp.GetRequiredService<PromptFlowStudio.Services.Configuration.AppSettingsManager>(), sp.GetService<IConfiguration>()));   // 🚀 YouTube Shorts 발행(resumable · captions.insert · 토큰 자동 갱신 · 미구성 시 모의)

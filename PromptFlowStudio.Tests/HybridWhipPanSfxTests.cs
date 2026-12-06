@@ -306,7 +306,7 @@ public sealed class HybridWhipPanSfxTests : IDisposable
         Assert.Contains(FFmpegVideoStitchService.BuildDuckVolumeFilter(duck)!, bgm);                     // −8dB 덕킹은 BGM 트랙에만
         Assert.DoesNotContain("eval=frame", sfx);
         Assert.Contains("adelay=2750|2750", sfx);
-        Assert.EndsWith("[orig][bgm][sfx]amix=inputs=3:duration=first:dropout_transition=0:normalize=0," + FFmpegVideoStitchService.MasterLimiterFilter + "[aout]", g);
+        Assert.EndsWith("[orig][bgm][sfx]amix=inputs=3:duration=first:dropout_transition=0:normalize=0," + FFmpegVideoStitchService.MasterOutputChain + "[aout]", g);
         Assert.Equal("copy", args[Array.IndexOf(args, "-c:v") + 1]);                                     // 영상 무손실
 
         var legacy = Graph(FFmpegVideoStitchService.BuildMasterMixArgs("v.mp4", "bgm.mp3", plan, 9, 40, true, "o.mp4", legacyAmix: true, null));
@@ -316,7 +316,7 @@ public sealed class HybridWhipPanSfxTests : IDisposable
         var solo = FFmpegVideoStitchService.BuildMasterMixArgs("v.mp4", null, plan, 9, 40, videoHasAudio: false, "o.mp4", false, null);   // 무음 영상 · BGM 없음 = 효과음 단독
         Assert.DoesNotContain("-stream_loop", solo);
         Assert.StartsWith("[1:a]aresample", Graph(solo));
-        Assert.EndsWith("[sfx]" + FFmpegVideoStitchService.MasterLimiterFilter + "[aout]", Graph(solo));
+        Assert.EndsWith("[sfx]" + FFmpegVideoStitchService.MasterOutputChain + "[aout]", Graph(solo));
     }
 
     [Fact]

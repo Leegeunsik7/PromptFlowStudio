@@ -1,0 +1,350 @@
+@page "/photo-story"
+@using System.Globalization
+@using PromptFlowStudio.Services.Platform
+@using PromptFlowStudio.Services.Render
+@using PromptFlowStudio.ViewModels
+@inject PhotoStoryViewModel Vm
+@inject IFilePickerService Picker
+@inject PromptFlowStudio.Services.Studio.StudioFolderLinkService FolderLink
+@implements IDisposable
+
+<PageTitle>PromptFlow Studio · 포토 스토리</PageTitle>
+
+@* [PromptFlow Studio] 📸 포토 스토리 — 사진 최대 20장 → 모션·자막·무료 음악으로 시네마틱 스토리 영상을 FFmpeg 만으로 초고속 합성(AI 비디오 생성 없음).
+   카드 편집(순서·길이·1줄 자막·카메라 모션) · ✨ 스토리 리듬 자동 배치 · 💾 저장/📂 불러오기 · 📁 결과 폴더 열기. *@
+
+<div class="pst-wrap" data-photo-story="1">
+    <div class="pst-head">
+        <div class="pst-title">📸 포토 스토리</div>
+        <div class="pst-sub">사진을 최대 @(PhotoStoryComposer.MaxPhotos)장까지 올리면 카메라 모션·자막·로열티 프리 음악을 입혀 시네마틱 스토리 영상으로 바로 합성합니다 — AI 영상 생성을 거치지 않아 수십 초면 끝납니다.</div>
+    </div>
+
+    <div class="pst-bar">
+        <button class="pst-btn go" data-pst-add="1" disabled="@(Vm.IsBusy || !Vm.CanAddMore)" @onclick="AddPhotos" title="jpg · png · webp 사진을 여러 장 한꺼번에 고릅니다">📸 사진 추가</button>
+        <button class="pst-btn" data-pst-rhythm="1" disabled="@(Vm.IsBusy || Vm.Count == 0)" @onclick="() => Vm.AutoArrangeRhythm()" title="오프닝 → 전개(오빗·패럴랙스) → 휩 팬 전환 + 효과음 → 엔딩 아웃트로 흐름으로 모션과 길이를 자동 배분합니다">✨ 스토리 리듬 자동 배치</button>
+        <button class="pst-btn" data-pst-save="1" disabled="@(Vm.IsBusy || Vm.Count == 0)" @onclick="SaveStory">💾 스토리 저장</button>
+        <button class="pst-btn" data-pst-load="1" disabled="@Vm.IsBusy" @onclick="LoadStory">📂 불러오기</button>
+        <button class="pst-btn ghost" disabled="@(Vm.IsBusy || Vm.Count == 0)" @onclick="() => Vm.Clear()">🗑 전체 비우기</button>
+        <span class="pst-count" data-pst-count="1">@(Vm.Count) / @(PhotoStoryComposer.MaxPhotos)장</span>
+    </div>
+
+    <div class="pst-opts">
+        <label class="pst-field wide">
+            <span class="pst-lab">제목</span>
+            <input class="pst-input" maxlength="@PhotoStoryComposer.MaxTitleChars" value="@Vm.Project.Title" disabled="@Vm.IsBusy" placeholder="예: 우리 가족 제주 여행"
+                   @onchange="e => { Vm.Project.Title = e.Value?.ToString() ?? string.Empty; Vm.NotifyOptionsChanged(); }" />
+        </label>
+        <div class="pst-field">
+            <span class="pst-lab">화면</span>
+            <div class="pst-seg">
+                <button class="pst-segbtn @(Vm.Project.Vertical ? "" : "on")" disabled="@Vm.IsBusy" @onclick="() => SetVertical(false)">가로 1920×1080</button>
+                <button class="pst-segbtn @(Vm.Project.Vertical ? "on" : "")" disabled="@Vm.IsBusy" @onclick="() => SetVertical(true)">세로 1080×1920</button>
+            </div>
+        </div>
+        <label class="pst-field">
+            <span class="pst-lab">🎵 배경 음악(로열티 프리)</span>
+            <select class="pst-input" value="@Vm.Project.BgmId" disabled="@Vm.IsBusy" @onchange="OnBgmChanged">
+                <option value="@BuiltInBgmLibraryService.NoneId">없음</option>
+                @foreach (var preset in BuiltInBgmLibraryService.Presets)
+                {
+                    <option value="@preset.Id">@preset.Label</option>
+                }
+                <option value="@BuiltInBgmLibraryService.LocalFileId">내 음악 파일…</option>
+            </select>
+        </label>
+        @if (IsLocalBgm)
+        {
+            <div class="pst-field">
+                <span class="pst-lab">음악 파일</span>
+                <div class="pst-row">
+                    <button class="pst-btn sm" disabled="@Vm.IsBusy" @onclick="PickBgm">파일 선택</button>
+                    <span class="pst-hint">@(string.IsNullOrWhiteSpace(Vm.Project.BgmPath) ? "선택된 파일 없음" : System.IO.Path.GetFileName(Vm.Project.BgmPath))</span>
+                </div>
+            </div>
+        }
+        @if (HasBgm)
+        {
+            <label class="pst-field">
+                <span class="pst-lab">음악 음량 @(Vm.Project.BgmVolumePct)%</span>
+                <input type="range" class="pst-range" min="@StitchBgm.MinVolumePct" max="@StitchBgm.MaxVolumePct" step="5" value="@Vm.Project.BgmVolumePct" disabled="@Vm.IsBusy"
+                       @onchange="e => { if (int.TryParse(e.Value?.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var v)) { Vm.Project.BgmVolumePct = v; Vm.NotifyOptionsChanged(); } }" />
+            </label>
+        }
+        <div class="pst-field">
+            <span class="pst-lab">마스터링</span>
+            <div class="pst-row">
+                <label class="pst-check"><input type="checkbox" checked="@Vm.Project.CinematicGrade" disabled="@Vm.IsBusy" @onchange="e => { Vm.Project.CinematicGrade = e.Value is true; Vm.NotifyOptionsChanged(); }" /> 🎨 시네마틱 색보정</label>
+                <label class="pst-check" title="휩 팬 전환 포인트에 Openverse CC0/PDM 전환 효과음을 넣습니다(출처는 결과 폴더 credits.md)"><input type="checkbox" checked="@Vm.Project.TransitionSfx" disabled="@Vm.IsBusy" @onchange="e => { Vm.Project.TransitionSfx = e.Value is true; Vm.NotifyOptionsChanged(); }" /> 🔊 전환 효과음</label>
+                <label class="pst-check"><input type="checkbox" checked="@Vm.Project.BrandOutro" disabled="@Vm.IsBusy" @onchange="e => { Vm.Project.BrandOutro = e.Value is true; Vm.NotifyOptionsChanged(); }" /> 🏁 브랜드 아웃트로 1.5초</label>
+            </div>
+        </div>
+        @if (Vm.Project.BrandOutro)
+        {
+            <label class="pst-field">
+                <span class="pst-lab">아웃트로 이름(비우면 제목)</span>
+                <input class="pst-input" maxlength="@BrandOutro.MaxTextLength" value="@Vm.Project.OutroCompany" disabled="@Vm.IsBusy"
+                       @onchange="e => { Vm.Project.OutroCompany = e.Value?.ToString(); Vm.NotifyOptionsChanged(); }" />
+            </label>
+            <label class="pst-field">
+                <span class="pst-lab">아웃트로 한 줄 문구</span>
+                <input class="pst-input" maxlength="@BrandOutro.MaxTextLength" value="@Vm.Project.OutroSlogan" disabled="@Vm.IsBusy"
+                       @onchange="e => { Vm.Project.OutroSlogan = e.Value?.ToString(); Vm.NotifyOptionsChanged(); }" />
+            </label>
+        }
+    </div>
+
+    @if (Vm.Count == 0)
+    {
+        <div class="pst-empty">
+            <div class="pst-empty-ic">🖼️</div>
+            <div>아직 사진이 없습니다. <b>📸 사진 추가</b>로 여러 장을 한꺼번에 불러오세요.</div>
+            <div class="pst-hint">jpg · png · webp · 최대 @(PhotoStoryComposer.MaxPhotos)장</div>
+        </div>
+    }
+    else
+    {
+        <div class="pst-grid" data-pst-grid="1">
+            @for (var idx = 0; idx < Vm.Cards.Count; idx++)
+            {
+                var i = idx;
+                var card = Vm.Cards[i];
+                var thumb = PhotoStoryThumbnailCache.TryGetCached(card.ImagePath);
+                var isWhip = i > 0 && string.Equals(card.MotionKey, PromptFlowStudio.Services.Storyboard.CinematicMotionPresets.WhipPan.Key, StringComparison.Ordinal);
+                <div class="pst-card @(isWhip ? "whip" : "")" @key="card">
+                    <div class="pst-thumb">
+                        @if (thumb is not null) { <img src="@thumb" alt="" loading="lazy" /> }
+                        else { <span class="pst-thumb-ph">🖼️</span> }
+                        <span class="pst-no">@(i + 1)</span>
+                        @if (isWhip) { <span class="pst-tag" title="이 사진으로 넘어올 때 0.3초 휩 팬 전환">🌀 전환</span> }
+                    </div>
+                    <div class="pst-name" title="@card.ImagePath">@System.IO.Path.GetFileName(card.ImagePath)</div>
+                    <div class="pst-row tight">
+                        <button class="pst-ico" disabled="@(Vm.IsBusy || i == 0)" @onclick="() => Vm.Move(i, -1)" title="앞으로 이동">◀</button>
+                        <button class="pst-ico" disabled="@(Vm.IsBusy || i == Vm.Count - 1)" @onclick="() => Vm.Move(i, 1)" title="뒤로 이동">▶</button>
+                        <span class="pst-grow"></span>
+                        <button class="pst-ico del" disabled="@Vm.IsBusy" @onclick="() => Vm.Remove(i)" title="이 사진 삭제">✕</button>
+                    </div>
+                    <label class="pst-cfield">
+                        <span class="pst-clab">컷 길이 @(card.DurationSec.ToString("0.0", CultureInfo.InvariantCulture))초</span>
+                        <input type="range" class="pst-range" min="@Num(PhotoStoryComposer.MinCutSec)" max="@Num(PhotoStoryComposer.MaxCutSec)" step="0.1" value="@Num(card.DurationSec)" disabled="@Vm.IsBusy"
+                               @onchange="e => { if (double.TryParse(e.Value?.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var v)) Vm.SetDuration(i, v); }" />
+                    </label>
+                    <input class="pst-input sm" maxlength="@PhotoStoryComposer.MaxCaptionChars" value="@card.Caption" disabled="@Vm.IsBusy" placeholder="1줄 스토리 자막(선택)"
+                           @onchange="e => Vm.SetCaption(i, e.Value?.ToString())" />
+                    <select class="pst-input sm" value="@card.MotionKey" disabled="@Vm.IsBusy" @onchange="e => Vm.SetMotion(i, e.Value?.ToString())" title="카메라 모션">
+                        @foreach (var opt in PhotoStoryComposer.MotionOptions)
+                        {
+                            <option value="@opt.Key">🎥 @opt.Label</option>
+                        }
+                    </select>
+                </div>
+            }
+        </div>
+    }
+
+    <div class="pst-foot">
+        <div class="pst-row">
+            @if (Vm.IsBusy)
+            {
+                <button class="pst-btn" data-pst-cancel="1" @onclick="() => Vm.Cancel()">⏹ 취소</button>
+            }
+            else
+            {
+                <button class="pst-btn go big" data-pst-render="1" disabled="@(Vm.Count == 0)" @onclick="Render">🚀 포토 스토리 만들기</button>
+            }
+            @if (Vm.Count > 0)
+            {
+                <span class="pst-plan">예상 @(Vm.EstimatedSeconds.ToString("0.0", CultureInfo.InvariantCulture))초 · 휩 팬 전환 @(Vm.WhipTransitionCount)곳</span>
+            }
+            @if (Vm.LastOutputPath is { } done && !Vm.IsBusy)
+            {
+                <button class="pst-btn" data-pst-reveal="1" @onclick="() => Reveal(done)" title="탐색기에서 완성 파일을 선택한 상태로 엽니다">📁 결과 폴더 열기</button>
+            }
+        </div>
+        @if (Vm.IsBusy)
+        {
+            <div class="pst-prog" role="progressbar" aria-valuemin="0" aria-valuemax="@Vm.ProgressTotal" aria-valuenow="@Vm.ProgressDone">
+                <div class="pst-prog-bar" style="width:@(ProgressPct)%"></div>
+            </div>
+            <div class="pst-hint">@(Vm.ProgressStage) @(Vm.ProgressDone)/@(Vm.ProgressTotal)</div>
+        }
+        @if (!string.IsNullOrEmpty(Vm.Status))
+        {
+            <div class="pst-status @(Vm.StatusIsError ? "err" : "")" role="status" data-pst-status="1">@Vm.Status</div>
+        }
+        @if (!_ffmpegOk)
+        {
+            <div class="pst-status err">FFmpeg 를 찾을 수 없습니다 — 환경설정에서 FFmpeg 경로를 지정하면 합성할 수 있습니다.</div>
+        }
+    </div>
+</div>
+
+<style>
+    .pst-wrap{display:flex; flex-direction:column; gap:14px; padding:20px; max-width:1280px}
+    .pst-title{font-size:18px; font-weight:900; color:var(--text-primary)}
+    .pst-sub{font-size:12.5px; color:var(--text-secondary); margin-top:6px; line-height:1.6em; word-break:keep-all}
+    .pst-bar,.pst-row{display:flex; align-items:center; gap:8px; flex-wrap:wrap}
+    .pst-row.tight{gap:4px}
+    .pst-grow{flex:1}
+    .pst-count{margin-left:auto; font:800 12px var(--mono); color:#7dd3fc}
+    .pst-btn{font:800 12.5px Pretendard,'Malgun Gothic',sans-serif; padding:10px 16px; border-radius:11px; cursor:pointer; border:1px solid var(--line); background:var(--card-2); color:var(--text-secondary)}
+    .pst-btn:hover:not(:disabled){border-color:var(--accent); color:var(--text-primary)}
+    .pst-btn:disabled{opacity:.5; cursor:not-allowed}
+    .pst-btn.go{border:none; color:#fff; background:linear-gradient(135deg,#0ea5e9,#6366f1)}
+    .pst-btn.big{padding:12px 22px; font-size:13.5px}
+    .pst-btn.sm{padding:7px 12px; font-size:11.5px}
+    .pst-btn.ghost{background:none}
+    .pst-opts{display:grid; grid-template-columns:repeat(auto-fill,minmax(250px,1fr)); gap:12px; padding:16px; border-radius:16px; border:1px solid var(--line); background:var(--card)}
+    .pst-field{display:flex; flex-direction:column; gap:6px; min-width:0}
+    .pst-field.wide{grid-column:span 2}
+    .pst-lab{font:800 11px var(--mono); color:var(--text-muted)}
+    .pst-input{width:100%; box-sizing:border-box; font:600 12.5px Pretendard,'Malgun Gothic',sans-serif; padding:9px 11px; border-radius:10px; border:1px solid var(--line); background:var(--card-2); color:var(--text-primary)}
+    .pst-input.sm{padding:7px 9px; font-size:11.5px}
+    .pst-input:disabled{opacity:.6}
+    .pst-range{width:100%}
+    .pst-check{display:inline-flex; align-items:center; gap:5px; font:700 12px Pretendard,'Malgun Gothic',sans-serif; color:var(--text-secondary); cursor:pointer}
+    .pst-seg{display:inline-flex; background:var(--card-2); border:1px solid var(--line); border-radius:12px; padding:3px; gap:3px; flex-wrap:wrap}
+    .pst-segbtn{font:800 11.5px Pretendard,'Malgun Gothic',sans-serif; padding:7px 12px; border-radius:9px; border:none; background:none; color:var(--text-secondary); cursor:pointer}
+    .pst-segbtn.on{color:#fff; background:linear-gradient(135deg,#0ea5e9,#6366f1)}
+    .pst-segbtn:disabled{opacity:.5; cursor:not-allowed}
+    .pst-hint{font-size:11.5px; color:var(--text-muted)}
+    .pst-empty{display:flex; flex-direction:column; align-items:center; gap:8px; padding:44px 20px; border-radius:16px; border:1px dashed var(--line); color:var(--text-secondary); font-size:13px; text-align:center}
+    .pst-empty-ic{font-size:34px}
+    .pst-grid{display:grid; grid-template-columns:repeat(auto-fill,minmax(210px,1fr)); gap:12px}
+    .pst-card{display:flex; flex-direction:column; gap:7px; padding:10px; border-radius:14px; border:1px solid var(--line); background:var(--card); min-width:0}
+    .pst-card.whip{border-color:color-mix(in srgb,#6366f1 60%,var(--line))}
+    .pst-thumb{position:relative; aspect-ratio:16/9; border-radius:10px; overflow:hidden; background:var(--card-2); display:flex; align-items:center; justify-content:center}
+    .pst-thumb img{width:100%; height:100%; object-fit:cover; display:block}
+    .pst-thumb-ph{font-size:26px; opacity:.6}
+    .pst-no{position:absolute; left:6px; top:6px; min-width:20px; height:20px; padding:0 5px; box-sizing:border-box; border-radius:10px; font:800 11px var(--mono); line-height:20px; text-align:center; color:#fff; background:rgba(0,0,0,.62)}
+    .pst-tag{position:absolute; right:6px; top:6px; padding:2px 7px; border-radius:9px; font:800 10.5px Pretendard,'Malgun Gothic',sans-serif; color:#fff; background:rgba(99,102,241,.88)}
+    .pst-name{font:700 11.5px var(--mono); color:var(--text-secondary); white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+    .pst-ico{width:28px; height:26px; border-radius:8px; border:1px solid var(--line); background:var(--card-2); color:var(--text-secondary); cursor:pointer; font-size:11px}
+    .pst-ico:hover:not(:disabled){border-color:var(--accent); color:var(--text-primary)}
+    .pst-ico:disabled{opacity:.4; cursor:not-allowed}
+    .pst-ico.del:hover:not(:disabled){border-color:#ef4444; color:#ef4444}
+    .pst-cfield{display:flex; flex-direction:column; gap:3px}
+    .pst-clab{font:700 11px var(--mono); color:var(--text-muted)}
+    .pst-foot{display:flex; flex-direction:column; gap:9px; padding:16px; border-radius:16px; border:1px solid var(--line); background:var(--card)}
+    .pst-plan{font:700 12px var(--mono); color:#7dd3fc}
+    .pst-prog{height:8px; border-radius:4px; background:var(--card-2); border:1px solid var(--line); overflow:hidden}
+    .pst-prog-bar{height:100%; background:linear-gradient(135deg,#0ea5e9,#6366f1); transition:width .2s}
+    .pst-status{font-size:12.5px; color:#22c55e; line-height:1.6em; word-break:keep-all}
+    .pst-status.err{color:#f59e0b}
+    @@media (max-width:720px){ .pst-wrap{padding:12px} .pst-field.wide{grid-column:auto} .pst-count{margin-left:0} }
+    @@media (prefers-reduced-motion:reduce){ .pst-prog-bar{transition:none} }
+</style>
+
+@code {
+    private bool _ffmpegOk = true;
+    private bool _disposed;
+
+    private bool IsLocalBgm => string.Equals(Vm.Project.BgmId, BuiltInBgmLibraryService.LocalFileId, StringComparison.OrdinalIgnoreCase);
+    private bool HasBgm => !string.IsNullOrWhiteSpace(Vm.Project.BgmId) && !string.Equals(Vm.Project.BgmId, BuiltInBgmLibraryService.NoneId, StringComparison.OrdinalIgnoreCase);
+
+    private string ProgressPct
+        => (Vm.ProgressTotal > 0 ? Math.Clamp(Vm.ProgressDone * 100.0 / Vm.ProgressTotal, 0, 100) : 0).ToString("0.#", CultureInfo.InvariantCulture);
+
+    private static string Num(double v) => v.ToString("0.0", CultureInfo.InvariantCulture);
+
+    protected override void OnInitialized()
+    {
+        Vm.Changed += OnVmChanged;
+        _ffmpegOk = Vm.IsFfmpegAvailable;
+        WarmThumbnails();
+    }
+
+    // ViewModel 알림은 합성 중 백그라운드 스레드에서 온다 → 렌더러 스레드로 마샬링
+    private void OnVmChanged()
+    {
+        if (_disposed) return;
+        _ = InvokeAsync(StateHasChanged);
+    }
+
+    /// <summary>카드 썸네일을 백그라운드에서 만든 뒤 한 번에 다시 그린다(사진 디코딩이 UI 스레드를 막지 않게).</summary>
+    private void WarmThumbnails()
+    {
+        var paths = new List<string>(Vm.Count);
+        for (var i = 0; i < Vm.Cards.Count; i++)
+            if (PhotoStoryThumbnailCache.TryGetCached(Vm.Cards[i].ImagePath) is null) paths.Add(Vm.Cards[i].ImagePath);
+        if (paths.Count == 0) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                for (var i = 0; i < paths.Count && !_disposed; i++) PhotoStoryThumbnailCache.GetOrCreate(paths[i]);
+                if (!_disposed) await InvokeAsync(StateHasChanged);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("PhotoStory.Thumbnails", ex); }   // 백그라운드 예외 격리
+        });
+    }
+
+    private void AddPhotos()
+    {
+        var picked = Picker.PickFiles("포토 스토리 사진 선택(최대 " + PhotoStoryComposer.MaxPhotos.ToString(CultureInfo.InvariantCulture) + "장)", PhotoStoryComposer.PickerFilter);
+        if (picked.Length == 0) return;
+        Vm.AddPhotos(picked);
+        WarmThumbnails();
+    }
+
+    private void SetVertical(bool vertical)
+    {
+        Vm.Project.Vertical = vertical;
+        Vm.NotifyOptionsChanged();
+    }
+
+    private void OnBgmChanged(ChangeEventArgs e)
+    {
+        Vm.Project.BgmId = e.Value?.ToString() ?? BuiltInBgmLibraryService.NoneId;
+        Vm.NotifyOptionsChanged();
+    }
+
+    private void PickBgm()
+    {
+        var p = Picker.PickFile("배경 음악 파일 선택", "오디오 (*.mp3;*.wav;*.m4a;*.aac;*.ogg;*.flac)|*.mp3;*.wav;*.m4a;*.aac;*.ogg;*.flac|모든 파일 (*.*)|*.*");
+        if (string.IsNullOrWhiteSpace(p)) return;
+        Vm.Project.BgmPath = p;
+        Vm.NotifyOptionsChanged();
+    }
+
+    private void SaveStory()
+    {
+        var name = string.IsNullOrWhiteSpace(Vm.Project.Title) ? "photostory" : SafeFileName(Vm.Project.Title);
+        var path = System.IO.Path.Combine(PhotoStoryViewModel.DefaultFolder, name + "_" + DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture) + PhotoStoryComposer.ProjectExtension);
+        if (Vm.Save(path)) FolderLink.Reveal(path);
+    }
+
+    private void LoadStory()
+    {
+        var dir = PhotoStoryViewModel.DefaultFolder;
+        var file = Picker.PickFile("포토 스토리 불러오기", "포토 스토리 (*" + PhotoStoryComposer.ProjectExtension + ")|*" + PhotoStoryComposer.ProjectExtension + "|JSON (*.json)|*.json", System.IO.Directory.Exists(dir) ? dir : null);
+        if (string.IsNullOrWhiteSpace(file)) return;
+        if (Vm.Load(file)) WarmThumbnails();
+    }
+
+    private async Task Render()
+    {
+        _ffmpegOk = Vm.IsFfmpegAvailable;
+        await Vm.RenderAsync();
+    }
+
+    private void Reveal(string path)
+    {
+        if (!FolderLink.Reveal(path)) FolderLink.OpenFolder(PhotoStoryViewModel.DefaultFolder);
+    }
+
+    private static string SafeFileName(string title)
+    {
+        var bad = System.IO.Path.GetInvalidFileNameChars();
+        var sb = new System.Text.StringBuilder(title.Length);
+        foreach (var ch in title.Trim()) sb.Append(Array.IndexOf(bad, ch) >= 0 || char.IsControl(ch) ? '_' : ch);
+        var s = sb.ToString().TrimEnd('.', ' ');
+        return s.Length == 0 ? "photostory" : s.Length > 40 ? s[..40] : s;
+    }
+
+    public void Dispose()
+    {
+        _disposed = true;
+        Vm.Changed -= OnVmChanged;
+    }
+}

@@ -31,4 +31,24 @@ public sealed class FilePickerService(Control owner) : IFilePickerService
         try { return owner.InvokeRequired ? (string?)owner.Invoke(Show) : Show(); }
         catch (Exception ex) { Program.Log("FilePicker.PickFile", ex); return null; }
     }
+
+    /// <inheritdoc/>
+    public string[] PickFiles(string title, string filter, string? initialDir = null)
+    {
+        string[] Show()
+        {
+            using var dlg = new OpenFileDialog
+            {
+                Title = string.IsNullOrWhiteSpace(title) ? "파일 선택" : title,
+                Filter = string.IsNullOrWhiteSpace(filter) ? "모든 파일 (*.*)|*.*" : filter,
+                CheckFileExists = true,
+                Multiselect = true,
+            };
+            if (!string.IsNullOrWhiteSpace(initialDir) && System.IO.Directory.Exists(initialDir)) dlg.InitialDirectory = initialDir!;
+            return dlg.ShowDialog(owner) == DialogResult.OK ? dlg.FileNames : [];
+        }
+
+        try { return owner.InvokeRequired ? (string[])owner.Invoke(Show) : Show(); }
+        catch (Exception ex) { Program.Log("FilePicker.PickFiles", ex); return []; }
+    }
 }
