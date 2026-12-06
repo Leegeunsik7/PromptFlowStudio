@@ -69,7 +69,20 @@
         {
             <div class="es-pathrow es-lr-path">
                 <input class="es-in mono" @bind="_outroLogo" spellcheck="false" placeholder="로고 이미지(.png/.jpg) — 비우면 문구만" title="아웃트로 중앙 로고 이미지" />
-                <button class="es-browse" @onclick="BrowseOutroLogo" title="로고 이미지 찾기">📁 찾기</button>
+                <button class="es-browse" data-brand-outro-pick="1" @onclick="BrowseOutroLogo" title="어두운 배경용 흰색 공식 마크(PNG 투명 배경 권장)">🖼️ 로고 파일 선택</button>
+            </div>
+            <div class="es-outro-logo" data-brand-outro-preview="1">
+                <div class="es-outro-thumb">
+                    @if (OutroLogoPreview() is { } src)
+                    {
+                        <img src="@src" alt="아웃트로 로고 미리보기" />
+                    }
+                    else
+                    {
+                        <span>로고 없음</span>
+                    }
+                </div>
+                <span class="es-outro-name mono" title="@(_outroLogo)">@(OutroLogoLabel())</span>
             </div>
             <div class="es-pathrow es-lr-path">
                 <input class="es-in" @bind="_outroCompany" maxlength="60" placeholder="기업명 (예: ANG TECH)" title="아웃트로 하단 기업명" />
@@ -172,6 +185,11 @@
     .es-in:focus{border-color:var(--accent,#f59e0b);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent,#f59e0b) 15%,transparent)}
     .es-pathrow{display:flex;gap:7px}
     .es-browse{flex:0 0 auto;appearance:none;cursor:pointer;font-family:inherit;font-size:12px;font-weight:700;color:var(--ink,#e6eefc);background:rgba(148,163,184,.12);border:1px solid var(--line,rgba(148,163,184,.28));border-radius:10px;padding:0 12px}
+    .es-outro-logo{display:flex;align-items:center;gap:10px;margin:2px 0 6px}
+    .es-outro-thumb{flex:0 0 auto;width:96px;height:54px;border-radius:8px;border:1px solid var(--line,rgba(148,163,184,.28));background:#0b1630;display:flex;align-items:center;justify-content:center;overflow:hidden}
+    .es-outro-thumb img{max-width:88%;max-height:80%;object-fit:contain}
+    .es-outro-thumb span{font-size:11px;color:rgba(230,238,252,.55)}
+    .es-outro-name{font-size:12px;color:var(--ink,#e6eefc);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
     .es-browse:hover{border-color:var(--accent,#f59e0b);color:var(--accent,#fbbf24)}
 
     .es-testrow{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:3px}
@@ -279,6 +297,40 @@
     {
         var p = Picker.PickFile("아웃트로 로고 이미지 선택", "이미지 (*.png;*.jpg;*.jpeg;*.webp)|*.png;*.jpg;*.jpeg;*.webp|모든 파일 (*.*)|*.*");
         if (!string.IsNullOrEmpty(p)) { _outroLogo = p; SaveOutro(); }
+    }
+
+    // 🖼️ 로고 미리보기 — 경로 변경 시에만 1회 읽어 data URI 캐시(WebView 는 로컬 파일 직접 참조 불가) · 2MB 초과/부재는 파일명만
+    private const long OutroPreviewMaxBytes = 2L * 1024 * 1024;
+    private string? _outroPreviewPath, _outroPreviewSrc;
+
+    private string? OutroLogoPreview()
+    {
+        var p = (_outroLogo ?? "").Trim();
+        if (string.Equals(p, _outroPreviewPath, StringComparison.Ordinal)) return _outroPreviewSrc;
+        _outroPreviewPath = p;
+        _outroPreviewSrc = null;
+        try
+        {
+            if (p.Length > 0 && File.Exists(p) && new FileInfo(p).Length <= OutroPreviewMaxBytes)
+            {
+                var mime = Path.GetExtension(p).ToLowerInvariant() switch
+                {
+                    ".jpg" or ".jpeg" => "image/jpeg",
+                    ".webp" => "image/webp",
+                    _ => "image/png",
+                };
+                _outroPreviewSrc = "data:" + mime + ";base64," + Convert.ToBase64String(File.ReadAllBytes(p));
+            }
+        }
+        catch (Exception ex) { Program.Log("EngineSettings.OutroPreview", ex); }
+        return _outroPreviewSrc;
+    }
+
+    private string OutroLogoLabel()
+    {
+        var p = (_outroLogo ?? "").Trim();
+        if (p.Length == 0) return "로고 미지정 — 문구만 합성";
+        return File.Exists(p) ? "✅ " + Path.GetFileName(p) : "⚠ 파일 없음: " + Path.GetFileName(p);
     }
 
     private void SaveOutro()

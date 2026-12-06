@@ -36,6 +36,14 @@ public sealed class ComfyUiVideoEngine(EngineConfigService engines) : IVideoGene
     // 다운로드 전용(요청 타임아웃 30s · 지수 백오프 재시도는 PrepareI2vImageAsync 가 담당).
     private static readonly HttpClient s_http = new() { Timeout = TimeSpan.FromSeconds(30) };
 
+    /// <summary>
+    /// 로컬 CLI(<c>comfy_wan_cli.py</c>) 1컷 렌더 상한 — Auto-QC 재렌더(최대 2회×5분) + 콜드 모델 로드 여유 → 1800초(30분).
+    /// 반드시 ≥ <see cref="MinLocalRenderTimeoutSeconds"/>. 초과 시 프로세스 종료 후 Failed(사용자 취소와 구분).
+    /// </summary>
+    public static readonly TimeSpan LocalRenderTimeout = TimeSpan.FromSeconds(1800);
+    /// <summary>Auto-QC 1회 재렌더를 수용하는 최소 렌더 상한(25분).</summary>
+    public const int MinLocalRenderTimeoutSeconds = 1500;
+
     private string? Exe => engines.Resolve(EngineKeys.VideoCli);
     public bool Enabled => Exe is not null;
 
@@ -127,11 +135,16 @@ public sealed class ComfyUiVideoEngine(EngineConfigService engines) : IVideoGene
                 try { progress.Report(new(WanTaskStatus.Running, "로컬 GPU 렌더 중…", pct, 0, sw.Elapsed, null)); }
                 catch (Exception ex) { Program.Log("ComfyUiVideoEngine.Progress", ex); }
             };
-            var runTask = ProcessRunner.RunAsync(exe, args, workingDir: Path.GetDirectoryName(exe), onLine: onLine, ct: ct);
+            // ⏱ 렌더 데드라인(Auto-QC 재렌더 최대 2회×5분 + 모델 로드 여유 수용) — 사용자 취소와 구분해 Failed 로 보고
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(LocalRenderTimeout);
+            var runTask = ProcessRunner.RunAsync(exe, args, workingDir: Path.GetDirectoryName(exe), onLine: onLine, ct: deadline.Token);
             await HeartbeatWhileRunningAsync(runTask, progress, sw, HeartbeatInterval, ct).ConfigureAwait(false);
             var r = await runTask.ConfigureAwait(false);
             if (ct.IsCancellationRequested)
                 return new(false, WanTaskStatus.Canceled, null, "취소됨", null, sw.Elapsed);
+            if (deadline.IsCancellationRequested)
+                return new(false, WanTaskStatus.Failed, null, "로컬 엔진 렌더 타임아웃(" + ((int)LocalRenderTimeout.TotalSeconds).ToString(System.Globalization.CultureInfo.InvariantCulture) + "초 초과)", null, sw.Elapsed);
             if (!r.Ok || !File.Exists(outPath) || new FileInfo(outPath).Length == 0)
                 return new(false, WanTaskStatus.Failed, null, "로컬 엔진 생성 실패: " + Tail(r.StdErr), null, sw.Elapsed);
 

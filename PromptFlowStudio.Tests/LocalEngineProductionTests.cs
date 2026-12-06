@@ -83,6 +83,13 @@ public sealed class LocalEngineProductionTests : IDisposable
     }
 
     [Fact]
+    public void LocalRenderTimeout_CoversAutoQcRerender()
+    {
+        Assert.True(ComfyUiVideoEngine.LocalRenderTimeout.TotalSeconds >= ComfyUiVideoEngine.MinLocalRenderTimeoutSeconds);
+        Assert.True(ComfyUiVideoEngine.MinLocalRenderTimeoutSeconds >= 1500);   // Auto-QC 재렌더 2회×5분 + 콜드 로드
+    }
+
+    [Fact]
     public void ComfyBacked_AndQcTemplate_WiredOnlyForWanWrapper()
     {
         var wan = new[] { @"D:\Project\PromptFlowStudioTools\comfy_wan_cli.py", "--prompt", "{prompt}" };

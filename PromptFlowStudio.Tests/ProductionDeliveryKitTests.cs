@@ -125,6 +125,16 @@ public sealed class ProductionDeliveryKitTests : IDisposable
     }
 
     [Fact]
+    public void SubtitleBurn_DefaultsToMalgunGothic_WhenNoFontFile()
+    {
+        Assert.Equal("Malgun Gothic", FFmpegVideoStitchService.SubtitleFontFamilyFor(null));
+        Assert.Equal("Malgun Gothic", FFmpegVideoStitchService.SubtitleFontFamilyFor(@"C:\fonts\unknown.ttf"));
+        Assert.StartsWith("FontName=Malgun Gothic,", FFmpegVideoStitchService.BuildSubtitleForceStyle(" "), StringComparison.Ordinal);
+        var vf = FFmpegVideoStitchService.BuildSubtitleBurnArgs("in.mp4", "sub.srt", null, "out.mp4");
+        Assert.Contains(vf, a => a.Contains("force_style='FontName=Malgun Gothic,", StringComparison.Ordinal) && a.Contains("charenc=UTF-8", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void BrandOutro_Usability_AndTextCleaning()
     {
         Assert.False(new BrandOutro(null, " ", null).IsUsable(_ => true));
@@ -396,6 +406,13 @@ public sealed class ProductionDeliveryKitTests : IDisposable
         var panel = File.ReadAllText(Path.Combine(root, "PromptFlowStudio", "Blazor", "Components", "Common", "EngineSettingsPanel.razor"));
         Assert.Contains("EngineConfigService.ToggleBrandOutro", panel, StringComparison.Ordinal);
         Assert.Contains("Engines.SetBrandOutroContent(", panel, StringComparison.Ordinal);
+        Assert.Contains("🖼️ 로고 파일 선택", panel, StringComparison.Ordinal);
+        Assert.Contains("data-brand-outro-preview=\"1\"", panel, StringComparison.Ordinal);
+        Assert.Contains("OutroLogoPreview()", panel, StringComparison.Ordinal);
+        var bat = File.ReadAllText(Path.Combine(root, "Start_PromptFlowStudio.bat"));
+        Assert.StartsWith("@echo off", bat, StringComparison.Ordinal);
+        Assert.Contains("chcp 65001 >nul", bat, StringComparison.Ordinal);
+        Assert.Contains("start \"\" ", bat, StringComparison.Ordinal);   // 비동기 실행 → CMD 창 즉시 종료
         var main = File.ReadAllText(Path.Combine(root, "PromptFlowStudio", "MainForm.cs"));
         Assert.Contains("WakeLock = sp.GetRequiredService<PromptFlowStudio.Services.Render.RenderWakeLockService>()", main, StringComparison.Ordinal);
         Assert.Contains("BrandOutroProvider = ", main, StringComparison.Ordinal);
