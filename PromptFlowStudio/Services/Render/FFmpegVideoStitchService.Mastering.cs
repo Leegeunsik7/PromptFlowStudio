@@ -51,6 +51,19 @@ public sealed partial class FFmpegVideoStitchService
     /// </summary>
     public FfmpegLoudnessProber? LoudnessProber { get; init; }
 
+    /// <summary>
+    /// ⚡ 초고속 프리뷰 모드 — 라우드니스 실측(2패스)을 건너뛰어 1패스 <c>loudnorm</c> 만 걸고, 하이브리드 세그먼트(모션 · 휩 팬 묶음 · 정규화)를
+    /// <c>ultrafast</c> 로 인코딩한다(프리뷰 스틸 클립과 같은 인코더 설정 → 직통 복사 컷과 섞여도 스트림 파라미터가 같다). 기본 false = 본 렌더.
+    /// </summary>
+    public bool FastPreview { get; set; }
+
+    /// <summary>
+    /// ⚡ 신뢰 컷 규격 — 호출자가 방금 직접 만든 표준 클립(h264 · yuv420p · 정방 픽셀 · 이 해상도/프레임률 · 무음)만 넘길 때 지정하면
+    /// 컷별 ffprobe(길이 · 해상도 · 스트림 규격 — 컷당 3회)를 생략하고 이 값을 쓴다. 컷의 <see cref="StitchCut.DurationSec"/> 는 실제 프레임 길이여야 한다.
+    /// 기본 null = 종전대로 전부 실측(외부에서 온 컷은 반드시 null).
+    /// </summary>
+    public StitchProbe? TrustedCuts { get; set; }
+
     /// <summary><c>loudnorm=…:print_format=json</c> 의 stderr 출력에서 마지막 JSON 객체를 파싱. 무음(<c>-inf</c>)·형식 위반은 null.</summary>
     public static LoudnessMeasurement? ParseLoudnormJson(string? stderr)
     {
@@ -130,6 +143,7 @@ public sealed partial class FFmpegVideoStitchService
     /// <summary>실측 가능하면 2패스 선형 정규화 인자로, 아니면(주입 실행기 · 측정 실패 · 무음) 단일 패스 인자 그대로.</summary>
     private async Task<string[]> WithMeasuredLoudnessAsync(string ffmpeg, string[] mixArgs, CancellationToken ct)
     {
+        if (FastPreview) return mixArgs;   // ⚡ 프리뷰 = 1패스 오디오(실측 생략)
         var prober = LoudnessProber ?? (_defaultRunner ? DefaultLoudnessProbeAsync : null);
         if (prober is null || BuildLoudnessMeasureArgs(mixArgs) is not { } measureArgs) return mixArgs;
         try
@@ -470,7 +484,7 @@ public sealed partial class FFmpegVideoStitchService
             var known = false;
             for (var i = 0; i < n; i++)
             {
-                probes[i] = await SafeProbeAsync(ffmpeg, cuts[i].VideoPath, ct).ConfigureAwait(false);
+                probes[i] = TrustedCuts ?? await SafeProbeAsync(ffmpeg, cuts[i].VideoPath, ct).ConfigureAwait(false);
                 known |= probes[i] is { Width: > 0, Height: > 0 };
             }
             if (ct.IsCancellationRequested) return canceled;
@@ -520,7 +534,7 @@ public sealed partial class FFmpegVideoStitchService
                     for (var k = 0; k < inputs.Length; k++) { inputs[k] = Path.GetFullPath(cuts[s + k].VideoPath); gd[k] = dur[s + k]; }
                     filters[0] = motionFilter;
                     temps.Add(tmp);
-                    var okGroup = await _run(ffmpeg, MotionFilterCompiler.BuildWhipPanGroupArgs(inputs, filters, gd, w, h, audio, tmp), ct).ConfigureAwait(false);
+                    var okGroup = await _run(ffmpeg, MotionFilterCompiler.BuildWhipPanGroupArgs(inputs, filters, gd, w, h, audio, tmp, FastPreview), ct).ConfigureAwait(false);
                     if (ct.IsCancellationRequested) return canceled;
                     if (!okGroup || !File.Exists(tmp) || new FileInfo(tmp).Length == 0) return default;
                     if (motionFilter is not null) motion++;
@@ -534,15 +548,16 @@ public sealed partial class FFmpegVideoStitchService
                 if (motionFilter is not null)
                 {
                     temps.Add(tmp);
-                    var okMotion = await _run(ffmpeg, MotionFilterCompiler.BuildStandardSegmentArgs(src, motionFilter, w, h, audio, tmp), ct).ConfigureAwait(false);
+                    var okMotion = await _run(ffmpeg, MotionFilterCompiler.BuildStandardSegmentArgs(src, motionFilter, w, h, audio, tmp, FastPreview), ct).ConfigureAwait(false);
                     if (ct.IsCancellationRequested) return canceled;
                     if (okMotion && File.Exists(tmp) && new FileInfo(tmp).Length > 0) { motion++; rendered++; segments.Add(tmp); s++; continue; }
                     TryDelete(tmp);
                     skipped++;   // 모션 인코딩 실패 → 이 컷은 모션 없이 진행
                 }
 
-                StitchStreamSpec? spec = null;
-                if (specProber is not null)
+                StitchStreamSpec? spec = TrustedCuts is null ? null
+                    : new StitchStreamSpec(MotionFilterCompiler.StandardVideoCodec, MotionFilterCompiler.StandardPixFmt, null, 0, 0);
+                if (spec is null && specProber is not null)
                 {
                     try { spec = await specProber(ffmpeg, src, ct).ConfigureAwait(false); }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { return canceled; }
@@ -567,7 +582,7 @@ public sealed partial class FFmpegVideoStitchService
                     if (okCopy && File.Exists(tmp) && new FileInfo(tmp).Length > 0) { copied++; continue; }
                     TryDelete(tmp);
                 }
-                var okNorm = await _run(ffmpeg, MotionFilterCompiler.BuildStandardSegmentArgs(src, null, w, h, audio, tmp), ct).ConfigureAwait(false);
+                var okNorm = await _run(ffmpeg, MotionFilterCompiler.BuildStandardSegmentArgs(src, null, w, h, audio, tmp, FastPreview), ct).ConfigureAwait(false);
                 if (ct.IsCancellationRequested) return canceled;
                 if (!okNorm || !File.Exists(tmp) || new FileInfo(tmp).Length == 0) return default;
                 rendered++;

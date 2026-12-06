@@ -13,15 +13,17 @@
 @* [PromptFlow Studio] 📸 포토 스토리 — 사진 최대 20장 → 모션·자막·무료 음악으로 시네마틱 스토리 영상을 FFmpeg 만으로 초고속 합성(AI 비디오 생성 없음).
    카드 편집(순서·길이·1줄 자막·카메라 모션) · ✨ 스토리 리듬 자동 배치 · 💾 저장/📂 불러오기 · 📁 결과 폴더 열기. *@
 
-<div class="pst-wrap" data-photo-story="1">
+<div class="pst-wrap" data-photo-story="1" tabindex="0" @ref="_root" @onkeydown="OnKey">
     <div class="pst-head">
         <div class="pst-title">📸 포토 스토리</div>
-        <div class="pst-sub">사진을 최대 @(PhotoStoryComposer.MaxPhotos)장까지 올리면 카메라 모션·자막·로열티 프리 음악을 입혀 시네마틱 스토리 영상으로 바로 합성합니다 — AI 영상 생성을 거치지 않아 수십 초면 끝납니다.</div>
+        <div class="pst-sub">사진과 AI 영상(mp4)을 최대 @(PhotoStoryComposer.MaxPhotos)장까지 올리면 카메라 모션·자막·로열티 프리 음악을 입혀 시네마틱 스토리 영상으로 바로 합성합니다 — AI 영상 생성을 거치지 않아 수십 초면 끝납니다.</div>
     </div>
 
     <div class="pst-bar">
-        <button class="pst-btn go" data-pst-add="1" disabled="@(Vm.IsBusy || !Vm.CanAddMore)" @onclick="AddPhotos" title="jpg · png · webp 사진을 여러 장 한꺼번에 고릅니다">📸 사진 추가</button>
-        <button class="pst-btn" data-pst-rhythm="1" disabled="@(Vm.IsBusy || Vm.Count == 0)" @onclick="() => Vm.AutoArrangeRhythm()" title="오프닝 → 전개(오빗·패럴랙스) → 휩 팬 전환 + 효과음 → 엔딩 아웃트로 흐름으로 모션과 길이를 자동 배분합니다">✨ 스토리 리듬 자동 배치</button>
+        <button class="pst-btn go" data-pst-add="1" disabled="@(Vm.IsBusy || !Vm.CanAddMore)" @onclick="AddPhotos" title="jpg · png · webp 사진과 mp4 AI 영상을 여러 개 한꺼번에 고릅니다">📸 사진 추가</button>
+        <button class="pst-btn" data-pst-rhythm="1" disabled="@(Vm.IsBusy || Vm.Count == 0)" @onclick="AutoArrange" title="오프닝 → 전개(오빗·패럴랙스) → 휩 팬 전환 + 효과음 → 엔딩 아웃트로 흐름으로 모션과 길이를 자동 배분합니다. 배경 음악을 골라 두면 실제 비트를 분석해 컷 길이를 박자에 맞춥니다">✨ 스토리 리듬 자동 배치</button>
+        <button class="pst-btn" data-pst-undo="1" disabled="@(!Vm.CanUndo)" @onclick="() => Vm.Undo()" title="실행 취소 (Ctrl+Z) · 최대 @(PhotoStoryHistory.MaxSteps)단계">↩ 실행 취소</button>
+        <button class="pst-btn" data-pst-redo="1" disabled="@(!Vm.CanRedo)" @onclick="() => Vm.Redo()" title="다시 실행 (Ctrl+Y)">↪ 다시 실행</button>
         <button class="pst-btn" data-pst-save="1" disabled="@(Vm.IsBusy || Vm.Count == 0)" @onclick="SaveStory">💾 스토리 저장</button>
         <button class="pst-btn" data-pst-load="1" disabled="@Vm.IsBusy" @onclick="LoadStory">📂 불러오기</button>
         <button class="pst-btn ghost" disabled="@(Vm.IsBusy || Vm.Count == 0)" @onclick="() => Vm.Clear()">🗑 전체 비우기</button>
@@ -31,7 +33,7 @@
     <div class="pst-opts">
         <label class="pst-field wide">
             <span class="pst-lab">제목</span>
-            <input class="pst-input" maxlength="@PhotoStoryComposer.MaxTitleChars" value="@Vm.Project.Title" disabled="@Vm.IsBusy" placeholder="예: 우리 가족 제주 여행"
+            <input class="pst-input" maxlength="@PhotoStoryComposer.MaxTitleChars" value="@Vm.Project.Title" disabled="@Vm.IsBusy" placeholder="예: 우리 가족 제주 여행" @onkeydown:stopPropagation="true"
                    @onchange="e => { Vm.Project.Title = e.Value?.ToString() ?? string.Empty; Vm.NotifyOptionsChanged(); }" />
         </label>
         <div class="pst-field">
@@ -78,16 +80,23 @@
                 <label class="pst-check"><input type="checkbox" checked="@Vm.Project.BrandOutro" disabled="@Vm.IsBusy" @onchange="e => { Vm.Project.BrandOutro = e.Value is true; Vm.NotifyOptionsChanged(); }" /> 🏁 브랜드 아웃트로 1.5초</label>
             </div>
         </div>
+        <div class="pst-field">
+            <span class="pst-lab">프레이밍</span>
+            <div class="pst-row">
+                <label class="pst-check" title="사진의 엣지·대비가 몰린 곳(얼굴·로고)을 찾아 줌·패닝·크롭의 중심으로 삼습니다"><input type="checkbox" data-pst-focal="1" checked="@Vm.Project.SubjectFraming" disabled="@Vm.IsBusy" @onchange="e => { Vm.Project.SubjectFraming = e.Value is true; Vm.NotifyOptionsChanged(); }" /> 🎯 피사체 중심 자동 프레이밍</label>
+                <label class="pst-check" title="흐린 배경 맞춤 대신 화면을 가득 채우도록 자릅니다(피사체가 잘리지 않게 중심을 맞춤)"><input type="checkbox" data-pst-fill="1" checked="@Vm.Project.FillFrame" disabled="@Vm.IsBusy" @onchange="e => { Vm.Project.FillFrame = e.Value is true; Vm.NotifyOptionsChanged(); }" /> 🖼 화면 가득 채우기</label>
+            </div>
+        </div>
         @if (Vm.Project.BrandOutro)
         {
             <label class="pst-field">
                 <span class="pst-lab">아웃트로 이름(비우면 제목)</span>
-                <input class="pst-input" maxlength="@BrandOutro.MaxTextLength" value="@Vm.Project.OutroCompany" disabled="@Vm.IsBusy"
+                <input class="pst-input" maxlength="@BrandOutro.MaxTextLength" value="@Vm.Project.OutroCompany" disabled="@Vm.IsBusy" @onkeydown:stopPropagation="true"
                        @onchange="e => { Vm.Project.OutroCompany = e.Value?.ToString(); Vm.NotifyOptionsChanged(); }" />
             </label>
             <label class="pst-field">
                 <span class="pst-lab">아웃트로 한 줄 문구</span>
-                <input class="pst-input" maxlength="@BrandOutro.MaxTextLength" value="@Vm.Project.OutroSlogan" disabled="@Vm.IsBusy"
+                <input class="pst-input" maxlength="@BrandOutro.MaxTextLength" value="@Vm.Project.OutroSlogan" disabled="@Vm.IsBusy" @onkeydown:stopPropagation="true"
                        @onchange="e => { Vm.Project.OutroSlogan = e.Value?.ToString(); Vm.NotifyOptionsChanged(); }" />
             </label>
         }
@@ -98,7 +107,7 @@
         <div class="pst-empty">
             <div class="pst-empty-ic">🖼️</div>
             <div>아직 사진이 없습니다. <b>📸 사진 추가</b>로 여러 장을 한꺼번에 불러오세요.</div>
-            <div class="pst-hint">jpg · png · webp · 최대 @(PhotoStoryComposer.MaxPhotos)장</div>
+            <div class="pst-hint">jpg · png · webp · 🎬 mp4(AI 영상) · 최대 @(PhotoStoryComposer.MaxPhotos)장</div>
         </div>
     }
     else
@@ -113,8 +122,9 @@
                 <div class="pst-card @(isWhip ? "whip" : "")" @key="card">
                     <div class="pst-thumb">
                         @if (thumb is not null) { <img src="@thumb" alt="" loading="lazy" /> }
-                        else { <span class="pst-thumb-ph">🖼️</span> }
+                        else { <span class="pst-thumb-ph">@(card.IsVideo ? "🎬" : "🖼️")</span> }
                         <span class="pst-no">@(i + 1)</span>
+                        @if (card.IsVideo) { <span class="pst-tag vid" title="AI 영상 컷 — 표준 규격으로 정규화해 사진 컷과 한 타임라인에 올립니다(카메라 모션 없음 · 원본 음성 제외)">🎬 영상</span> }
                         @if (isWhip) { <span class="pst-tag" title="이 사진으로 넘어올 때 0.3초 휩 팬 전환">🌀 전환</span> }
                     </div>
                     <div class="pst-name" title="@card.ImagePath">@System.IO.Path.GetFileName(card.ImagePath)</div>
@@ -125,13 +135,13 @@
                         <button class="pst-ico del" disabled="@Vm.IsBusy" @onclick="() => Vm.Remove(i)" title="이 사진 삭제">✕</button>
                     </div>
                     <label class="pst-cfield">
-                        <span class="pst-clab">컷 길이 @(card.DurationSec.ToString("0.0", CultureInfo.InvariantCulture))초</span>
+                        <span class="pst-clab">컷 길이 @(card.DurationSec.ToString("0.0#", CultureInfo.InvariantCulture))초</span>
                         <input type="range" class="pst-range" min="@Num(PhotoStoryComposer.MinCutSec)" max="@Num(PhotoStoryComposer.MaxCutSec)" step="0.1" value="@Num(card.DurationSec)" disabled="@Vm.IsBusy"
                                @onchange="e => { if (double.TryParse(e.Value?.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var v)) Vm.SetDuration(i, v); }" />
                     </label>
-                    <input class="pst-input sm" maxlength="@PhotoStoryComposer.MaxCaptionChars" value="@card.Caption" disabled="@Vm.IsBusy" placeholder="1줄 스토리 자막(선택)"
+                    <input class="pst-input sm" maxlength="@PhotoStoryComposer.MaxCaptionChars" value="@card.Caption" disabled="@Vm.IsBusy" placeholder="1줄 스토리 자막(선택)" @onkeydown:stopPropagation="true"
                            @onchange="e => Vm.SetCaption(i, e.Value?.ToString())" />
-                    <select class="pst-input sm" value="@card.MotionKey" disabled="@Vm.IsBusy" @onchange="e => Vm.SetMotion(i, e.Value?.ToString())" title="카메라 모션">
+                    <select class="pst-input sm" value="@card.MotionKey" disabled="@Vm.IsBusy" @onchange="e => Vm.SetMotion(i, e.Value?.ToString())" title="@(card.IsVideo ? "영상 컷은 휩 팬 전환만 적용됩니다(컷 내 모션 없음)" : "카메라 모션")">
                         @foreach (var opt in PhotoStoryComposer.MotionOptions)
                         {
                             <option value="@opt.Key">🎥 @opt.Label</option>
@@ -151,6 +161,7 @@
             else
             {
                 <button class="pst-btn go big" data-pst-render="1" disabled="@(Vm.Count == 0)" @onclick="Render">🚀 포토 스토리 만들기</button>
+                <button class="pst-btn big" data-pst-preview="1" disabled="@(Vm.Count == 0)" @onclick="Preview" title="본 렌더(1080p · 2패스 라우드니스) 전에 박자·모션·자막 흐름을 854×480 저화질로 수 초 만에 확인합니다">⚡ 초고속 프리뷰</button>
             }
             @if (Vm.Count > 0)
             {
@@ -159,6 +170,10 @@
             @if (Vm.LastOutputPath is { } done && !Vm.IsBusy)
             {
                 <button class="pst-btn" data-pst-reveal="1" @onclick="() => Reveal(done)" title="탐색기에서 완성 파일을 선택한 상태로 엽니다">📁 결과 폴더 열기</button>
+            }
+            @if (Vm.LastPreviewPath is { } previewDone && !Vm.IsBusy)
+            {
+                <button class="pst-btn" data-pst-preview-reveal="1" @onclick="() => Reveal(previewDone)" title="탐색기에서 프리뷰 파일을 선택한 상태로 엽니다">⚡ 프리뷰 파일 열기</button>
             }
         </div>
         @if (Vm.IsBusy)
@@ -180,7 +195,8 @@
 </div>
 
 <style>
-    .pst-wrap{display:flex; flex-direction:column; gap:14px; padding:20px; max-width:1280px}
+    .pst-wrap{display:flex; flex-direction:column; gap:14px; padding:20px; max-width:1280px; outline:none}
+    .pst-tag.vid{right:auto; left:32px; background:rgba(14,165,233,.9)}
     .pst-title{font-size:18px; font-weight:900; color:var(--text-primary)}
     .pst-sub{font-size:12.5px; color:var(--text-secondary); margin-top:6px; line-height:1.6em; word-break:keep-all}
     .pst-bar,.pst-row{display:flex; align-items:center; gap:8px; flex-wrap:wrap}
@@ -238,6 +254,34 @@
 @code {
     private bool _ffmpegOk = true;
     private bool _disposed;
+    private ElementReference _root;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return;
+        try { await _root.FocusAsync(); }   // 단축키(Ctrl+Z / Ctrl+Y)를 받도록 페이지 진입 시 포커스
+        catch (Exception ex) when (ex is InvalidOperationException or Microsoft.JSInterop.JSException or TaskCanceledException) { }
+    }
+
+    /// <summary>⌨ Ctrl+Z = 실행 취소 · Ctrl+Y / Ctrl+Shift+Z = 다시 실행. 글자 입력 칸은 전파를 막아 브라우저 자체 텍스트 되돌리기를 유지한다.</summary>
+    private void OnKey(KeyboardEventArgs e)
+    {
+        if (!(e.CtrlKey || e.MetaKey) || e.AltKey) return;
+        var redo = string.Equals(e.Key, "y", StringComparison.OrdinalIgnoreCase) || (e.ShiftKey && string.Equals(e.Key, "z", StringComparison.OrdinalIgnoreCase));
+        if (redo) Vm.Redo();
+        else if (string.Equals(e.Key, "z", StringComparison.OrdinalIgnoreCase)) Vm.Undo();
+    }
+
+    private async Task AutoArrange()
+    {
+        await Vm.AutoArrangeRhythmAsync();
+    }
+
+    private async Task Preview()
+    {
+        _ffmpegOk = Vm.IsFfmpegAvailable;
+        await Vm.RenderPreviewAsync();
+    }
 
     private bool IsLocalBgm => string.Equals(Vm.Project.BgmId, BuiltInBgmLibraryService.LocalFileId, StringComparison.OrdinalIgnoreCase);
     private bool HasBgm => !string.IsNullOrWhiteSpace(Vm.Project.BgmId) && !string.Equals(Vm.Project.BgmId, BuiltInBgmLibraryService.NoneId, StringComparison.OrdinalIgnoreCase);
@@ -281,7 +325,7 @@
 
     private void AddPhotos()
     {
-        var picked = Picker.PickFiles("포토 스토리 사진 선택(최대 " + PhotoStoryComposer.MaxPhotos.ToString(CultureInfo.InvariantCulture) + "장)", PhotoStoryComposer.PickerFilter);
+        var picked = Picker.PickFiles("포토 스토리 사진 · AI 영상 선택(최대 " + PhotoStoryComposer.MaxPhotos.ToString(CultureInfo.InvariantCulture) + "장)", PhotoStoryComposer.PickerFilter);
         if (picked.Length == 0) return;
         Vm.AddPhotos(picked);
         WarmThumbnails();

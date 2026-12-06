@@ -74,7 +74,7 @@ public sealed class PhotoStoryTests : IDisposable
         Assert.Equal(20, PhotoStoryComposer.MaxPhotos);
         var cards = new List<PhotoStoryCard>();
         var paths = Enumerable.Range(0, 25).Select(i => Path.Combine(_dir, "a" + i + (i % 3 == 0 ? ".jpg" : i % 3 == 1 ? ".PNG" : ".webp"))).ToList();
-        paths.Insert(3, Path.Combine(_dir, "clip.mp4"));      // 형식 불가
+        paths.Insert(3, Path.Combine(_dir, "clip.avi"));      // 형식 불가(mp4 는 🎬 AI 영상 카드로 받는다)
         paths.Insert(5, paths[0]);                            // 중복
         paths.Insert(6, Path.Combine(_dir, "doc.gif"));       // 형식 불가
 
@@ -116,18 +116,18 @@ public sealed class PhotoStoryTests : IDisposable
         Assert.StartsWith("2번 사진 파일을 찾을 수 없습니다", PhotoStoryComposer.Validate(missing));
 
         var badFormat = Cards(2);
-        badFormat[0].ImagePath = Photo("movie.mp4");
+        badFormat[0].ImagePath = Photo("movie.avi");
         Assert.StartsWith("1번 사진 형식", PhotoStoryComposer.Validate(badFormat));
     }
 
     [Theory]
     [InlineData(0.2, 1.5)]
     [InlineData(1.5, 1.5)]
-    [InlineData(2.54, 2.5)]
-    [InlineData(4.0, 4.0)]
-    [InlineData(9.0, 4.0)]
+    [InlineData(2.544, 2.54)]
+    [InlineData(4.5, 4.5)]
+    [InlineData(9.0, 4.5)]
     [InlineData(double.NaN, 2.5)]
-    public void ClampDuration_KeepsCutsBetween1p5And4Seconds(double input, double expected)
+    public void ClampDuration_KeepsCutsBetween1p5And4p5Seconds_AtCentisecondPrecision(double input, double expected)
         => Assert.Equal(expected, PhotoStoryComposer.ClampDuration(input), 6);
 
     [Fact]
@@ -219,7 +219,7 @@ public sealed class PhotoStoryTests : IDisposable
         for (var i = 1; i < develop.Length; i++) Assert.NotEqual(develop[i - 1], develop[i]);
         Assert.Equal("orbit", develop[0]);
 
-        // 길이 — 전 구간 1.5~4.0초 · 구간별로 박자가 다르다
+        // 길이 — 전 구간 1.5~4.5초 · 구간별로 박자가 다르다
         Assert.All(plan.DurationsSec, d => Assert.InRange(d, PhotoStoryComposer.MinCutSec, PhotoStoryComposer.MaxCutSec));
         Assert.Equal(PhotoStoryComposer.OpeningSec, plan.DurationsSec[0]);
         Assert.Equal(PhotoStoryComposer.WhipCutSec, plan.DurationsSec[4]);
@@ -336,14 +336,14 @@ public sealed class PhotoStoryTests : IDisposable
         Assert.Contains("-an", args);
         Assert.Equal(@"C:\out\photo_00.mp4", args[^1]);
 
-        // 세로 · 색보정 OFF · 길이 클램프(9초 → 4.0초 = 96프레임)
+        // 세로 · 색보정 OFF · 길이 클램프(9초 → 4.5초 = 108프레임)
         var v = PhotoStoryComposer.BuildStillClipArgs("a.png", "zoom_out", 9, 1080, 1920, cinematicGrade: false, "o.mp4")!;
         var vg = Graph(v);
         Assert.Contains("scale=2160:3840:force_original_aspect_ratio=increase", vg);
-        Assert.Contains(":d=96:s=1080x1920:fps=24", vg);
+        Assert.Contains(":d=108:s=1080x1920:fps=24", vg);
         Assert.DoesNotContain("curves=", vg);
         Assert.EndsWith(",gradfun=strength=1.2:radius=8,cas=strength=0.35,format=yuv420p[psv]", vg);
-        Assert.Equal("96", v[Array.IndexOf(v, "-frames:v") + 1]);
+        Assert.Equal("108", v[Array.IndexOf(v, "-frames:v") + 1]);
 
         // 모르는 모션 키는 부드러운 줌인으로 정규화
         Assert.Contains("z='1+0.12*(1-cos(", Graph(PhotoStoryComposer.BuildStillClipArgs("a.jpg", "???", 2.5, 1920, 1080, true, "o.mp4")!));
@@ -365,7 +365,7 @@ public sealed class PhotoStoryTests : IDisposable
         Assert.Equal(new string?[] { null, null, "whip_pan", null }, cuts.Select(c => c.MotionKey).ToArray());   // 첫 카드 휩 팬은 컷 내 모션(클립에 이미 반영)
         Assert.Equal(new string?[] { "시작", null, "전환", null }, cuts.Select(c => c.Caption).ToArray());
         Assert.All(cuts, c => Assert.Null(c.Script));                                       // 나레이션 없음
-        Assert.Equal(4.0, cuts[1].DurationSec);
+        Assert.Equal(4.5, cuts[1].DurationSec);
         Assert.Equal("whip_pan", PhotoStoryComposer.InCutMotionKey(cards, 0));
         Assert.Equal("zoom_in", PhotoStoryComposer.InCutMotionKey(cards, 2));               // 전환 카드는 컷 안에서 부드러운 줌인
         Assert.True(PhotoStoryComposer.HasAnyCaption(cards));

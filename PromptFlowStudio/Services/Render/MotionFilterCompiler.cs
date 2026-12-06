@@ -78,16 +78,68 @@ public static class MotionFilterCompiler
     }
 
     /// <summary>
+    /// C# 기준 구현(🎯 피사체 중심) — <see cref="Compile(string?, int, int, double, double, double)"/> 의 x/y 식과 항별 1:1.
+    /// 줌 계열은 크롭 창을 피사체 비율에 고정, 오빗은 피사체를 중심으로 회전(반경 = 가까운 가장자리까지), 패럴랙스는 세로만, 휩 팬은 피사체에 안착.
+    /// </summary>
+    public static MotionSample Sample(CinematicMotionKind kind, double tSec, double focalX, double focalY)
+    {
+        var s = Sample(kind, tSec);
+        double fx = NormalizeFocal(focalX), fy = NormalizeFocal(focalY);
+        return kind switch
+        {
+            CinematicMotionKind.Orbit => s with { XFrac = fx + Math.Min(fx, 1 - fx) * 2 * (s.XFrac - 0.5), YFrac = fy + Math.Min(fy, 1 - fy) * 2 * (s.YFrac - 0.5) },
+            CinematicMotionKind.Parallax => s with { YFrac = fy },
+            CinematicMotionKind.WhipPan => s with { XFrac = fx + (1 - fx) * 2 * (s.XFrac - 0.5), YFrac = fy },
+            _ => s with { XFrac = fx, YFrac = fy },
+        };
+    }
+
+    /// <summary>
     /// 프리셋 키(<see cref="CinematicMotionPreset.Key"/>) → 컷 1개에 거는 <c>-vf</c> 필터 체인. 키 불명/빈 값 · 해상도/FPS 이상치는 null(= 모션 없음).
     /// 출력 해상도·FPS 는 입력과 동일(<c>s=WxH:fps=F</c>)이라 컷 길이·프레임 수가 보존된다.
     /// </summary>
     public static string? Compile(string? presetKey, int width, int height, double fps)
+        => Compile(presetKey, width, height, fps, 0.5, 0.5);
+
+    // ───────────── 🎯 피사체 중심(Focal Point) 추적 — 크롭 창 고정점을 정중앙 대신 분석된 좌표로 ─────────────
+
+    /// <summary>피사체 중심 좌표 정리 — 유한값이 아니면 0.5, 범위는 0..1.</summary>
+    public static double NormalizeFocal(double v) => double.IsFinite(v) ? Math.Clamp(v, 0, 1) : 0.5;
+
+    /// <summary>
+    /// <c>zoompan</c> 크롭 창 위치 식 — 여유 폭(<c>iw-iw/zoom</c>)의 <paramref name="focal"/> 비율 지점. 창이 그 비율에 놓이면 캔버스의 같은 비율 지점이
+    /// 줌의 고정점이 되어, 줌인할수록 피사체 쪽으로 다가간다. 0.5 는 종전 정중앙 식(<c>/2</c>)과 글자까지 같다.
+    /// </summary>
+    public static string FocalOffsetExpr(bool horizontal, double focal)
+    {
+        var slack = horizontal ? "(iw-iw/zoom)" : "(ih-ih/zoom)";
+        var f = NormalizeFocal(focal);
+        return f == 0.5 ? slack + "/2" : slack + "*" + Num(f);
+    }
+
+    /// <summary>
+    /// 📐 화면 채움 크롭 필터 — 캔버스를 덮도록(<c>force_original_aspect_ratio=increase</c>) 키운 프레임에서 피사체가 창 한가운데 오게 자른다.
+    /// <c>clip(…,0,iw-ow)</c> 로 창이 화면 밖으로 나가지 않는다(가장자리 피사체는 가장자리까지만).
+    /// </summary>
+    public static string CompileFocalCrop(int width, int height, double focalX, double focalY)
+    {
+        var w = (width & ~1).ToString(Inv);
+        var h = (height & ~1).ToString(Inv);
+        return "crop=" + w + ":" + h + ":x='clip(iw*" + Num(NormalizeFocal(focalX)) + "-ow/2,0,iw-ow)':y='clip(ih*" + Num(NormalizeFocal(focalY)) + "-oh/2,0,ih-oh)'";
+    }
+
+    /// <summary>
+    /// <see cref="Compile(string?, int, int, double)"/> + 🎯 피사체 중심 — 줌(오버슈트·스태거)은 그 지점을 고정점으로, 오빗은 그 지점을 중심으로(반경은 가까운 가장자리까지),
+    /// 패럴랙스는 세로 위치만, 휩 팬은 그 지점에 안착한다. <c>(0.5, 0.5)</c> 는 종전 식과 동일.
+    /// </summary>
+    public static string? Compile(string? presetKey, int width, int height, double fps, double focalX, double focalY)
     {
         var preset = CinematicMotionPresets.FindByKey(presetKey);
         if (preset is null || width < 16 || height < 16 || !double.IsFinite(fps) || fps < 1 || fps > 240) return null;
         var w = width & ~1;
         var h = height & ~1;
-        string z, x = "(iw-iw/zoom)/2", y = "(ih-ih/zoom)/2";
+        double fx = NormalizeFocal(focalX), fy = NormalizeFocal(focalY);
+        string z, x = FocalOffsetExpr(true, fx), y = FocalOffsetExpr(false, fy);
         string? tail = null;
         switch (preset.Kind)
         {
@@ -107,8 +159,8 @@ public static class MotionFilterCompiler
             {
                 var a = "2*PI*(" + EaseExpr(preset.Kind, Progress(preset.DefaultDurationSec, fps, 0)) + ")";
                 z = Num(OrbitZoom);
-                x = "(iw-iw/zoom)*(0.5+0.5*cos(" + a + "))";
-                y = "(ih-ih/zoom)*(0.5+0.5*sin(" + a + "))";
+                x = "(iw-iw/zoom)*(" + Num(fx) + "+" + Num(Math.Min(fx, 1 - fx)) + "*cos(" + a + "))";
+                y = "(ih-ih/zoom)*(" + Num(fy) + "+" + Num(Math.Min(fy, 1 - fy)) + "*sin(" + a + "))";
                 break;
             }
             case CinematicMotionKind.Parallax:
@@ -122,7 +174,7 @@ public static class MotionFilterCompiler
             {
                 var e = EaseExpr(preset.Kind, Progress(preset.DefaultDurationSec, fps, 0));
                 z = "1+" + Num(WhipPanExtraZoom) + "*(1-(" + e + "))";
-                x = "(iw-iw/zoom)*(0.5+0.5*(1-(" + e + ")))";
+                x = "(iw-iw/zoom)*(" + Num(fx) + "+" + Num(1 - fx) + "*(1-(" + e + ")))";
                 tail = ",gblur=sigma=" + Num(WhipPanBlurSigma) + ":sigmaV=0:steps=1:enable='lt(t," + Num(preset.DefaultDurationSec) + ")'";
                 break;
             }
@@ -148,6 +200,9 @@ public static class MotionFilterCompiler
     /// <summary>하이브리드 합본 단일 스트림 표준 — <c>yuv420p</c> · 24fps · <c>video_track_timescale=24000</c> · <c>libx264 -crf 17</c>.</summary>
     public const int StandardFps = 24, StandardTimescale = 24000, StandardCrf = 17;
     public const string StandardPixFmt = "yuv420p", StandardVideoCodec = "h264";
+    /// <summary>표준 인코딩 프리셋 · ⚡ 초고속 프리뷰 프리셋/품질(854x480 미리보기 — 화질보다 속도).</summary>
+    public const string StandardPreset = "veryfast", PreviewPreset = "ultrafast";
+    public const int PreviewCrf = 28;
     /// <summary>휩 팬 전환 길이(초) — 컷 경계 앞뒤 <see cref="WhipPanHalfSec"/> 씩.</summary>
     public const double WhipPanTransitionSec = 0.30, WhipPanHalfSec = 0.15;
     /// <summary>수평 모션 블러 피크 곡선 계단 수(전환 0.30초 ÷ 5 = 0.06초 계단) · 피크 반경 = 폭 × 이 비율(1920 → 77px).</summary>
@@ -215,9 +270,9 @@ public static class MotionFilterCompiler
              + StandardFps.ToString(Inv) + ",format=" + StandardPixFmt;
     }
 
-    private static void AppendStandardEncode(List<string> args, bool includeAudio)
+    private static void AppendStandardEncode(List<string> args, bool includeAudio, bool fastPreview = false)
     {
-        args.AddRange(["-c:v", "libx264", "-preset", "veryfast", "-crf", StandardCrf.ToString(Inv), "-pix_fmt", StandardPixFmt,
+        args.AddRange(["-c:v", "libx264", "-preset", fastPreview ? PreviewPreset : StandardPreset, "-crf", (fastPreview ? PreviewCrf : StandardCrf).ToString(Inv), "-pix_fmt", StandardPixFmt,
                        "-r", StandardFps.ToString(Inv), "-video_track_timescale", StandardTimescale.ToString(Inv)]);
         if (includeAudio) args.AddRange(["-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2"]);
         else args.Add("-an");
@@ -242,12 +297,12 @@ public static class MotionFilterCompiler
     }
 
     /// <summary>하이브리드 세그먼트 1컷 렌더 인자 — <paramref name="motionFilter"/>(null = 정규화만) 뒤 표준 정규화 · 표준 인코딩.</summary>
-    public static string[] BuildStandardSegmentArgs(string inputPath, string? motionFilter, int width, int height, bool includeAudio, string outputPath)
+    public static string[] BuildStandardSegmentArgs(string inputPath, string? motionFilter, int width, int height, bool includeAudio, string outputPath, bool fastPreview = false)
     {
         var norm = StandardNormalizeFilter(width, height);
         var args = new List<string>(32) { "-y", "-hide_banner", "-loglevel", "error", "-i", inputPath, "-vf", string.IsNullOrEmpty(motionFilter) ? norm : motionFilter + "," + norm, "-map", "0:v:0" };
         if (includeAudio) { args.Add("-map"); args.Add("0:a:0"); }
-        AppendStandardEncode(args, includeAudio);
+        AppendStandardEncode(args, includeAudio, fastPreview);
         args.Add(outputPath);
         return args.ToArray();
     }
@@ -257,7 +312,7 @@ public static class MotionFilterCompiler
     /// offset = 묶음 안 누적 길이 − k·0.30(겹침만큼 당겨짐). 오디오는 전 컷 보유 시 <c>acrossfade</c> 동기, 아니면 무음(<c>-an</c>).
     /// </summary>
     public static string[] BuildWhipPanGroupArgs(IReadOnlyList<string> inputs, IReadOnlyList<string?> motionFilters, IReadOnlyList<double> durations,
-                                                 int width, int height, bool includeAudio, string outputPath)
+                                                 int width, int height, bool includeAudio, string outputPath, bool fastPreview = false)
     {
         ArgumentNullException.ThrowIfNull(inputs);
         ArgumentNullException.ThrowIfNull(motionFilters);
@@ -295,7 +350,7 @@ public static class MotionFilterCompiler
         args.Add("-filter_complex"); args.Add(f.ToString());
         args.Add("-map"); args.Add("[vout]");
         if (includeAudio) { args.Add("-map"); args.Add("[aout]"); }
-        AppendStandardEncode(args, includeAudio);
+        AppendStandardEncode(args, includeAudio, fastPreview);
         args.Add(outputPath);
         return args.ToArray();
     }
@@ -336,6 +391,13 @@ public static class MotionFilterCompiler
     /// 키 불명 · 해상도/FPS/길이 이상치는 null.
     /// </summary>
     public static string? CompileStill(string? motionKey, int width, int height, double fps, double durationSec)
+        => CompileStill(motionKey, width, height, fps, durationSec, 0.5, 0.5);
+
+    /// <summary>
+    /// <see cref="CompileStill(string?, int, int, double, double)"/> + 🎯 피사체 중심(캔버스 비율 좌표 · <see cref="ImageFocalPointAnalyzer.MapToCanvas"/> 결과).
+    /// 줌인/줌아웃·프리셋 모두 정중앙 대신 그 지점을 고정점으로 삼는다. <c>(0.5, 0.5)</c> 는 종전 식과 동일.
+    /// </summary>
+    public static string? CompileStill(string? motionKey, int width, int height, double fps, double durationSec, double focalX, double focalY)
     {
         if (width < 16 || height < 16 || !double.IsFinite(fps) || fps < 1 || fps > 240 || !double.IsFinite(durationSec) || durationSec <= 0) return null;
         var frames = StillFrameCount(durationSec, fps);
@@ -345,11 +407,11 @@ public static class MotionFilterCompiler
         {
             var e = "(1-cos(PI*clip(on/" + Math.Max(1, frames - 1).ToString(Inv) + ",0,1)))/2";
             var z = zoomIn ? "1+" + Num(SmoothZoomAmount) + "*" + e : "1+" + Num(SmoothZoomAmount) + "*(1-" + e + ")";
-            return "zoompan=z='" + z + "':x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2':d=" + n + ":s="
+            return "zoompan=z='" + z + "':x='" + FocalOffsetExpr(true, focalX) + "':y='" + FocalOffsetExpr(false, focalY) + "':d=" + n + ":s="
                  + (width & ~1).ToString(Inv) + "x" + (height & ~1).ToString(Inv) + ":fps=" + Num(fps) + ",setsar=1,format=yuv420p";
         }
         var preset = CinematicMotionPresets.FindByKey(motionKey);
-        var f = Compile(motionKey, width, height, fps);
+        var f = Compile(motionKey, width, height, fps, focalX, focalY);
         if (preset is null || f is null) return null;
         const string supersample = "scale=iw*2:ih*2:flags=bicubic,";
         if (f.StartsWith(supersample, StringComparison.Ordinal)) f = f[supersample.Length..];

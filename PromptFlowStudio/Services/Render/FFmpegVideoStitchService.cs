@@ -916,6 +916,7 @@ public sealed partial class FFmpegVideoStitchService
 
     private async Task<(IReadOnlyList<StitchCut>, int)> MeasureCutDurationsAsync(IReadOnlyList<StitchCut> cuts, CancellationToken ct)
     {
+        if (TrustedCuts is not null) return (cuts, 0);   // ⚡ 호출자가 직접 만든 표준 클립 — 길이는 프레임 수로 이미 정확(ffprobe 생략)
         var prober = DurationProber ?? (_defaultRunner ? DefaultDurationProbeAsync : null);
         if (prober is null || cuts.Count == 0) return (cuts, 0);
         var ffmpeg = SafeResolve();
@@ -1030,6 +1031,10 @@ public sealed partial class FFmpegVideoStitchService
     /// 영상 <c>libx264</c> 재인코딩 · 오디오 <c>-c:a copy</c>(나레이션/BGM 믹싱 결과 보존 · 무음 영상은 <c>0:a?</c> 로 생략).
     /// </summary>
     public static string[] BuildSubtitleBurnArgs(string videoPath, string srtPath, string? fontPath, string outputPath)
+        => BuildSubtitleBurnArgs(videoPath, srtPath, fontPath, outputPath, fastPreview: false);
+
+    /// <summary><see cref="BuildSubtitleBurnArgs(string, string, string?, string)"/> + ⚡ 프리뷰(<c>ultrafast</c> · crf 28 — 화질보다 속도).</summary>
+    public static string[] BuildSubtitleBurnArgs(string videoPath, string srtPath, string? fontPath, string outputPath, bool fastPreview)
     {
         var f = new StringBuilder(320);
         f.Append("subtitles=filename=").Append(EscapeFilterPath(srtPath)).Append(":charenc=UTF-8");
@@ -1039,7 +1044,8 @@ public sealed partial class FFmpegVideoStitchService
         return new[]
         {
             "-y", "-hide_banner", "-loglevel", "error", "-i", videoPath, "-vf", f.ToString(),
-            "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", fastPreview ? MotionFilterCompiler.PreviewPreset : "veryfast",
+            "-crf", fastPreview ? MotionFilterCompiler.PreviewCrf.ToString(System.Globalization.CultureInfo.InvariantCulture) : "18", "-pix_fmt", "yuv420p",
             "-c:a", "copy", "-movflags", "+faststart", outputPath,
         };
     }
@@ -1058,7 +1064,7 @@ public sealed partial class FFmpegVideoStitchService
             string? font;
             try { font = (SubtitleFontResolver ?? (static () => PromptFlowStudio.Services.Media.FontResolver.FindKoreanFont(bold: false)))(); }
             catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("Stitch.SubtitleFont", ex); font = null; }
-            var ran = await _run(ffmpeg, BuildSubtitleBurnArgs(Path.GetFullPath(videoPath), Path.GetFullPath(srtPath), font, tmp), ct).ConfigureAwait(false);
+            var ran = await _run(ffmpeg, BuildSubtitleBurnArgs(Path.GetFullPath(videoPath), Path.GetFullPath(srtPath), font, tmp, FastPreview), ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested || !ran || !File.Exists(tmp) || new FileInfo(tmp).Length == 0) return false;
             File.Move(tmp, videoPath, overwrite: true);
             return true;
