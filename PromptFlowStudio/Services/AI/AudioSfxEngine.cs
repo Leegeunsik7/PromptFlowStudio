@@ -96,7 +96,9 @@ public static class AudioSfxEngine
     }
 
     /// <summary>생성 완료 영상에 프롬프트 기반 효과음을 자동 병합 — <c>{name}.foley.mp4</c>. 실패/부재는 Applied=false(원본 유지).</summary>
-    public static async Task<AudioMuxResult> AutoFoleyAsync(IAudioMuxer muxer, string videoPath, string? videoPrompt, CancellationToken ct = default)
+    /// <remarks>[#52] <paramref name="openverse"/> 지정 시 Openverse(CC0/PDM 전용)를 먼저 시도하고, 1초 예산 내 실패하면 기존 로컬 SFX 로 폴백.
+    /// Openverse 음원으로 병합 성공하면 출력 폴더 <c>credits.md</c> 에 출처를 자동 기록. null(기본)이면 종전 로컬 전용 동작 그대로.</remarks>
+    public static async Task<AudioMuxResult> AutoFoleyAsync(IAudioMuxer muxer, string videoPath, string? videoPrompt, CancellationToken ct = default, OpenverseSfxProvider? openverse = null, string? openverseCacheDir = null)
     {
         try
         {
@@ -105,6 +107,21 @@ public static class AudioSfxEngine
             if (!muxer.IsAvailable) return new(true, false, videoPath, "ffmpeg 미탐지 — 무음 원본 유지.");
 
             var key = ClassifySfxKey(videoPrompt);
+            if (openverse is not null)
+            {
+                var ov = await openverse.TryAcquireAsync(OpenverseQueryFor(key), openverseCacheDir ?? DefaultOpenverseCacheDir(), ct).ConfigureAwait(false);
+                if (ov.LocalPath is not null && ov.Track is not null)
+                {
+                    var ovDir = Path.GetDirectoryName(videoPath) ?? "";
+                    var ovOut = Path.Combine(ovDir, Path.GetFileNameWithoutExtension(videoPath) + ".foley.mp4");
+                    var mr = await muxer.MuxAsync(videoPath, ov.LocalPath, ovOut, ct).ConfigureAwait(false);
+                    if (mr.Applied)
+                    {
+                        SfxCreditsWriter.Append(Path.GetDirectoryName(mr.OutputPath) ?? ovDir, ov.Track);
+                        return mr;
+                    }
+                }
+            }
             var audio = SfxResolver.FindByType(key);
             // FindByType 은 기본 전환음으로 폴백하므로 키워드 일치 파일만 전체 트랙으로 사용(전환음 루프 방지).
             if (audio is null || Path.GetFileNameWithoutExtension(audio).IndexOf(key, StringComparison.OrdinalIgnoreCase) < 0)
@@ -117,6 +134,13 @@ public static class AudioSfxEngine
         catch (OperationCanceledException) { return new(false, false, videoPath ?? "", "취소됨 — 원본 유지."); }
         catch (Exception ex) { Program.Log("AudioSfxEngine.AutoFoley", ex); return new(false, false, videoPath ?? "", "Auto-Foley 실패 — 원본 유지."); }
     }
+
+    /// <summary>SFX 키 → Openverse 검색어(영문). 기본 키는 앰비언스로 검색.</summary>
+    public static string OpenverseQueryFor(string sfxKey)
+        => string.Equals(sfxKey, SfxDefaultKey, StringComparison.Ordinal) ? "room tone ambience" : sfxKey + " sound effect";
+
+    /// <summary>Openverse 다운로드 캐시 폴더(%TEMP%/PromptFlowStudio/openverse-sfx).</summary>
+    public static string DefaultOpenverseCacheDir() => Path.Combine(Path.GetTempPath(), "PromptFlowStudio", "openverse-sfx");
 }
 
 /// <summary>ffmpeg 기반 <see cref="IAudioMuxer"/> — 영상 스트림 copy + 오디오 반복(-stream_loop)·aac 재인코딩·-shortest. 순수 BCL Process.</summary>

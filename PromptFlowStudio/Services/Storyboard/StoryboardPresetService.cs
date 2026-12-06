@@ -44,6 +44,9 @@ public static class StoryboardPresetService
             },
             DefaultTemplateBgmId, null, DefaultTemplateBgmVolumePct, AutoSubtitles: true);
 
+    /// <summary>🎬 [#13] 기본 시네마틱 모션 프리셋 5종(오버슈트·스태거·오빗·패럴랙스·휩 팬).</summary>
+    public static IReadOnlyList<CinematicMotionPreset> DefaultMotionPresets => CinematicMotionPresets.All;
+
     /// <summary>디렉터리에 저장된 구성 파일(.pfspreset.json)이 하나라도 있으면 true(접근 불가 = false).</summary>
     public static bool HasSavedPresets(string? directory)
     {

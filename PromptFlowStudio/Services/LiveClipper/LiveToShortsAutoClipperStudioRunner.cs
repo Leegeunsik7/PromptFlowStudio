@@ -11,6 +11,8 @@ namespace PromptFlowStudio.Services.LiveClipper;
 ///     채팅 유속 · 후원 · 48 kHz 군중 음향 PCM · 아바타 감정 → <see cref="MultimodalClimaxSpikeDetector"/> 1 s 채점 →
 ///     클립 확정(직후 15 s 녹화 완료) 즉시 링 슬라이스 → <see cref="InstantShortsPackagingPipelineGuard"/> 저우선순위 큐.
 ///   ▸ v17.83 연동(<see cref="Linked"/>): <see cref="OmniLiveRestreamStudioRunner.MediaTap"/> 로 실 송출 AU/AAC 를 링에 직결 · 통합 채팅 총량/슈퍼챗 ₩ · v17.80 감정 상태를 신호로 사용.
+///   ▸ [#46 라이선스 감사] 영상 합성 프레임워크 Remotion(4인 이상 기업 유료 라이선스) 의존성 없음 — NuGet/npm/런타임 0건.
+///     remotion 문자열 검색에 걸리는 것은 <c>AvatarEmotionTag</c> 등 'Emotion' 부분 일치뿐이며 상업 사용에 무해(회귀 테스트로 고정).
 /// </summary>
 public sealed class LiveToShortsAutoClipperStudioRunner : IDisposable, ILiveMediaTap
 {

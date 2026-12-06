@@ -7470,7 +7470,7 @@
         {
             _foleyMsg = "🔊 Auto-Foley 병합 중…";
             await InvokeAsync(StateHasChanged);
-            var r = await AudioSfxEngine.AutoFoleyAsync(_muxer, videoPath, prompt, _mediaCts.Token);
+            var r = await AudioSfxEngine.AutoFoleyAsync(_muxer, videoPath, prompt, _mediaCts.Token, OpenverseSfxProvider.Shared);
             _foleyMsg = r.Applied ? "🔊 오디오 트랙 병합 완료 · " + Path.GetFileName(r.OutputPath) : "🔇 " + r.Message;
             if (r.Applied) _recent = Library.List(6);
             await InvokeAsync(StateHasChanged);
