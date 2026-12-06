@@ -786,6 +786,9 @@ public sealed partial class FFmpegVideoStitchService
             if (bgm is not null && bgmSkip is null)
             {
                 var total = TotalDurationOf(cuts) + (appended ? BrandOutro.DurationSec : 0);
+                // ⏱ 아웃트로 덧붙임 후 실측 길이(ffprobe)로 atrim·afade=t=out 을 실제 파일 끝(본편+1.5초)에 정렬 — 측정 실패/이상치는 계획 길이 유지.
+                if (appended) total = await MeasureFinalDurationAsync(r.OutputPath, total, ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
                 bgmMixed = await MixBgmAsync(r.OutputPath, bgm, total, muxed, ct).ConfigureAwait(false);
                 if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
                 if (!bgmMixed) bgmSkip = "ffmpeg BGM 믹싱 실패";
@@ -854,6 +857,26 @@ public sealed partial class FFmpegVideoStitchService
             catch (Exception ex) { Program.Log("Stitch.DurationProbe", ex); measured[i] = null; }
         }
         return ApplyMeasuredDurations(cuts, measured);
+    }
+
+    /// <summary>실측 최종 길이를 채택하는 계획 대비 허용 편차(초) — 이보다 크게 어긋나면 측정 이상으로 보고 계획 길이 유지.</summary>
+    public const double FinalDurationMaxDriftSec = 2.0;
+
+    /// <summary>
+    /// ⏱ 아웃트로 덧붙임 후 합본 실측 길이 — 측정기 부재·실패·취소·이상치(계획 대비 <see cref="FinalDurationMaxDriftSec"/> 초과)는 <paramref name="plannedSec"/>.
+    /// </summary>
+    private async Task<double> MeasureFinalDurationAsync(string videoPath, double plannedSec, CancellationToken ct)
+    {
+        var prober = DurationProber ?? (_defaultRunner ? DefaultDurationProbeAsync : null);
+        var ffmpeg = prober is null ? null : SafeResolve();
+        if (prober is null || ffmpeg is null) return plannedSec;
+        try
+        {
+            var m = await prober(ffmpeg, videoPath, ct).ConfigureAwait(false);
+            return m is { } d && d > 0 && double.IsFinite(d) && Math.Abs(d - plannedSec) <= FinalDurationMaxDriftSec ? d : plannedSec;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return plannedSec; }
+        catch (Exception ex) { Program.Log("Stitch.FinalDurationProbe", ex); return plannedSec; }
     }
 
     /// <summary>ffmpeg 옆 ffprobe(없으면 PATH) <c>-show_entries format=duration</c> — 실패는 null.</summary>

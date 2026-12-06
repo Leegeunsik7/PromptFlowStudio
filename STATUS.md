@@ -1,12 +1,12 @@
-# STATUS (2026-12-05) BGM·자막·아웃트로·재합성 엣지케이스 마무리
+# STATUS (2026-12-06) 상용 배포 전 실전 안전장치 3종
 ## 변경
-- 🏁 `FFmpegVideoStitchService.StitchCutsAsync`: 아웃트로 ON + BGM → BGM 믹싱을 아웃트로 덧붙임 '이후'로 이동, 길이 = 본편 + 1.5초 → BGM이 아웃트로 끝까지 이어지고 마지막 1.5초 `afade=t=out`. 아웃트로 실패 시 본편 길이로 믹싱, OFF 시 기존 순서 유지
-- 🎬 재합성: 이미 `TryStitchWithExtrasAsync` 단일 경로(워터마크 크롭 · 시네마틱 색보정 · 자막 백드롭 번인 · BGM · 아웃트로) 호출 확인 → 소스 마커 테스트로 고정
-- 🔎 `BrandOutro.FindDefaultLogo`: 실행 폴더 → 상위 5단계 `logo*.png`(서수 첫 파일) · `EngineSettingsPanel` 아웃트로 ON + 로고 비어 있으면 자동 채움
-- 🏢 `StoryboardPresetService.DefaultCorporateTemplate`(3컷 구도 · 1줄 자막 · `blue_hour_ambient` BGM 35% · 자동 자막) + `HasSavedPresets` → `[📂 구성 불러오기]` 저장 파일 없으면 기본 템플릿 즉시 적용, `[🏢 기본 템플릿]` 버튼 추가
+- 🎵 `FFmpegVideoStitchService`: 아웃트로 덧붙임 후 ffprobe 실측 최종 길이(`MeasureFinalDurationAsync`)로 BGM `atrim`·`-t`·마지막 1.5초 `afade=t=out` 정렬. 측정 실패/0/계획 대비 2초 초과 이상치는 계획 길이(본편+1.5초) 유지. BGM 입력 `-stream_loop -1` 무한 루프 유지
+- 🚀 `Start_PromptFlowStudio.bat`(루트, CRLF): `PromptFlowStudio\bin\Release\net8.0-windows\PromptFlowStudio.exe`(→ 루트 `bin\…` 대체) 있으면 즉시 실행, 없으면 `dotnet build … -c Release` 후 실행. SDK 부재·빌드 실패 시 안내 후 중단
+- 🧪 `ReleaseSafetyNetTests`(신규 6): 실측 길이 정렬 · 폴백 3종 · 런처 계약 · 실 ffmpeg E2E
 ## 검증
 - Release `-warnaserror` 0W/0E
-- 필터 xUnit: ProductionDeliveryKit·Stitch·BrandOutro·MultiCutTransitionMode·StoryboardRenderPipelineE2e 291/291 PASS, Preset·EngineSettings 67/67 PASS (신규 3)
+- 전체 xUnit 2121/2121 PASS (19m23s)
+- 실 ffmpeg.exe 실측(`PFS_REQUIRE_FFMPEG=1`): 무음 3초×2 + 2초 BGM + 로고 PNG → 자막 번인 · BGM · 1.5초 아웃트로 · 105% 크롭 · 1080p 색보정
+  - h264 1920×1080 + aac, 총 7.3~7.8초, 오디오가 아웃트로 끝까지 지속, BGM 원본 길이 이후 구간 유음(루프), 마지막 구간 페이드 감쇠
 ## 미검증 / 참고
-- 전체 xUnit 스위트 미실행(요청대로 필터만)
-- 실 ffmpeg로 BGM+아웃트로 합본 청취 확인 · 앱 UI 실기 · MAUI 빌드 미실행
+- 런처 bat 실제 더블클릭 실행 · 앱 UI 실기 · MAUI 빌드 미실행
