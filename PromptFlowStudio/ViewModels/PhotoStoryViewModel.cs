@@ -44,6 +44,8 @@ public sealed class PhotoStoryViewModel : IDisposable
     public string Status { get; private set; } = "";
     public bool StatusIsError { get; private set; }
     public string? LastOutputPath { get; private set; }
+    /// <summary>🛡 마지막 본 렌더의 납품 검수 결과(<see cref="LastOutputPath"/> 와 짝 · 없으면 null).</summary>
+    public PhotoStoryDeliveryReport? LastDelivery { get; private set; }
     public int ProgressDone { get; private set; }
     public int ProgressTotal { get; private set; }
     public string ProgressStage { get; private set; } = "";
@@ -55,6 +57,53 @@ public sealed class PhotoStoryViewModel : IDisposable
     public int WhipTransitionCount => PhotoStoryComposer.WhipCutIndices(Project.Cards).Length;
 
     public bool IsFfmpegAvailable => _service.IsFfmpegAvailable;
+
+    // ───────────── ↩ 실행 취소 / ↪ 다시 실행(불변 스냅샷 · 최대 30단계) ─────────────
+
+    private readonly PhotoStoryHistory _history = new(PhotoStoryComposer.Snapshot(new PhotoStoryProject()));
+
+    /// <summary>⚡ 초고속 프리뷰 결과 파일(본 렌더 결과 <see cref="LastOutputPath"/> 와 별도).</summary>
+    public string? LastPreviewPath { get; private set; }
+
+    public bool CanUndo => !IsBusy && _history.CanUndo;
+    public bool CanRedo => !IsBusy && _history.CanRedo;
+    public int UndoCount => _history.UndoCount;
+    public int RedoCount => _history.RedoCount;
+
+    /// <summary>
+    /// 현재 구성을 히스토리에 확정 — 직전 확정 상태와 다를 때만 1단계가 쌓인다. 화면이 <see cref="Project"/> 옵션을 직접 바꾼 뒤
+    /// <see cref="NotifyOptionsChanged"/> 로 알리는 경로도 여기서 '바뀌기 전 상태'가 보존된다(직전 확정 스냅샷이 곧 그 상태).
+    /// </summary>
+    private void Commit()
+    {
+        lock (_gate) _history.Commit(PhotoStoryComposer.Snapshot(Project));
+    }
+
+    /// <summary>↩ 실행 취소(Ctrl+Z) — 합성 중이거나 되돌릴 단계가 없으면 false.</summary>
+    public bool Undo() => StepHistory(undo: true);
+
+    /// <summary>↪ 다시 실행(Ctrl+Y) — 합성 중이거나 다시 실행할 단계가 없으면 false.</summary>
+    public bool Redo() => StepHistory(undo: false);
+
+    private bool StepHistory(bool undo)
+    {
+        PhotoStoryProject? restored;
+        int left;
+        lock (_gate)
+        {
+            if (IsBusy || _disposed) return false;
+            _history.Commit(PhotoStoryComposer.Snapshot(Project));   // 알림 없이 남은 직접 편집도 먼저 확정(그 편집이 되돌릴 대상이 된다)
+            restored = PhotoStoryComposer.RestoreSnapshot(undo ? _history.Undo() : _history.Redo());
+            if (restored is null) return false;
+            Project = restored;
+            left = undo ? _history.UndoCount : _history.RedoCount;
+        }
+        var inv = CultureInfo.InvariantCulture;
+        SetStatus(undo ? "↩ 실행 취소 — 남은 단계 " + left.ToString(inv) + "/" + PhotoStoryHistory.MaxSteps.ToString(inv)
+                       : "↪ 다시 실행 — 남은 단계 " + left.ToString(inv));
+        Raise();
+        return true;
+    }
 
     private void Raise()
     {
@@ -73,6 +122,7 @@ public sealed class PhotoStoryViewModel : IDisposable
     {
         if (IsBusy) return 0;
         var (added, over, rejected) = PhotoStoryComposer.AddPhotos(Project.Cards, paths);
+        Commit();
         var inv = CultureInfo.InvariantCulture;
         var msg = added > 0 ? "📸 사진 " + added.ToString(inv) + "장 추가(총 " + Count.ToString(inv) + "/" + PhotoStoryComposer.MaxPhotos.ToString(inv) + "장)" : "추가된 사진이 없습니다";
         if (over > 0) msg += " · 최대 " + PhotoStoryComposer.MaxPhotos.ToString(inv) + "장 상한으로 " + over.ToString(inv) + "장 제외";
@@ -90,6 +140,7 @@ public sealed class PhotoStoryViewModel : IDisposable
         var to = index + delta;
         if (IsBusy || !InRange(index) || !InRange(to) || delta == 0) return false;
         (Project.Cards[index], Project.Cards[to]) = (Project.Cards[to], Project.Cards[index]);
+        Commit();
         Raise();
         return true;
     }
@@ -98,6 +149,7 @@ public sealed class PhotoStoryViewModel : IDisposable
     {
         if (IsBusy || !InRange(index)) return false;
         Project.Cards.RemoveAt(index);
+        Commit();
         Raise();
         return true;
     }
@@ -106,7 +158,9 @@ public sealed class PhotoStoryViewModel : IDisposable
     {
         if (IsBusy) return;
         Project.Cards.Clear();
+        Commit();
         LastOutputPath = null;
+        LastDelivery = null;
         SetStatus("");
         Raise();
     }
@@ -115,6 +169,7 @@ public sealed class PhotoStoryViewModel : IDisposable
     {
         if (IsBusy || !InRange(index)) return;
         Project.Cards[index].DurationSec = PhotoStoryComposer.ClampDuration(sec);
+        Commit();
         Raise();
     }
 
@@ -122,6 +177,7 @@ public sealed class PhotoStoryViewModel : IDisposable
     {
         if (IsBusy || !InRange(index)) return;
         Project.Cards[index].Caption = PhotoStoryComposer.CleanCaption(caption);
+        Commit();
         Raise();
     }
 
@@ -129,6 +185,7 @@ public sealed class PhotoStoryViewModel : IDisposable
     {
         if (IsBusy || !InRange(index)) return;
         Project.Cards[index].MotionKey = PhotoStoryComposer.NormalizeMotionKey(key);
+        Commit();
         Raise();
     }
 
@@ -136,13 +193,85 @@ public sealed class PhotoStoryViewModel : IDisposable
     public bool AutoArrangeRhythm()
     {
         if (IsBusy || Count == 0) return false;
+        var plan = ApplyFixedRhythm();
+        Commit();
+        SetStatus(RhythmStatus(plan, null));
+        Raise();
+        return true;
+    }
+
+    private PhotoStoryRhythmPlan ApplyFixedRhythm()
+    {
         var plan = PhotoStoryComposer.ArrangeRhythm(Count);
         PhotoStoryComposer.ApplyRhythm(Project.Cards, plan);
         Project.TransitionSfx = plan.TransitionSfx;
         Project.BrandOutro = plan.BrandOutro;
+        return plan;
+    }
+
+    private string RhythmStatus(PhotoStoryRhythmPlan plan, string? beatNote)
+    {
         var inv = CultureInfo.InvariantCulture;
-        SetStatus("✨ 스토리 리듬 배치 완료 — 오프닝 → 전개(오빗·패럴랙스) → 휩 팬 전환 " + plan.WhipCutIndices.Length.ToString(inv) + "곳 → 엔딩 아웃트로 · 예상 "
-                + EstimatedSeconds.ToString("0.0", inv) + "초");
+        return "✨ 스토리 리듬 배치 완료 — 오프닝 → 전개(오빗·패럴랙스) → 휩 팬 전환 " + plan.WhipCutIndices.Length.ToString(inv) + "곳 → 엔딩 아웃트로 · 예상 "
+             + EstimatedSeconds.ToString("0.0", inv) + "초" + (beatNote ?? "");
+    }
+
+    private bool HasBgmSelected
+        => !string.IsNullOrWhiteSpace(Project.BgmId) && !string.Equals(Project.BgmId, BuiltInBgmLibraryService.NoneId, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// ✨🥁 스토리 리듬 자동 배치 + 음악 박자 스냅 — 고정 리듬을 먼저 깔고, BGM 이 선택돼 있으면 실제 비트를 분석해
+    /// 각 카드 길이(1.5~4.5초)를 가장 가까운 비트 경계로 맞춘다. BGM 미선택 · 무음 · 비트 미검출 · FFmpeg 부재는 고정 리듬 그대로(폴백).
+    /// 전체가 실행 취소 1단계. 예외를 던지지 않는다.
+    /// </summary>
+    public async Task<bool> AutoArrangeRhythmAsync()
+    {
+        if (!HasBgmSelected) return AutoArrangeRhythm();
+        CancellationTokenSource cts;
+        lock (_gate)
+        {
+            if (IsBusy || _disposed || Count == 0) return false;
+            IsBusy = true;
+            _cts = cts = new CancellationTokenSource();
+        }
+        var plan = ApplyFixedRhythm();
+        ProgressDone = 0;
+        ProgressTotal = 0;
+        ProgressStage = "🥁 BGM 비트 분석";
+        SetStatus("🥁 BGM 비트 분석 중…");
+        Raise();
+        string note;
+        try
+        {
+            var ct = cts.Token;
+            var (bgm, skip) = await ResolveBgmAsync(ct).ConfigureAwait(false);
+            var analysis = bgm is null ? null : await _service.AnalyzeBeatsAsync(bgm.Path, ct).ConfigureAwait(false);
+            var inv = CultureInfo.InvariantCulture;
+            if (PhotoStoryComposer.SnapRhythmToBeats(plan, analysis) is { } snapped)
+            {
+                PhotoStoryComposer.ApplyRhythm(Project.Cards, snapped.Plan);
+                note = " · 🥁 비트 스냅 " + snapped.Snap.Snapped.ToString(inv) + "/" + plan.DurationsSec.Length.ToString(inv) + "컷"
+                     + (analysis!.Bpm > 0 ? "(" + analysis.Bpm.ToString("0", inv) + " BPM)" : "");
+            }
+            else note = " · 🥁 " + (skip ?? (analysis is null ? "비트 분석 불가" : "비트 미검출")) + " — 고정 리듬 유지";
+        }
+        catch (OperationCanceledException) { note = " · 🥁 비트 분석 취소 — 고정 리듬 유지"; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            Program.Log("PhotoStoryViewModel.BeatSnap", ex);
+            note = " · 🥁 비트 분석 실패 — 고정 리듬 유지";
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                _history.Commit(PhotoStoryComposer.Snapshot(Project));   // 고정 리듬 + 비트 스냅 = 실행 취소 1단계
+                IsBusy = false;
+                if (ReferenceEquals(_cts, cts)) _cts = null;
+            }
+            cts.Dispose();
+        }
+        SetStatus(RhythmStatus(plan, note));
         Raise();
         return true;
     }
@@ -151,6 +280,7 @@ public sealed class PhotoStoryViewModel : IDisposable
     public void NotifyOptionsChanged()
     {
         Project.BgmVolumePct = StitchBgm.ClampVolume(Project.BgmVolumePct);
+        Commit();
         Raise();
     }
 
@@ -159,6 +289,7 @@ public sealed class PhotoStoryViewModel : IDisposable
     {
         if (string.IsNullOrWhiteSpace(path)) return false;
         PhotoStoryComposer.Sanitize(Project);
+        Commit();
         var ok = PhotoStoryComposer.SaveProject(Project, path);
         SetStatus(ok ? "💾 스토리 저장 완료 — " + Path.GetFileName(path) : "스토리를 저장하지 못했습니다 — 폴더 쓰기 권한을 확인하세요.", error: !ok);
         Raise();
@@ -177,7 +308,9 @@ public sealed class PhotoStoryViewModel : IDisposable
             return false;
         }
         Project = loaded;
+        Commit();
         LastOutputPath = null;
+        LastDelivery = null;
         var inv = CultureInfo.InvariantCulture;
         var missing = 0;
         for (var i = 0; i < loaded.Cards.Count; i++) if (!File.Exists(loaded.Cards[i].ImagePath)) missing++;
@@ -219,8 +352,17 @@ public sealed class PhotoStoryViewModel : IDisposable
     /// 🚀 합성 실행 — 이미 실행 중이면 무시(null). <paramref name="outputPath"/> null = 기본 폴더에 시각 기반 파일명.
     /// 예외를 던지지 않는다(취소·실패 모두 결과로 보고).
     /// </summary>
-    public async Task<PhotoStoryResult?> RenderAsync(string? outputPath = null)
+    public Task<PhotoStoryResult?> RenderAsync(string? outputPath = null) => RenderCoreAsync(outputPath, PhotoStoryRenderProfile.Master);
+
+    /// <summary>
+    /// ⚡ 초고속 프리뷰 — 본 렌더(1080p · 2패스 loudnorm) 전에 박자·모션·자막 흐름을 854x480 · ultrafast · 1패스 오디오로 수 초 만에 확인.
+    /// 결과는 <see cref="LastPreviewPath"/>(<c>…_preview.mp4</c>). 실행 중이면 null.
+    /// </summary>
+    public Task<PhotoStoryResult?> RenderPreviewAsync(string? outputPath = null) => RenderCoreAsync(outputPath, PhotoStoryRenderProfile.Preview);
+
+    private async Task<PhotoStoryResult?> RenderCoreAsync(string? outputPath, PhotoStoryRenderProfile profile)
     {
+        var preview = profile.FastPreview;
         CancellationTokenSource cts;
         lock (_gate)
         {
@@ -237,8 +379,8 @@ public sealed class PhotoStoryViewModel : IDisposable
         ProgressDone = 0;
         ProgressTotal = Count;
         ProgressStage = "준비";
-        LastOutputPath = null;
-        SetStatus("🚀 포토 스토리 합성 시작…");
+        if (preview) LastPreviewPath = null; else { LastOutputPath = null; LastDelivery = null; }
+        SetStatus(preview ? "⚡ 초고속 프리뷰 합성 시작(854x480)…" : "🚀 포토 스토리 합성 시작…");
         Raise();
 
         PhotoStoryResult result;
@@ -246,7 +388,8 @@ public sealed class PhotoStoryViewModel : IDisposable
         {
             var ct = cts.Token;
             PhotoStoryComposer.Sanitize(Project);
-            var output = string.IsNullOrWhiteSpace(outputPath) ? PhotoStoryComposer.BuildOutputPath(DefaultFolder, DateTime.Now) : outputPath!;
+            Commit();
+            var output = string.IsNullOrWhiteSpace(outputPath) ? PhotoStoryComposer.BuildOutputPath(DefaultFolder, DateTime.Now, profile) : outputPath!;
             var (bgm, bgmSkip) = await ResolveBgmAsync(ct).ConfigureAwait(false);
             TransitionSfxClip? sfx = null;
             if (Project.TransitionSfx && WhipTransitionCount > 0) sfx = await _resolveSfx(ct).ConfigureAwait(false);
@@ -257,7 +400,7 @@ public sealed class PhotoStoryViewModel : IDisposable
                 ProgressTotal = p.Total;
                 Raise();
             });
-            result = await _service.RenderAsync(Project, output, bgm, sfx, progress, ct).ConfigureAwait(false);
+            result = await _service.RenderWithProfileAsync(Project, output, bgm, sfx, profile, progress, ct).ConfigureAwait(false);
             if (result.Ok && bgmSkip is not null) result = result with { Message = result.Message + " · BGM 생략(" + bgmSkip + ")" };
         }
         catch (OperationCanceledException) { result = new PhotoStoryResult(false, null, "취소됨", Count, 0); }
@@ -275,8 +418,14 @@ public sealed class PhotoStoryViewModel : IDisposable
             }
             cts.Dispose();
         }
-        LastOutputPath = result.Ok ? result.OutputPath : null;
-        SetStatus(result.Message, error: !result.Ok);
+        if (preview) LastPreviewPath = result.Ok ? result.OutputPath : null;
+        else
+        {
+            LastOutputPath = result.Ok ? result.OutputPath : null;
+            LastDelivery = result.Ok ? result.Delivery : null;
+        }
+        // 🛡 요청한 요소(BGM · 자막 · 아웃트로 · 효과음 · 원본 오디오)가 빠진 완성본은 성공이어도 경고색으로 — 납품 전에 반드시 눈에 띄게
+        SetStatus(result.Message, error: !result.Ok || result.Delivery is { IsDeliverable: false });
         Raise();
         return result;
     }

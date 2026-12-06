@@ -11,6 +11,7 @@ namespace PromptFlowStudio.Tests;
 /// ♻️ 렌더 큐 크래시 복구 체크포인트 · ⏳ 일시 장애 유한 백오프 · 🧯 부분 산출물/구독자 예외 격리 회귀 잠금.
 /// </summary>
 [Trait("Category", "FastUnit")]
+[Collection("SerialWallClock")]   // 벽시계 예산 단언(조건 도달 타임아웃 · 백오프 경과 시간) — CPU 포화 시 병렬 풀 경합으로 간헐 실패 → 단독 실행
 public partial class RenderQueueResilienceTests : IDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "pfs_rqres_" + Guid.NewGuid().ToString("N"));
