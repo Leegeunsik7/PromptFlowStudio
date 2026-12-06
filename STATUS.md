@@ -1,17 +1,19 @@
-# STATUS (2026-12-06) 방송 마스터링 4종 + Openverse 실측 보강
+# STATUS (2026-12-06) 휩 팬 전환 · 하이브리드 합본 · 전환 효과음 타임라인 · 스위트 프로파일
 ## 변경
-- 🎥 `Services/Render/MotionFilterCompiler.cs` 신규: 모션 5종 이징 → `zoompan`(d=1) z/x/y 식 · 휩 팬 `gblur` 0.3s · `xfade=slideleft` 식. `StitchCut.MotionKey` 지정 컷만 선렌더(원본 컷 보존) → 모션 적용 시 copy concat 대신 정규화 재인코딩. 실패/비정방 픽셀 컷은 원본 유지
-- `Storyboard.razor` 컷 카드 `[🎥 카메라 모션 프리셋]` 드롭다운(`data-cut-motion`) → `Vm.ApplyStitchMotions`(자동·수동 합본 양쪽) · 구성 저장/불러오기에 `motion` 키 유지
-- 🎚 `FFmpegVideoStitchService.Mastering.cs` 신규: 자막/나레이션 구간 BGM −8dB 덕킹(`volume='…':eval=frame` · 어택/릴리즈 0.15s · 인접 구간 병합) + `alimiter=limit=0.95:level=0`. 실패 시 종전 레거시 BGM 인자로 1회 폴백
-- 📖 `Services/Export/SubtitlePostProcessor.cs` 신규(100% 로컬): `%LOCALAPPDATA%\PromptFlowStudio\ProperNounDictionary.json`(내장 2건 · 손상 시 내장 폴백 · 수정 즉시 반영) + 한국어 2줄 줄바꿈(18~22자 · 조사/부호 뒤 · '의' 뒤/의존명사 앞 회피). SRT 기록·번인 직전 적용, UI `📖 고유명사 사전 편집` 버튼
-- 🗂 `PromptFlowStudio.Tests/RepoSourceSnapshot.cs` 신규: 트리 1회 순회(bin/obj/.git 등 가지치기) + 본문 캐시, 스캔 테스트 8곳 이관 · `AssertNoOffenders` 로 위반 전체 일괄 보고(`docs/rules_testing.md` 규칙 추가)
-- 🔧 직전 작업 보완(`OpenverseSfxProvider`): 실 API 응답 1.1~1.8초 → 1초 예산(시도 450ms)에서 검색이 항상 타임아웃되던 문제 → 즉시 로컬 폴백 + 백그라운드 워밍으로 검색 캐시(7일) 저장, 다음 실행부터 적용 · 첫 결과가 12분/15MB 녹음이던 문제 → 2~60초 우선 선택 + 상한 초과 사전 제외 · 병합 불가 캐시 파일 폐기 · 사용자 취소 시 `.part` 정리 · credits.md 동시 기록 잠금
+- 🌀 휩 팬 본편 결선(`MotionFilterCompiler` · `…Mastering.cs`): 2번째 이후 컷의 `whip_pan` = 진입 경계 전환 `xfade=wiperight:duration=0.30` + `avgblur=sizeX=…:sizeY=1` 5계단 피크(경계 ±0.15초 · 1920폭 피크 77px). 겹침만큼 자막/BGM/효과음 경계 −0.15초 보정
+- ⚡ 하이브리드 합본: 단일 표준(`yuv420p·fps=24·timescale 24000·libx264 crf 17`). 모션/전환 컷만 렌더, 표준 컷은 `-c copy` TS 세그먼트(재인코딩 없음), 비표준 컷만 정규화 → concat copy. 실패 시 종전 경로 폴백
+- 🔊 전환 효과음(`AudioSfxEngine` · `BuildMasterMixArgs`): ffprobe 실측 컷 경계에 중앙 정렬 `adelay` · 양끝 0.12초 `afade` · 복제본 비겹침 → 원본/BGM(−8dB 덕킹)/효과음 `amix normalize=0` + `alimiter`. Openverse 음원이면 `credits.md`. `Storyboard.razor` 는 `🔊 스마트 사운드 FX` ON 일 때 결선
+- 📖 `사전 편집` 모달(행 편집·저장 = `SubtitlePostProcessor.SaveUserEntries`) · 구성 저장/불러오기는 `Vm.BuildPreset`/`ApplyPresetCuts` 로 이관
+- 실측 중 발견·수정: MP4 세그먼트 concat copy 는 결합부 DTS 역전 → TS 세그먼트 / `zoompan` 뒤 `fps=24` 가 프레임 512배 복제(48 → 24,576) → `setpts=N/(fps*TB)`
 ## 검증
-- Release `-warnaserror` 0W/0E
-- 전체 xUnit 2191/2191 PASS(필터 없음 · 직렬 · 15 m 15 s) — 신규 `BroadcastMasteringTests` 37건 + Openverse 보강 4건
-- 실 ffmpeg 9.0.2 실측(`PFS_FFMPEG` 지정): 모션 5종 파싱·픽셀 이동·프레임 수 보존, 덕킹 차이 7~9dB, 피크 ≤ −0.2dB
+- Release `-warnaserror` 0W/0E · 전체 xUnit 2209/2209 PASS(직렬 · 14 m 31 s · `PFS_FFMPEG` 지정) — 신규 `HybridWhipPanSfxTests` 18건
+- 실 ffmpeg 9.0.2: 하이브리드 출력 h264/yuv420p/24fps/1/24000 · 디코딩 오류 0 · 경계 수평 디테일 급감 / 효과음은 실측 경계에만(0~2초 무음) · 덕킹 7~9dB · 피크 ≤ −0.2dB
+- `PFS_RUN_LIVE_OPENVERSE=1` E2E 1회 통과(4초): 실 CC0/PDM 다운로드 → 캐시 적중(네트워크 0) → 병합 → `credits.md`
+## 스위트 프로파일(직렬 · 테스트 시간 합 966초 → 802초, 벽시계 17 m 18 s → 14 m 31 s — 두 실행은 호스트 부하가 달라 차이 대부분은 변동)
+- 상위 10 클래스(초, 최종 실행): TitanRelease 94.1 · CinematicDirector 45.0 · InteractiveModalCrawler 41.0 · GarmentDynamics 30.0 · BroadcastMcr 29.0 · TitanReleaseChainA 21.0 · ContinuumPhysics 20.0 · ViralLoopAutomation 19.0 · Microclimate 16.0 · MultiCutTransitionMode 15.7
+- 컬렉션별(초, 최적화 전): 병렬 풀 212 · TimingSensitive 209 · ProcessGcMode 194 · HeavyComputeB 176 · HeavyCompute 173. 10초 이상 27개 = 525초, 거의 전부 단일 코어 시뮬레이션
+- **3배 가속 미달성.** 실 ffmpeg/`Task.Delay` 대기는 합계 ≈ 60초뿐 → 백오프 실대기 2건 제거(−12초: Gemini 폴백 7 s → 32 ms, 격리 큐 5 s → 32 ms)만 적용
+- 병렬 모드(직렬 플래그 제거) 실측 9 m 01 s · 실패 7건(풀 안 벽시계 예산 테스트 경합) → 채택 안 함
 ## 미검증 / 참고
-- 스위트 시간: 트리 스캔 구간만 4.1s → 0.1s(실측). 전체는 15~16분대로 사실상 동일 — 병목은 스캔이 아니라 타이밍/GC 직렬 컬렉션
-- Openverse: 실 API 는 curl 로 응답 형태·지연만 확인. 앱 내 실 다운로드→병합 E2E 는 미실행
-- 앱 UI 육안 확인(드롭다운·사전 버튼) · MAUI 빌드 미실행(신규 Services 는 모바일 링크 감사 테스트 통과)
-- 크로스페이드 합본의 휩 팬 `xfade` 는 식만 제공(미결선) · 자막만 있고 나레이션 없는 컷도 덕킹됨(요청 사양 그대로)
+- 앱 UI 육안 확인(모달·드롭다운) · MAUI 빌드 미실행. trx 파일은 읽기 권한 규칙에 막혀 콘솔 로그(테스트별 시간)로 계측
+- 전체 실행 1회에서 `PlutoStreamingPipelineTests` 무할당 단언 456 B 실패 → `SteadyStateAllocation.MinBytes` 로 전환

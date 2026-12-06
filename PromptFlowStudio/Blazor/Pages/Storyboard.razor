@@ -176,8 +176,8 @@
                 <label class="sb-sub-tg" title="완성본 하단 중앙에 컷별 자막을 입히고 같은 이름의 .srt 도 저장합니다">
                     <input type="checkbox" @bind="Vm.AutoSubtitles" disabled="@(_stitching || _autoStitching)" /> 📝 자동 자막 입히기
                 </label>
-                <button class="sb-tbtn" data-noun-dict="open" @onclick="RevealProperNounDictionary"
-                        title="자막 고유명사 사전(ProperNounDictionary.json)을 탐색기에서 엽니다 — &quot;틀린 표기&quot;: &quot;바른 표기&quot; 쌍을 추가하면 다음 합본부터 적용(100% 로컬)">📖 고유명사 사전 편집</button>
+                <button class="sb-tbtn" data-noun-dict="open" @onclick="OpenNounDictEditor"
+                        title="자막 고유명사 사전(ProperNounDictionary.json)을 편집합니다 — &quot;틀린 표기&quot;: &quot;바른 표기&quot; 쌍을 추가하면 다음 합본부터 적용(100% 로컬)">📖 고유명사 사전 편집</button>
                 <div class="sb-bgm-row">
                     <select class="sb-bgm-sel" data-bgm-preset="select" value="@BgmChoiceValue" @onchange="OnBgmChoiceChanged"
                             disabled="@(_stitching || _autoStitching || _stitchBgmBusy || _bgmPresetBusy)" aria-label="무료 BGM 프리셋 선택">
@@ -1460,6 +1460,36 @@
                     <div class="sb-modal-actions">
                         <button class="sb-btn go" @onclick="RunWizard" disabled="@string.IsNullOrWhiteSpace(_wizardInput)">✨ 컷 자동 생성</button>
                         <button class="sb-btn ghost" @onclick="() => _wizardOpen = false">취소</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    }
+
+    @if (_nounDictOpen)
+    {
+        <div class="sb-modal-scrim" data-noun-dict="modal" @onclick="CloseNounDictEditor">
+            <div class="sb-modal" @onclick:stopPropagation="true" role="dialog" aria-label="고유명사 사전 편집">
+                <div class="sb-modal-h">
+                    <span>📖 사전 편집</span>
+                    <button class="sb-modal-x" @onclick="CloseNounDictEditor" title="닫기">✕</button>
+                </div>
+                <div class="sb-modal-b">
+                    <p class="sb-modal-note">자막에서 <b>틀린 표기</b>를 <b>바른 표기</b>로 바꿉니다. 저장하면 다음 합본·재합성부터 적용됩니다(100% 로컬).</p>
+                    @for (var ni = 0; ni < _nounDictRows.Count; ni++)
+                    {
+                        var row = _nounDictRows[ni];
+                        <div class="sb-bgm-row" data-noun-dict-row="@(ni.ToString(System.Globalization.CultureInfo.InvariantCulture))">
+                            <input class="sb-cd-cap" @bind="row.Wrong" maxlength="100" placeholder="틀린 표기" aria-label="틀린 표기" />
+                            <span>→</span>
+                            <input class="sb-cd-cap" @bind="row.Right" maxlength="100" placeholder="바른 표기" aria-label="바른 표기" />
+                            <button class="sb-tbtn" @onclick="() => _nounDictRows.Remove(row)" title="이 항목 삭제">🗑</button>
+                        </div>
+                    }
+                    <div class="sb-modal-actions">
+                        <button class="sb-tbtn" data-noun-dict="add" @onclick="() => _nounDictRows.Add(new NounDictRow())">➕ 항목 추가</button>
+                        <button class="sb-tbtn" data-noun-dict="reveal" @onclick="RevealProperNounDictionary" title="ProperNounDictionary.json 을 탐색기에서 엽니다">📁 파일 위치</button>
+                        <button class="sb-tbtn" data-noun-dict="save" @onclick="SaveNounDictEditor">💾 사전 저장</button>
                     </div>
                 </div>
             </div>
@@ -3660,7 +3690,8 @@
             cuts = Vm.ApplyStitchMotions(cuts);   // 🎥 컷별 카메라 모션 프리셋
             var output = PromptFlowStudio.Services.Render.FFmpegVideoStitchService.BuildFullOutputPath(Media.MediaRoot, _project.Title);
             var r = await Stitcher.StitchCutsAsync(cuts, output, ScriptTts, Subtitles, Vm.BuildStitchBgm(), burn,
-                SbStitch.BuildExtrasVideoFilter(PromptFlowStudio.Services.Render.FFmpegVideoStitchService.TotalDurationOf(cuts)), ct);   // 🎬 워터마크 크롭 · 1080p · 색보정 · 페이드(자막 번인 전)
+                SbStitch.BuildExtrasVideoFilter(PromptFlowStudio.Services.Render.FFmpegVideoStitchService.TotalDurationOf(cuts)),   // 🎬 워터마크 크롭 · 1080p · 색보정 · 페이드(자막 번인 전)
+                await ResolveTransitionSfxAsync(ct), ct);   // 🔊 스마트 사운드 FX — 컷 경계 효과음(Openverse CC0/PDM 캐시 → 로컬 Sfx)
             if (!r.Ok || r.IsVirtual || r.OutputPath is not { } path || !PromptFlowStudio.Services.Render.StoryboardQuickStart.IsPlayableOutput(path))   // ≥10 KB 실물만 완성
             {
                 _stitchMessage = "BGM/자막 합본 실패 → 기본 합본으로 진행: " + r.Message;
@@ -3676,6 +3707,12 @@
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex) { Program.Log("Storyboard.AutoStitchExtras", ex); _stitchMessage = "BGM/자막 합본 오류 → 기본 합본으로 진행"; return false; }
     }
+
+    /// <summary>🔊 스마트 사운드 FX 가 켜져 있을 때만 컷 전환 효과음 음원을 확보(Openverse CC0/PDM 캐시 → 로컬 Sfx 폴더). 꺼져 있거나 음원이 없으면 null.</summary>
+    private Task<PromptFlowStudio.Services.AI.TransitionSfxClip?> ResolveTransitionSfxAsync(CancellationToken ct)
+        => _project.EnableSmartSfx
+            ? PromptFlowStudio.Services.AI.AudioSfxEngine.ResolveTransitionSfxAsync(PromptFlowStudio.Services.AI.OpenverseSfxProvider.Shared, ct: ct)
+            : Task.FromResult<PromptFlowStudio.Services.AI.TransitionSfxClip?>(null);
 
     // ── 🎬 기존 컷으로 즉시 재합성(Re-Stitch Only) ──
     private bool CanRestitch => PromptFlowStudio.Services.Render.StoryboardRestitch.CanRestitch(Vm.LastDispatchGroupId is not null, _stitchTotal, _stitchDone, _stitching || _autoStitching);
@@ -3725,6 +3762,31 @@
         else ShowToast("📖 ProperNounDictionary.json — 저장하면 다음 합본부터 적용됩니다.");
     }
 
+    // ── 📖 사전 편집 모달 ──
+    private sealed class NounDictRow { public string Wrong { get; set; } = ""; public string Right { get; set; } = ""; }
+    private bool _nounDictOpen;
+    private readonly List<NounDictRow> _nounDictRows = new();
+
+    private void OpenNounDictEditor()
+    {
+        _nounDictRows.Clear();
+        foreach (var kv in PromptFlowStudio.Services.Export.SubtitlePostProcessor.Shared.LoadUserEntries())
+            _nounDictRows.Add(new NounDictRow { Wrong = kv.Key, Right = kv.Value });
+        _nounDictOpen = true;
+    }
+
+    private void CloseNounDictEditor() => _nounDictOpen = false;
+
+    private void SaveNounDictEditor()
+    {
+        var entries = new List<KeyValuePair<string, string>>(_nounDictRows.Count);
+        foreach (var row in _nounDictRows) entries.Add(new KeyValuePair<string, string>(row.Wrong, row.Right));
+        var saved = PromptFlowStudio.Services.Export.SubtitlePostProcessor.Shared.SaveUserEntries(entries);
+        if (saved < 0) { ShowToast("❌ 사전 저장 실패 — 폴더 권한/디스크를 확인하세요."); return; }
+        _nounDictOpen = false;
+        ShowToast("📖 사전 저장 — " + saved.ToString(System.Globalization.CultureInfo.InvariantCulture) + "개 항목 · 다음 합본부터 적용");
+    }
+
     // ── 💾 3컷 프로젝트 구성 저장/불러오기 ──
     private string PresetDirectory => Path.Combine(Media.MediaRoot, PromptFlowStudio.Services.Storyboard.StoryboardPresetService.PresetFolderName);
 
@@ -3733,11 +3795,7 @@
         if (Vm.Cuts.Count == 0) { ShowToast("저장할 컷이 없습니다."); return; }
         try
         {
-            var cuts = new List<PromptFlowStudio.Services.Storyboard.StoryboardPresetCut>(Vm.Cuts.Count);
-            foreach (var c in Vm.Cuts)
-                cuts.Add(new PromptFlowStudio.Services.Storyboard.StoryboardPresetCut(Vm.CutReferenceImage(c), c.RawPrompt, string.IsNullOrWhiteSpace(c.Caption) ? null : c.Caption, c.DurationSec,
-                    string.IsNullOrEmpty(c.MotionPreset) ? null : c.MotionPreset));
-            var preset = new PromptFlowStudio.Services.Storyboard.StoryboardPreset(_project.Title, cuts, BgmChoiceValue, Vm.StitchBgmPath, Vm.StitchBgmVolumePct, Vm.AutoSubtitles);
+            var preset = Vm.BuildPreset(_project.Title, BgmChoiceValue);   // 컷(이미지·프롬프트·자막·길이·🎥 모션) + BGM · 자동 자막
             var path = PromptFlowStudio.Services.Storyboard.StoryboardPresetService.Save(PresetDirectory, preset, DateTime.Now);
             if (path is null) { ShowToast("❌ 구성 저장 실패 — 폴더 권한/디스크를 확인하세요."); return; }
             FolderLink.Reveal(path);
@@ -3775,20 +3833,7 @@
     private async Task ApplyPresetAsync(PromptFlowStudio.Services.Storyboard.StoryboardPreset preset, string label)
     {
         {
-            Vm.Cuts.Clear();
-            var missingImages = 0;
-            foreach (var pc in preset.Cuts)
-            {
-                var cut = Vm.AddCut(pc.Prompt);
-                cut.Caption = pc.Caption ?? "";
-                cut.MotionPreset = pc.Motion ?? "";
-                if (pc.DurationSec > 0) Vm.SetCutDuration(cut, (float)pc.DurationSec);
-                if (pc.ImagePath is { } img)
-                {
-                    if (File.Exists(img)) Vm.SetCutReferenceImage(cut, img);
-                    else missingImages++;
-                }
-            }
+            var missingImages = Vm.ApplyPresetCuts(preset, File.Exists);
             _qsManualCutEdit = true;   // 🚀 제작 시 불러온 컷을 다시 구성하지 않음
             Vm.AutoSubtitles = preset.AutoSubtitles;
 
@@ -4383,7 +4428,7 @@
             var burnSubs = Vm.AutoSubtitles;
             if (burnSubs) cuts = Vm.ApplyStitchCaptions(cuts);   // 📝 덱 컷 캡션(현재 순서) 부착
             cuts = Vm.ApplyStitchMotions(cuts);                  // 🎥 컷별 카메라 모션 프리셋
-            var r = await Stitcher.StitchCutsAsync(cuts, output, ScriptTts, Subtitles, Vm.BuildStitchBgm(), burnSubs, cts.Token);   // 대본 TTS AAC 믹싱 + 🎵 BGM 페이드 믹싱 + 📝 자막 번인 + {project}_full.srt
+            var r = await Stitcher.StitchCutsAsync(cuts, output, ScriptTts, Subtitles, Vm.BuildStitchBgm(), burnSubs, null, await ResolveTransitionSfxAsync(cts.Token), cts.Token);   // 🔊 컷 경계 효과음 + 대본 TTS AAC 믹싱 + 🎵 BGM 페이드 믹싱 + 📝 자막 번인 + {project}_full.srt
             _stitchMessage = r.Message;
             if (r.Ok && !r.IsVirtual && r.OutputPath is not null) _project.FinalVideoPath = r.OutputPath;
             ShowToast(r.Ok ? "🎬 " + r.Message : "합본 실패 — " + r.Message);

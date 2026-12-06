@@ -171,9 +171,9 @@ public sealed class PlutoStreamingPipelineTests
     private static long MeasureProcessBufferAllocations(ReadOnlySequence<byte> wire, CountSink sink, int iterations)
     {
         for (var i = 0; i < 8; i++) PlutoStreamingPipeConsumer.ProcessBuffer(wire, true, sink, out _);   // 워밍업(JIT · 풀)
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        for (var i = 0; i < iterations; i++) PlutoStreamingPipeConsumer.ProcessBuffer(wire, true, sink, out _);
-        return GC.GetAllocatedBytesForCurrentThread() - before;
+        // 단발 창은 전체 실행에서 계층 JIT 승격 1회성 바이트(실측 456 B)에 걸린다 → 같은 창 최대 4회 중 최솟값(진짜 할당은 매 창 재현) — docs/rules_testing.md Step 39
+        Action window = () => { for (var i = 0; i < iterations; i++) PlutoStreamingPipeConsumer.ProcessBuffer(wire, true, sink, out _); };
+        return SteadyStateAllocation.MinBytes(window);
     }
 
     private static bool ParsePair(ReadOnlyMemory<byte> utf8, int ordinal, out (int Act, string Ko) item)

@@ -61,7 +61,7 @@ public class CoreRobustnessTests
         var engine = new FlakyEngine(j => j.Prompt == "bad"
             ? throw new HttpRequestException("Too Many Requests", null, System.Net.HttpStatusCode.TooManyRequests)
             : new RenderExecutionResult(true, RenderEngineKind.ComfyUi, null, "ok"));
-        using var q = new RenderQueueService(TimeSpan.Zero, autoStart: false, engine);
+        using var q = new RenderQueueService(TimeSpan.Zero, autoStart: false, engine) { TransientRetryDelays = new[] { TimeSpan.Zero, TimeSpan.Zero } };   // 재시도 2회는 유지 · 백오프 실대기(1.5 + 3.5초)만 제거
         var jobs = new[]
         {
             new BatchRenderJob { Prompt = "a", Seed = 1 },

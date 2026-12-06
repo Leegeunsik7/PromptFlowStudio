@@ -70,7 +70,8 @@ public class GeminiPromptServiceTests
         Assert.DoesNotContain("ping-pong", r.Prompt);
 
         // 네트워크 단절도 예외 없이 폴백, 재강화 시 중복 결합 없음
-        var down = new GeminiPromptService(new HttpClient(new StubHandler(_ => throw new HttpRequestException("down"))), () => "k");
+        var down = new GeminiPromptService(new HttpClient(new StubHandler(_ => throw new HttpRequestException("down"))), () => "k")
+        { Resilience = new PromptFlowStudio.Services.Network.ResilientHttpClient { Delay = static (_, _) => Task.CompletedTask } };   // 백오프 실대기(≈7초) 제거 — 재시도 횟수·폴백 경로는 동일
         var r2 = await down.EnhancePromptAsync(r.Prompt, VideoDurationMode.Sec5_Single);
         Assert.True(r2.UsedFallback);
         Assert.Equal(r.Prompt, r2.Prompt);

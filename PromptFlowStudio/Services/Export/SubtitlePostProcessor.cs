@@ -125,6 +125,71 @@ public sealed class SubtitlePostProcessor
         }
     }
 
+    /// <summary>
+    /// 📖 사전 편집 모달용 — 사용자 파일의 쌍만 파일 순서대로(내장 병합·정렬 없음). 파일이 없거나 읽을 수 없으면 내장 기본값.
+    /// </summary>
+    public IReadOnlyList<KeyValuePair<string, string>> LoadUserEntries()
+    {
+        var path = DictionaryPath;
+        try
+        {
+            var fi = new FileInfo(path);
+            if (!fi.Exists || fi.Length <= 0 || fi.Length > MaxDictionaryBytes) return BuiltIn;
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);   // Dictionary 는 삭제가 없으면 삽입 순서로 열거
+            MergeJson(File.ReadAllText(path, Encoding.UTF8), map);
+            var arr = new KeyValuePair<string, string>[map.Count];
+            var n = 0;
+            foreach (var kv in map) arr[n++] = kv;
+            return arr;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or ArgumentException or NotSupportedException) { return BuiltIn; }
+    }
+
+    /// <summary>
+    /// 📖 사전 편집 모달 저장 — <see cref="MergeJson"/> 와 같은 규칙으로 걸러(빈 키 · 길이 초과 · 줄바꿈 · 키=값 · 중복 키는 마지막 값) 원자적으로 기록하고
+    /// 캐시를 무효화한다(다음 합본부터 즉시 적용). 반환 = 실제 기록된 쌍 수, 실패 시 −1(기존 파일 유지).
+    /// </summary>
+    public int SaveUserEntries(IReadOnlyList<KeyValuePair<string, string>> entries)
+    {
+        ArgumentNullException.ThrowIfNull(entries);
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var order = new List<string>(entries.Count);
+        for (var i = 0; i < entries.Count && map.Count < MaxEntries; i++)
+        {
+            var key = (entries[i].Key ?? "").Trim();
+            var value = (entries[i].Value ?? "").Trim();
+            if (key.Length == 0 || key.Length > MaxTermLength || value.Length > MaxTermLength || key.StartsWith('_')) continue;
+            if (key.Contains('\n') || value.Contains('\n') || string.Equals(key, value, StringComparison.Ordinal)) continue;
+            if (!map.ContainsKey(key)) order.Add(key);
+            map[key] = value;
+        }
+        var path = DictionaryPath;
+        var tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            var dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (var w = new Utf8JsonWriter(fs, new JsonWriterOptions { Indented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }))
+            {
+                w.WriteStartObject();
+                w.WriteString("_comment", "자막 고유명사 사전 — \"틀린 표기\": \"바른 표기\" 쌍. 저장하면 다음 합본부터 적용됩니다(100% 로컬).");
+                w.WriteStartObject("replacements");
+                for (var i = 0; i < order.Count; i++) w.WriteString(order[i], map[order[i]]);
+                w.WriteEndObject();
+                w.WriteEndObject();
+            }
+            File.Move(tmp, path, overwrite: true);
+            _snapshot = null;   // 같은 틱·같은 크기로 저장돼도 다음 조회가 반드시 다시 읽는다
+            return order.Count;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return -1;
+        }
+        finally { try { if (File.Exists(tmp)) File.Delete(tmp); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+    }
+
     /// <summary>사전 파일이 없으면 내장 기본값으로 생성(임시 파일 → 원자적 이동). 이미 있으면 건드리지 않는다. 반환 = 파일 존재 여부.</summary>
     public bool EnsureDictionaryFile()
     {

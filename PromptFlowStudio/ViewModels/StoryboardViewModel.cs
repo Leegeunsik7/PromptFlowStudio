@@ -778,6 +778,47 @@ public sealed class StoryboardViewModel : INotifyPropertyChanged, IDisposable
         return r ?? orderedCuts;
     }
 
+    /// <summary>
+    /// 💾 구성 저장용 스냅숏 — 현재 덱의 컷(참조 이미지 경로 · 프롬프트 · 1줄 자막 · 길이 · 🎥 카메라 모션 프리셋) + BGM · 자동 자막.
+    /// <see cref="ApplyPresetCuts"/> 와 짝 — 저장 → 불러오기 왕복에서 컷 필드가 유실되지 않는다.
+    /// </summary>
+    public StoryboardPreset BuildPreset(string? title, string? bgmChoice)
+    {
+        var cuts = new List<StoryboardPresetCut>(Cuts.Count);
+        for (var i = 0; i < Cuts.Count; i++)
+        {
+            var c = Cuts[i];
+            cuts.Add(new StoryboardPresetCut(CutReferenceImage(c), c.RawPrompt, string.IsNullOrWhiteSpace(c.Caption) ? null : c.Caption, c.DurationSec,
+                string.IsNullOrEmpty(c.MotionPreset) ? null : c.MotionPreset));
+        }
+        return new StoryboardPreset(title, cuts, bgmChoice, StitchBgmPath, StitchBgmVolumePct, AutoSubtitles);
+    }
+
+    /// <summary>
+    /// 📂 구성 불러오기 — 덱을 비우고 프리셋 컷(프롬프트 · 자막 · 🎥 모션 · 길이 · 참조 이미지)을 순서대로 복원. 반환 = 파일이 없어 텍스트 컷이 된 이미지 수.
+    /// </summary>
+    public int ApplyPresetCuts(StoryboardPreset preset, Func<string, bool> fileExists)
+    {
+        ArgumentNullException.ThrowIfNull(preset);
+        ArgumentNullException.ThrowIfNull(fileExists);
+        Cuts.Clear();
+        var missingImages = 0;
+        for (var i = 0; i < preset.Cuts.Count; i++)
+        {
+            var pc = preset.Cuts[i];
+            var cut = AddCut(pc.Prompt);
+            cut.Caption = pc.Caption ?? "";
+            cut.MotionPreset = pc.Motion ?? "";
+            if (pc.DurationSec > 0) SetCutDuration(cut, (float)pc.DurationSec);
+            if (pc.ImagePath is { } img)
+            {
+                if (fileExists(img)) SetCutReferenceImage(cut, img);
+                else missingImages++;
+            }
+        }
+        return missingImages;
+    }
+
     /// <summary>프로세스 간 결정적 양수 시드(FNV-1a) — string.GetHashCode 는 실행마다 달라짐.</summary>
     private static long StableSeed(string text)
     {

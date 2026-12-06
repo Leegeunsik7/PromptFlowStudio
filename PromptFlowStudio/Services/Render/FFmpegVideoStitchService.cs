@@ -716,22 +716,43 @@ public sealed partial class FFmpegVideoStitchService
     /// 🎬 <paramref name="videoFilter"/>(예: <see cref="StoryboardStitchService.BuildExtrasVideoFilter"/> — 워터마크 크롭 · 1080p · 색보정 · 페이드)를
     /// 합본 직후(나레이션·BGM·자막 번인 '이전') 영상에만 1회 재인코딩 적용. null/빈 값이면 생략. 실패는 원본 합본 유지(Ok 유지 · 메시지에 사유).
     /// </summary>
-    public async Task<VideoStitchResult> StitchCutsAsync(IReadOnlyList<StitchCut> cuts, string outputPath, ITtsSynthesisService? tts, SubtitleGeneratorService? subtitles, StitchBgm? bgm, bool burnSubtitles, string? videoFilter, CancellationToken ct = default)
+    public Task<VideoStitchResult> StitchCutsAsync(IReadOnlyList<StitchCut> cuts, string outputPath, ITtsSynthesisService? tts, SubtitleGeneratorService? subtitles, StitchBgm? bgm, bool burnSubtitles, string? videoFilter, CancellationToken ct = default)
+        => StitchCutsAsync(cuts, outputPath, tts, subtitles, bgm, burnSubtitles, videoFilter, transitionSfx: null, ct);
+
+    /// <summary>
+    /// 🔊 <paramref name="transitionSfx"/>(예: <see cref="PromptFlowStudio.Services.AI.AudioSfxEngine.ResolveTransitionSfxAsync"/> — Openverse CC0/PDM 캐시 또는 로컬 Sfx)가 있으면
+    /// 컷 전환 경계(ffprobe 실측 길이 누적)마다 효과음을 <c>adelay</c> 로 배치해 원본/나레이션 · BGM(−8dB 덕킹) · 효과음 3트랙을 마스터 리미터로 믹싱한다.
+    /// 효과음 믹스 실패는 효과음 없는 종전 믹스로 폴백(Ok 유지 · 메시지에 사유).
+    /// </summary>
+    public async Task<VideoStitchResult> StitchCutsAsync(IReadOnlyList<StitchCut> cuts, string outputPath, ITtsSynthesisService? tts, SubtitleGeneratorService? subtitles, StitchBgm? bgm, bool burnSubtitles, string? videoFilter,
+                                                         PromptFlowStudio.Services.AI.TransitionSfxClip? transitionSfx, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(cuts);
         SweepStaleIntermediates(outputPath);   // 🧯 강제 종료로 남은 .mux/.bgm/.sub/.crop 임시본 정리
-        var parts = new string[cuts.Count];
-        for (var i = 0; i < parts.Length; i++) parts[i] = cuts[i].VideoPath;
-        // 🎥 컷별 카메라 모션 프리셋(zoompan) 선렌더 — 지정 컷만 임시본으로 교체, 실패 컷은 원본 유지. 임시본은 합본 직후 정리.
-        var motion = await ApplyCutMotionsAsync(cuts, parts, outputPath, ct).ConfigureAwait(false);
+        // ⚡ 하이브리드 합본 — 모션/휩 팬 컷만 표준 규격으로 렌더, 표준 컷은 직통 복사. 미적용/실패(Result null)면 아래 종전 경로.
+        var hybrid = await TryHybridStitchAsync(cuts, outputPath, ct).ConfigureAwait(false);
         VideoStitchResult r;
-        try { r = await StitchCoreAsync(parts, outputPath, forceTranscode: motion.Applied > 0, ct).ConfigureAwait(false); }
-        finally { if (motion.Temps is not null) for (var i = 0; i < motion.Temps.Count; i++) TryDelete(motion.Temps[i]); }
+        MotionPass motion;
+        if (hybrid.Result is { } hr)
+        {
+            r = hr;
+            motion = new MotionPass(hybrid.Motion, hybrid.Skipped, null);
+        }
+        else
+        {
+            var parts = new string[cuts.Count];
+            for (var i = 0; i < parts.Length; i++) parts[i] = cuts[i].VideoPath;
+            // 🎥 컷별 카메라 모션 프리셋(zoompan) 선렌더 — 지정 컷만 임시본으로 교체, 실패 컷은 원본 유지. 임시본은 합본 직후 정리.
+            motion = await ApplyCutMotionsAsync(cuts, parts, outputPath, ct).ConfigureAwait(false);
+            try { r = await StitchCoreAsync(parts, outputPath, forceTranscode: motion.Applied > 0, ct).ConfigureAwait(false); }
+            finally { if (motion.Temps is not null) for (var i = 0; i < motion.Temps.Count; i++) TryDelete(motion.Temps[i]); }
+        }
         if (!r.Ok || ct.IsCancellationRequested) return r;
 
         // ⏱ ffprobe 실측 컷 길이 → 자막 타임코드 · 나레이션 · BGM 페이드 아웃(끝 1.5초)을 실제 클립 경계에 정렬(측정 실패 컷은 계획 길이 유지)
         var synced = 0;
-        if (!r.IsVirtual)
+        if (hybrid.Result is not null && hybrid.Cuts is not null) { cuts = hybrid.Cuts; synced = hybrid.Synced; }   // 하이브리드는 이미 실측 + 휩 팬 겹침 보정
+        else if (!r.IsVirtual)
         {
             (cuts, synced) = await MeasureCutDurationsAsync(cuts, ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
@@ -755,6 +776,11 @@ public sealed partial class FFmpegVideoStitchService
         // 🎚 자막/나레이션 활성 구간 → BGM −8dB 덕킹(어택/릴리즈 0.15초)
         var duck = bgm is not null ? BuildDuckWindows(cuts, muxed, subCuts) : [];
 
+        // 🔊 컷 전환 효과음 배치 계획 — 경계 = 실측(싱크 · 휩 팬 보정 후) 컷 길이 누적
+        var sfxPlan = !r.IsVirtual && r.OutputPath is not null ? await BuildTransitionSfxPlanAsync(transitionSfx, cuts, ct).ConfigureAwait(false) : null;
+        if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
+        var sfxMixed = false;
+
         // 🏁 아웃트로 ON + BGM → BGM 은 아웃트로 덧붙임 '이후' 본편+1.5초 전체에 믹싱(아웃트로 끝까지 이어지고 마지막 1.5초 afade=t=out).
         var outro = !r.IsVirtual && r.OutputPath is not null ? SafeBrandOutro() : null;
         var bgmMixed = false;
@@ -764,10 +790,19 @@ public sealed partial class FFmpegVideoStitchService
             bgmSkip = StitchBgm.Validate(bgm.Path);
             if (bgmSkip is null && outro is null)
             {
-                bgmMixed = await MixBgmAsync(r.OutputPath, bgm, TotalDurationOf(cuts), muxed, duck, ct).ConfigureAwait(false);
+                if (sfxPlan is not null) bgmMixed = sfxMixed = await MixMasterWithSfxAsync(r.OutputPath, bgm, sfxPlan, TotalDurationOf(cuts), muxed, duck, ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
+                if (!bgmMixed) bgmMixed = await MixBgmAsync(r.OutputPath, bgm, TotalDurationOf(cuts), muxed, duck, ct).ConfigureAwait(false);   // 효과음 믹스 실패/없음 → 종전 BGM 믹스
                 if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
                 if (!bgmMixed) bgmSkip = "ffmpeg BGM 믹싱 실패";
             }
+        }
+        // 🔊 BGM 이 없거나 쓸 수 없으면 효과음만 원본 오디오에 얹는다(아웃트로 + 유효 BGM 조합은 아웃트로 덧붙임 뒤 BGM 과 함께).
+        var sfxWithOutroBgm = bgm is not null && bgmSkip is null && outro is not null;
+        if (sfxPlan is not null && !sfxMixed && !sfxWithOutroBgm && r.OutputPath is not null && !(bgm is not null && bgmSkip is null && outro is null))   // 방금 실패한 효과음 믹스는 재시도하지 않음
+        {
+            sfxMixed = await MixMasterWithSfxAsync(r.OutputPath, null, sfxPlan, TotalDurationOf(cuts), muxed || bgmMixed, null, ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
         }
 
         string? srt = null;
@@ -802,7 +837,9 @@ public sealed partial class FFmpegVideoStitchService
                 // ⏱ 아웃트로 덧붙임 후 실측 길이(ffprobe)로 atrim·afade=t=out 을 실제 파일 끝(본편+1.5초)에 정렬 — 측정 실패/이상치는 계획 길이 유지.
                 if (appended) total = await MeasureFinalDurationAsync(r.OutputPath, total, ct).ConfigureAwait(false);
                 if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
-                bgmMixed = await MixBgmAsync(r.OutputPath, bgm, total, muxed, duck, ct).ConfigureAwait(false);
+                if (sfxPlan is not null) bgmMixed = sfxMixed = await MixMasterWithSfxAsync(r.OutputPath, bgm, sfxPlan, total, muxed, duck, ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
+                if (!bgmMixed) bgmMixed = await MixBgmAsync(r.OutputPath, bgm, total, muxed, duck, ct).ConfigureAwait(false);
                 if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
                 if (!bgmMixed) bgmSkip = "ffmpeg BGM 믹싱 실패";
             }
@@ -814,6 +851,9 @@ public sealed partial class FFmpegVideoStitchService
         else if (!cropped && wantFilter && !r.IsVirtual) msg += " · 마스터 필터 생략(ffmpeg 재인코딩 실패)";
         if (motion.Applied > 0) msg += " · 🎥 카메라 모션 " + motion.Applied.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷";
         if (motion.Skipped > 0) msg += " · 카메라 모션 생략 " + motion.Skipped.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷(원본 유지)";
+        if (hybrid.Result is not null && hybrid.Whips > 0) msg += " · 🌀 휩 팬 전환 " + hybrid.Whips.ToString(System.Globalization.CultureInfo.InvariantCulture) + "곳";
+        if (sfxMixed) msg += " · 🔊 전환 효과음 " + sfxPlan!.BoundariesSec.Length.ToString(System.Globalization.CultureInfo.InvariantCulture) + "곳" + (sfxPlan.Credit is not null ? "(Openverse " + sfxPlan.Credit.License.ToUpperInvariant() + ")" : "");
+        else if (transitionSfx is not null && !r.IsVirtual) msg += sfxPlan is null ? " · 전환 효과음 생략(넣을 경계 없음)" : " · 전환 효과음 생략(ffmpeg 믹싱 실패)";
         if (muxed) msg += " · 대본 음성 믹싱(AAC)";
         if (bgmMixed) msg += " · BGM 믹싱(" + StitchBgm.ClampVolume(bgm!.VolumePct).ToString(System.Globalization.CultureInfo.InvariantCulture) + "%)";
         else if (bgmSkip is not null) msg += " · BGM 생략(" + bgmSkip + ")";

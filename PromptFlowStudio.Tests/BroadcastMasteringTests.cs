@@ -139,7 +139,7 @@ public sealed class BroadcastMasteringTests : IDisposable
     }
 
     [Fact]
-    public async Task StitchCuts_MotionKey_PreRendersOnlyThatCut_ForcesTranscodeConcat_AndCleansTemps()
+    public async Task StitchCuts_MotionKey_RendersThatCutToStandard_ThenHybridCopyConcat_AndCleansTemps()
     {
         var a = Cut("m1.mp4"); var b = Cut("m2.mp4");
         var cuts = new[] { new StitchCut(a, 3, null, MotionKey: "orbit"), new StitchCut(b, 3, null) };
@@ -151,19 +151,32 @@ public sealed class BroadcastMasteringTests : IDisposable
 
         Assert.True(r.Ok, r.Message);
         Assert.Contains("🎥 카메라 모션 1컷", r.Message);
-        var motion = Assert.Single(calls, c => c[^1].Contains(MotionFilterCompiler.TempInfix, StringComparison.Ordinal));
-        Assert.EndsWith("motion_full.mp4.motion0.mp4", motion[^1]);
+        Assert.Contains("⚡ 하이브리드", r.Message);
+        var motion = Assert.Single(calls, c => c[^1].EndsWith("motion_full.mp4.motion0.ts", StringComparison.Ordinal));
         Assert.Equal(a, motion[Array.IndexOf(motion, "-i") + 1]);
         var vf = motion[Array.IndexOf(motion, "-vf") + 1];
         Assert.Contains("zoompan=z='1.1'", vf);
         Assert.Contains(":s=832x480:fps=24", vf);
         Assert.Contains("clip(on/72,0,1)", vf);                                             // 3.0초 × 24fps
-        // 모션 컷과 원본 컷은 인코더 파라미터가 다르므로 무손실 copy concat 금지 → 정규화 재인코딩 1회
-        Assert.DoesNotContain(calls, c => c.Contains("concat") && c.Contains("copy") && c.Contains("-safe"));
+        Assert.EndsWith(",setpts=N/(24*TB)," + MotionFilterCompiler.StandardNormalizeFilter(832, 480), vf);  // 모션 → 타임스탬프 재부여 → 단일 표준 정규화
+        // 단일 표준 인코딩(yuv420p · 24fps · timescale 24000 · crf 17) — 모든 렌더 세그먼트 공통
+        foreach (var seg in calls.Where(c => c[^1].Contains(MotionFilterCompiler.TempInfix, StringComparison.Ordinal)))
+        {
+            Assert.Equal("17", seg[Array.IndexOf(seg, "-crf") + 1]);
+            Assert.Equal("24000", seg[Array.IndexOf(seg, "-video_track_timescale") + 1]);
+            Assert.Equal("24", seg[Array.IndexOf(seg, "-r") + 1]);
+            Assert.Equal("yuv420p", seg[Array.IndexOf(seg, "-pix_fmt") + 1]);
+        }
+        // 규격 불명 컷(스트림 규격 측정기 없음)은 직통 복사 불가 → 모션 없이 표준 정규화만 1회
+        var norm = Assert.Single(calls, c => c[^1].EndsWith("motion_full.mp4.motion1.ts", StringComparison.Ordinal));
+        Assert.Equal(MotionFilterCompiler.StandardNormalizeFilter(832, 480), norm[Array.IndexOf(norm, "-vf") + 1]);
+        // 최종 결합은 재인코딩 없는 concat copy
         var stitch = Assert.Single(calls, c => c[^1] == Path.GetFullPath(output));
-        Assert.Contains(motion[^1], stitch);                                                // 합본 입력 = 모션 임시본
-        Assert.Contains(b, stitch);                                                         // 모션 없는 컷 = 원본
-        Assert.Empty(Directory.GetFiles(_dir, "*.motion*.mp4"));                            // 임시본 정리
+        Assert.Contains("concat", stitch);
+        Assert.Equal("copy", stitch[Array.IndexOf(stitch, "-c") + 1]);
+        Assert.DoesNotContain("libx264", stitch);
+        Assert.Equal(3, calls.Count);
+        Assert.Empty(Directory.GetFiles(_dir, "*.motion*"));                            // 임시본 정리
         Assert.Equal("v", File.ReadAllText(a));                                             // 원본 컷 파일 불변(캐시 재합본 보호)
     }
 
@@ -187,7 +200,7 @@ public sealed class BroadcastMasteringTests : IDisposable
         Assert.Contains("카메라 모션 생략 1컷(원본 유지)", r.Message);
         Assert.DoesNotContain("🎥 카메라 모션", r.Message);
         Assert.Contains(calls, c => c.Contains("concat") && c.Contains("copy"));            // 모션 0컷 → 종전 무손실 경로
-        Assert.Empty(Directory.GetFiles(_dir, "*.motion*.mp4"));
+        Assert.Empty(Directory.GetFiles(_dir, "*.motion*"));
     }
 
     [Fact]
@@ -696,7 +709,7 @@ public sealed class BroadcastMasteringTests : IDisposable
             var r = await svc.StitchCutsAsync(new[] { new StitchCut(src, 2, null, MotionKey: preset.Key) }, output, null, null);
             Assert.True(r.Ok && !r.IsVirtual, preset.Key + ": " + r.Message);
             Assert.Contains("🎥 카메라 모션 1컷", r.Message);                                  // 실제 ffmpeg 가 식을 파싱·인코딩함
-            Assert.Empty(Directory.GetFiles(_dir, "*.motion*.mp4"));
+            Assert.Empty(Directory.GetFiles(_dir, "*.motion*"));
 
             var probe = await RunAsync(ff!, "-hide_banner", "-i", output, "-map", "0:v:0", "-c", "copy", "-f", "null", "-");
             Assert.Contains("frame=   48", probe.Err.Replace("frame=  48", "frame=   48", StringComparison.Ordinal));   // 2초 × 24fps 프레임 수 보존

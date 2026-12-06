@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
 using PromptFlowStudio.Services.Storyboard;
@@ -141,6 +142,172 @@ public static class MotionFilterCompiler
     public static string CompileWhipPanXfade(double offsetSec)
         => "xfade=transition=slideleft:duration=" + Num(CinematicMotionPresets.WhipPan.DefaultDurationSec)
          + ":offset=" + Num(double.IsFinite(offsetSec) && offsetSec > 0 ? offsetSec : 0);
+
+    // ───────────── 휩 팬 컷 경계 전환(본편 결선) + 하이브리드 합본 단일 스트림 표준 ─────────────
+
+    /// <summary>하이브리드 합본 단일 스트림 표준 — <c>yuv420p</c> · 24fps · <c>video_track_timescale=24000</c> · <c>libx264 -crf 17</c>.</summary>
+    public const int StandardFps = 24, StandardTimescale = 24000, StandardCrf = 17;
+    public const string StandardPixFmt = "yuv420p", StandardVideoCodec = "h264";
+    /// <summary>휩 팬 전환 길이(초) — 컷 경계 앞뒤 <see cref="WhipPanHalfSec"/> 씩.</summary>
+    public const double WhipPanTransitionSec = 0.30, WhipPanHalfSec = 0.15;
+    /// <summary>수평 모션 블러 피크 곡선 계단 수(전환 0.30초 ÷ 5 = 0.06초 계단) · 피크 반경 = 폭 × 이 비율(1920 → 77px).</summary>
+    public const int WhipBlurSteps = 5;
+    public const double WhipBlurPeakWidthFrac = 0.04;
+    /// <summary>휩 팬 전환을 걸 수 있는 컷 최소 길이(초) — 양끝 전환 0.30초 × 2 + 본문 여유.</summary>
+    public const double WhipPanMinCutSec = 0.75;
+
+    /// <summary>폭 기준 블러 피크 반경(px · <c>avgblur sizeX</c>). 작은 화면도 최소 4px, 상한 127px.</summary>
+    public static int WhipBlurPeakSize(int width) => Math.Clamp((int)Math.Round(width * WhipBlurPeakWidthFrac), 4, 127);
+
+    /// <summary>
+    /// C# 기준 구현 — 전환 시작 후 <paramref name="tauSec"/> 초의 수평 블러 반경(px). 전환 밖은 0, 한가운데(컷 경계 = 0.15초)가 피크인 반 사인 곡선을
+    /// <see cref="WhipBlurSteps"/> 계단(계단 중앙값 표본)으로 양자화한 값 — <see cref="CompileWhipPanBlur"/> 의 <c>enable</c> 창과 1:1.
+    /// </summary>
+    public static int WhipBlurSizeAt(double tauSec, int width)
+    {
+        if (double.IsNaN(tauSec) || tauSec < 0 || tauSec >= WhipPanTransitionSec) return 0;
+        var step = Math.Min(WhipBlurSteps - 1, (int)(tauSec / (WhipPanTransitionSec / WhipBlurSteps)));
+        return WhipBlurStepSize(step, width);
+    }
+
+    private static int WhipBlurStepSize(int step, int width)
+        => Math.Max(1, (int)Math.Round(WhipBlurPeakSize(width) * Math.Sin(Math.PI * (step + 0.5) / WhipBlurSteps)));
+
+    /// <summary>
+    /// 휩 팬 수평 방향성 모션 블러 체인 — <c>avgblur=sizeX=…:sizeY=1</c> 을 계단별 <c>enable='gte(t,a)*lt(t,b)'</c> 로 걸어 피크 곡선을 만든다
+    /// (<c>avgblur</c> 반경은 프레임별 식을 받지 않으므로 타임라인 창으로 계단화). <paramref name="offsetSec"/> = 합성 타임라인에서 전환이 시작되는 시각.
+    /// </summary>
+    public static string CompileWhipPanBlur(double offsetSec, int width)
+    {
+        var o = double.IsFinite(offsetSec) && offsetSec > 0 ? offsetSec : 0;
+        var stepSec = WhipPanTransitionSec / WhipBlurSteps;
+        var sb = new StringBuilder(WhipBlurSteps * 64);
+        for (var i = 0; i < WhipBlurSteps; i++)
+        {
+            if (i > 0) sb.Append(',');
+            sb.Append("avgblur=sizeX=").Append(WhipBlurStepSize(i, width).ToString(Inv)).Append(":sizeY=1:enable='gte(t,")
+              .Append(Num(o + i * stepSec)).Append(")*lt(t,").Append(Num(o + (i + 1) * stepSec)).Append(")'");
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// 🌀 휩 팬 컷 경계 전환 — <c>xfade=transition=wiperight:duration=0.30</c>(앞 컷 끝 0.30초와 뒤 컷 앞 0.30초가 겹침 · 경계 = 겹침 한가운데)
+    /// + 겹침 구간 수평 모션 블러 피크 곡선. 빠르게 도는 카메라의 스미어를 근사한다.
+    /// </summary>
+    public static string CompileWhipPanTransition(double offsetSec, int width)
+        => "xfade=transition=wiperight:duration=" + WhipPanTransitionSec.ToString("0.00", Inv)
+         + ":offset=" + Num(double.IsFinite(offsetSec) && offsetSec > 0 ? offsetSec : 0) + "," + CompileWhipPanBlur(offsetSec, width);
+
+    /// <summary>
+    /// 하이브리드 세그먼트용 모션 필터 — <see cref="Compile"/> 뒤에 <c>setpts=N/(fps*TB)</c> 를 붙여 프레임 번호로 타임스탬프를 다시 매긴다.
+    /// <c>zoompan</c> 은 입력 PTS 값을 출력 타임베이스(1/fps)로 그대로 내보내, 뒤에 <c>fps=24</c> 정규화가 오면 프레임이 수백 배로 복제된다(실측 48 → 24,576프레임).
+    /// </summary>
+    public static string? CompileForStandard(string? presetKey, int width, int height, double fps)
+        => Compile(presetKey, width, height, fps) is { } f ? f + ",setpts=N/(" + Num(fps) + "*TB)" : null;
+
+    /// <summary>표준 정규화 필터 — 레터박스 <c>scale+pad</c> · <c>setsar=1</c> · <c>fps=24</c> · <c>format=yuv420p</c>.</summary>
+    public static string StandardNormalizeFilter(int width, int height)
+    {
+        var w = (width & ~1).ToString(Inv);
+        var h = (height & ~1).ToString(Inv);
+        return "scale=" + w + ":" + h + ":force_original_aspect_ratio=decrease,pad=" + w + ":" + h + ":(ow-iw)/2:(oh-ih)/2,setsar=1,fps="
+             + StandardFps.ToString(Inv) + ",format=" + StandardPixFmt;
+    }
+
+    private static void AppendStandardEncode(List<string> args, bool includeAudio)
+    {
+        args.AddRange(["-c:v", "libx264", "-preset", "veryfast", "-crf", StandardCrf.ToString(Inv), "-pix_fmt", StandardPixFmt,
+                       "-r", StandardFps.ToString(Inv), "-video_track_timescale", StandardTimescale.ToString(Inv)]);
+        if (includeAudio) args.AddRange(["-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2"]);
+        else args.Add("-an");
+        args.AddRange(["-f", "mpegts"]);
+    }
+
+    /// <summary>
+    /// 하이브리드 세그먼트 임시본 확장자 — MPEG-TS. MP4 세그먼트를 그대로 concat copy 하면 B프레임 시작 오프셋(편집 목록) 때문에 결합부 DTS 가 역전된다(실측).
+    /// TS 는 연속 타임스탬프를 그대로 실어 원본 직통 컷과 렌더 컷을 섞어도 결합부가 깨끗하다.
+    /// </summary>
+    public const string SegmentExtension = ".ts";
+
+    /// <summary>⚡ 직통 복사 세그먼트 인자 — 표준 규격 컷을 재인코딩 없이(<c>-c copy</c>) TS 로 옮겨 담기만 한다(<c>h264_mp4toannexb</c>).</summary>
+    public static string[] BuildCopySegmentArgs(string inputPath, bool includeAudio, string outputPath)
+    {
+        var args = new List<string>(20) { "-y", "-hide_banner", "-loglevel", "error", "-i", inputPath, "-map", "0:v:0" };
+        if (includeAudio) { args.Add("-map"); args.Add("0:a:0"); }
+        args.AddRange(["-c", "copy", "-bsf:v", "h264_mp4toannexb"]);
+        if (!includeAudio) args.Add("-an");
+        args.AddRange(["-f", "mpegts", outputPath]);
+        return args.ToArray();
+    }
+
+    /// <summary>하이브리드 세그먼트 1컷 렌더 인자 — <paramref name="motionFilter"/>(null = 정규화만) 뒤 표준 정규화 · 표준 인코딩.</summary>
+    public static string[] BuildStandardSegmentArgs(string inputPath, string? motionFilter, int width, int height, bool includeAudio, string outputPath)
+    {
+        var norm = StandardNormalizeFilter(width, height);
+        var args = new List<string>(32) { "-y", "-hide_banner", "-loglevel", "error", "-i", inputPath, "-vf", string.IsNullOrEmpty(motionFilter) ? norm : motionFilter + "," + norm, "-map", "0:v:0" };
+        if (includeAudio) { args.Add("-map"); args.Add("0:a:0"); }
+        AppendStandardEncode(args, includeAudio);
+        args.Add(outputPath);
+        return args.ToArray();
+    }
+
+    /// <summary>
+    /// 🌀 휩 팬으로 이어진 연속 컷 묶음 렌더 인자 — 컷별 (모션 →) 표준 정규화 후 <see cref="CompileWhipPanTransition"/> 체인.
+    /// offset = 묶음 안 누적 길이 − k·0.30(겹침만큼 당겨짐). 오디오는 전 컷 보유 시 <c>acrossfade</c> 동기, 아니면 무음(<c>-an</c>).
+    /// </summary>
+    public static string[] BuildWhipPanGroupArgs(IReadOnlyList<string> inputs, IReadOnlyList<string?> motionFilters, IReadOnlyList<double> durations,
+                                                 int width, int height, bool includeAudio, string outputPath)
+    {
+        ArgumentNullException.ThrowIfNull(inputs);
+        ArgumentNullException.ThrowIfNull(motionFilters);
+        ArgumentNullException.ThrowIfNull(durations);
+        var norm = StandardNormalizeFilter(width, height);
+        var args = new List<string>(40 + inputs.Count * 2) { "-y", "-hide_banner", "-loglevel", "error" };
+        for (var i = 0; i < inputs.Count; i++) { args.Add("-i"); args.Add(inputs[i]); }
+        var f = new StringBuilder(inputs.Count * 420);
+        for (var i = 0; i < inputs.Count; i++)
+        {
+            var n = i.ToString(Inv);
+            f.Append('[').Append(n).Append(":v]");
+            if (!string.IsNullOrEmpty(motionFilters[i])) f.Append(motionFilters[i]).Append(',');
+            f.Append(norm).Append(",settb=AVTB[v").Append(n).Append("];");
+            if (includeAudio) f.Append('[').Append(n).Append(":a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[a").Append(n).Append("];");
+        }
+        string prevV = "v0", prevA = "a0";
+        var elapsed = 0.0;
+        for (var k = 1; k < inputs.Count; k++)
+        {
+            elapsed += durations[k - 1];
+            var offset = Math.Max(0, elapsed - k * WhipPanTransitionSec);
+            var n = k.ToString(Inv);
+            var outV = k == inputs.Count - 1 ? "vout" : "xv" + n;
+            f.Append('[').Append(prevV).Append("][v").Append(n).Append(']').Append(CompileWhipPanTransition(offset, width & ~1)).Append('[').Append(outV).Append("];");
+            prevV = outV;
+            if (includeAudio)
+            {
+                var outA = k == inputs.Count - 1 ? "aout" : "xa" + n;
+                f.Append('[').Append(prevA).Append("][a").Append(n).Append("]acrossfade=d=").Append(WhipPanTransitionSec.ToString("0.00", Inv)).Append('[').Append(outA).Append("];");
+                prevA = outA;
+            }
+        }
+        if (f.Length > 0 && f[^1] == ';') f.Length--;
+        args.Add("-filter_complex"); args.Add(f.ToString());
+        args.Add("-map"); args.Add("[vout]");
+        if (includeAudio) { args.Add("-map"); args.Add("[aout]"); }
+        AppendStandardEncode(args, includeAudio);
+        args.Add(outputPath);
+        return args.ToArray();
+    }
+
+    /// <summary>하이브리드 최종 결합 — concat demuxer <c>-c copy</c>(재인코딩 없음) + 표준 타임스케일.</summary>
+    public static string[] BuildHybridConcatArgs(string listPath, string outputPath, bool includeAudio = false)
+    {
+        var args = new List<string>(20) { "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", listPath, "-c", "copy" };
+        if (includeAudio) { args.Add("-bsf:a"); args.Add("aac_adtstoasc"); }   // TS(ADTS) → MP4 AAC
+        args.AddRange(["-video_track_timescale", StandardTimescale.ToString(Inv), "-movflags", "+faststart", outputPath]);
+        return args.ToArray();
+    }
 
     /// <summary>컷 1개 모션 선렌더 인자 — 영상만 <c>libx264</c> 재인코딩, 오디오는 있으면 그대로 복사.</summary>
     public static string[] BuildMotionArgs(string inputPath, string filter, string outputPath) =>

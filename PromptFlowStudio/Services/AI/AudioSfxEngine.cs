@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -9,6 +10,9 @@ namespace PromptFlowStudio.Services.AI;
 
 /// <summary>오디오 트랙 병합 결과. <see cref="Applied"/>=false 면 원본 영상(<see cref="OutputPath"/>=입력)을 그대로 쓴다(Graceful).</summary>
 public sealed record AudioMuxResult(bool Ok, bool Applied, string OutputPath, string Message);
+
+/// <summary>컷 전환 효과음 음원 — <see cref="Credit"/> 가 있으면 Openverse(CC0/PDM) 음원이라 합본 폴더 <c>credits.md</c> 에 출처를 남긴다. null = 로컬 Sfx 폴더.</summary>
+public sealed record TransitionSfxClip(string Path, OpenverseSfxTrack? Credit, string Source);
 
 /// <summary>영상 + 오디오 트랙 멀티플렉서 — 무음 Wan 2.1 클립에 효과음/앰비언스/BGM 을 입힌다.</summary>
 public interface IAudioMuxer
@@ -134,6 +138,110 @@ public static class AudioSfxEngine
         }
         catch (OperationCanceledException) { return new(false, false, videoPath ?? "", "취소됨 — 원본 유지."); }
         catch (Exception ex) { Program.Log("AudioSfxEngine.AutoFoley", ex); return new(false, false, videoPath ?? "", "Auto-Foley 실패 — 원본 유지."); }
+    }
+
+    // ───────────── 🔊 컷 경계 전환 효과음 — 합본 타임라인 정밀 배치(adelay) ─────────────
+
+    /// <summary>전환 효과음 양끝 페이드(초) · 1회 최대 길이 · 이보다 짧게만 넣을 수 있으면 생략 · 믹스 게인 · 배치 상한.</summary>
+    public const double TransitionFadeSec = 0.12, TransitionMaxClipSec = 1.2, TransitionMinClipSec = 0.1, TransitionGain = 0.8;
+    public const int MaxTransitionCues = 64;
+    /// <summary>전환 효과음 SFX 키(Openverse 검색어 · 로컬 파일명 키워드).</summary>
+    public const string TransitionSfxKey = "whoosh";
+
+    /// <summary>
+    /// 컷 길이(실측) → 컷 전환 경계 시각(초) — 누적 합에서 마지막 컷 끝(= 영상 끝)은 제외. 0 이하/비유한 길이 컷이 있으면 그 뒤 경계를 신뢰할 수 없으므로 거기서 중단.
+    /// </summary>
+    public static double[] TransitionBoundaries(IReadOnlyList<double> cutDurationsSec)
+    {
+        ArgumentNullException.ThrowIfNull(cutDurationsSec);
+        var list = new List<double>(Math.Max(0, cutDurationsSec.Count - 1));
+        var t = 0.0;
+        for (var i = 0; i < cutDurationsSec.Count - 1 && list.Count < MaxTransitionCues; i++)
+        {
+            var d = cutDurationsSec[i];
+            if (!(d > 0) || !double.IsFinite(d)) break;
+            t += d;
+            list.Add(t);
+        }
+        return list.ToArray();
+    }
+
+    /// <summary>
+    /// 효과음 1회 길이(초) — min(<see cref="TransitionMaxClipSec"/>, 음원 실측 길이, 인접 경계 간격, 첫 경계·끝까지 거리의 2배).
+    /// 경계에 중앙 정렬하므로 이 길이 이하면 인접 효과음끼리(같은 음원의 복제본) 절대 겹치지 않는다 → 콤 필터(위상 간섭) 없음.
+    /// </summary>
+    public static double PlanTransitionClipSeconds(IReadOnlyList<double> boundariesSec, double totalSec, double? sourceDurationSec)
+    {
+        ArgumentNullException.ThrowIfNull(boundariesSec);
+        if (boundariesSec.Count == 0) return 0;
+        var clip = TransitionMaxClipSec;
+        if (sourceDurationSec is double s && s > 0 && double.IsFinite(s)) clip = Math.Min(clip, s);
+        clip = Math.Min(clip, boundariesSec[0] * 2);
+        for (var i = 1; i < boundariesSec.Count; i++) clip = Math.Min(clip, boundariesSec[i] - boundariesSec[i - 1]);
+        if (totalSec > 0 && double.IsFinite(totalSec)) clip = Math.Min(clip, (totalSec - boundariesSec[^1]) * 2);
+        return clip >= TransitionMinClipSec ? clip : 0;
+    }
+
+    /// <summary>경계 중앙 정렬 지연(ms) — 효과음 한가운데가 컷 경계에 온다.</summary>
+    public static long TransitionDelayMs(double boundarySec, double clipSec) => (long)Math.Round(Math.Max(0, boundarySec - clipSec / 2) * 1000);
+
+    /// <summary>
+    /// 효과음 트랙 필터 체인 — 음원을 <paramref name="clipSec"/> 로 자르고 양끝 <see cref="TransitionFadeSec"/> <c>afade</c>(짧으면 길이의 40%) →
+    /// 경계 수만큼 <c>asplit</c> → 경계별 <c>adelay</c> → <c>amix normalize=0</c> → 합본 길이로 <c>apad/atrim</c>. 결과 라벨 <paramref name="outLabel"/>.
+    /// </summary>
+    public static string BuildTransitionSfxChain(string inputLabel, IReadOnlyList<double> boundariesSec, double clipSec, double totalSec, string outLabel, bool legacyAmix = false)
+    {
+        ArgumentNullException.ThrowIfNull(boundariesSec);
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        var n = boundariesSec.Count;
+        var fade = Math.Min(TransitionFadeSec, clipSec * 0.4);
+        var sb = new System.Text.StringBuilder(160 + n * 48);
+        sb.Append('[').Append(inputLabel).Append("]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=0:").Append(clipSec.ToString("0.###", inv))
+          .Append(",asetpts=PTS-STARTPTS,volume=").Append(TransitionGain.ToString("0.###", inv))
+          .Append(",afade=t=in:st=0:d=").Append(fade.ToString("0.###", inv))
+          .Append(",afade=t=out:st=").Append(Math.Max(0, clipSec - fade).ToString("0.###", inv)).Append(":d=").Append(fade.ToString("0.###", inv));
+        if (n == 1)
+        {
+            var ms = TransitionDelayMs(boundariesSec[0], clipSec).ToString(inv);
+            sb.Append(",adelay=").Append(ms).Append('|').Append(ms);
+        }
+        else
+        {
+            sb.Append(",asplit=").Append(n.ToString(inv));
+            for (var i = 0; i < n; i++) sb.Append("[sfs").Append(i.ToString(inv)).Append(']');
+            sb.Append(';');
+            for (var i = 0; i < n; i++)
+            {
+                var ms = TransitionDelayMs(boundariesSec[i], clipSec).ToString(inv);
+                sb.Append("[sfs").Append(i.ToString(inv)).Append("]adelay=").Append(ms).Append('|').Append(ms).Append("[sfd").Append(i.ToString(inv)).Append("];");
+            }
+            for (var i = 0; i < n; i++) sb.Append("[sfd").Append(i.ToString(inv)).Append(']');
+            sb.Append("amix=inputs=").Append(n.ToString(inv)).Append(":duration=longest:dropout_transition=0");
+            if (legacyAmix) sb.Append(",volume=").Append(n.ToString(inv)); else sb.Append(":normalize=0");
+        }
+        var d = totalSec.ToString("0.###", inv);
+        sb.Append(",apad,atrim=0:").Append(d).Append(",asetpts=PTS-STARTPTS[").Append(outLabel).Append(']');
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// 전환 효과음 음원 확보 — ① Openverse(CC0/PDM · 캐시 적중이면 네트워크 0, 예산 초과면 백그라운드 워밍 후 폴백) ② 로컬 Sfx 폴더(<see cref="SfxResolver.FindTransitionSfx"/>).
+    /// 둘 다 없으면 null(효과음 생략). 취소 외 예외는 삼킨다.
+    /// </summary>
+    public static async Task<TransitionSfxClip?> ResolveTransitionSfxAsync(OpenverseSfxProvider? openverse, string? openverseCacheDir = null, Func<string?>? localFallback = null, CancellationToken ct = default)
+    {
+        try
+        {
+            if (openverse is not null)
+            {
+                var ov = await openverse.TryAcquireAsync(OpenverseQueryFor(TransitionSfxKey), openverseCacheDir ?? DefaultOpenverseCacheDir(), ct).ConfigureAwait(false);
+                if (ov.LocalPath is not null && ov.Track is not null && File.Exists(ov.LocalPath)) return new TransitionSfxClip(ov.LocalPath, ov.Track, ov.Message);
+            }
+            var local = (localFallback ?? SfxResolver.FindTransitionSfx)();
+            return local is not null && File.Exists(local) ? new TransitionSfxClip(local, null, "로컬 효과음") : null;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) { Program.Log("AudioSfxEngine.ResolveTransitionSfx", ex); return null; }
     }
 
     /// <summary>SFX 키 → Openverse 검색어(영문). 기본 키는 앰비언스로 검색.</summary>
