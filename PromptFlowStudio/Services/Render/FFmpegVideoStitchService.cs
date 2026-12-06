@@ -61,7 +61,7 @@ public sealed record StitchBgm(string Path, int VolumePct = StitchBgm.DefaultVol
 /// <summary>합본 컷 1개 — 로컬 영상 경로 · 재생 길이(초) · 대본(TTS/자막 원천).
 /// 📝 자동 자막: <paramref name="Caption"/> = 사용자 캡션(최우선) · <paramref name="Prompt"/> = 원문 프롬프트(대본·캡션 없을 때 지시어 제거 요약) ·
 /// <paramref name="CutIndex"/> = 렌더 작업 컷 번호(캡션 매핑용, 없으면 null).</summary>
-public sealed record StitchCut(string VideoPath, double DurationSec, string? Script, string? Caption = null, string? Prompt = null, int? CutIndex = null);
+public sealed record StitchCut(string VideoPath, double DurationSec, string? Script, string? Caption = null, string? Prompt = null, int? CutIndex = null, string? MotionKey = null);
 
 /// <summary>ffmpeg 실행기(테스트 주입) — 정상 종료(코드 0) 여부. 취소 시 프로세스 트리 종료 후 false.</summary>
 public delegate Task<bool> FfmpegRunner(string ffmpegExe, IReadOnlyList<string> args, CancellationToken ct);
@@ -624,7 +624,11 @@ public sealed partial class FFmpegVideoStitchService
     }
 
     /// <summary>파트들을 단일 MP4 로 무손실 병합. ffmpeg 부재면 가상 병합 매니페스트.</summary>
-    public async Task<VideoStitchResult> StitchAsync(IReadOnlyList<string> parts, string outputPath, CancellationToken ct = default)
+    public Task<VideoStitchResult> StitchAsync(IReadOnlyList<string> parts, string outputPath, CancellationToken ct = default)
+        => StitchCoreAsync(parts, outputPath, forceTranscode: false, ct);
+
+    /// <param name="forceTranscode">true = 무손실 copy 생략(모션 선렌더 컷과 원본 컷의 인코더 파라미터가 달라 copy concat 이 깨질 수 있음) → 곧바로 정규화 재인코딩.</param>
+    private async Task<VideoStitchResult> StitchCoreAsync(IReadOnlyList<string> parts, string outputPath, bool forceTranscode, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(parts);
         if (string.IsNullOrWhiteSpace(outputPath)) return new(false, false, null, 0, "출력 경로가 비어 있습니다.");
@@ -650,7 +654,7 @@ public sealed partial class FFmpegVideoStitchService
             var plan = PlanTranscode(probes);
             var rate = PlanFrameRate(probes);
 
-            if (!plan.Mixed && !rate.Mixed)   // 해상도 · FPS · SAR 모두 일치할 때만 무손실 copy
+            if (!forceTranscode && !plan.Mixed && !rate.Mixed)   // 해상도 · FPS · SAR 모두 일치할 때만 무손실 copy
             {
                 File.WriteAllText(list, BuildConcatList(parts), new UTF8Encoding(false));
                 var ok = await _run(ffmpeg, BuildConcatArgs(list, full), ct).ConfigureAwait(false);
@@ -718,7 +722,11 @@ public sealed partial class FFmpegVideoStitchService
         SweepStaleIntermediates(outputPath);   // 🧯 강제 종료로 남은 .mux/.bgm/.sub/.crop 임시본 정리
         var parts = new string[cuts.Count];
         for (var i = 0; i < parts.Length; i++) parts[i] = cuts[i].VideoPath;
-        var r = await StitchAsync(parts, outputPath, ct).ConfigureAwait(false);
+        // 🎥 컷별 카메라 모션 프리셋(zoompan) 선렌더 — 지정 컷만 임시본으로 교체, 실패 컷은 원본 유지. 임시본은 합본 직후 정리.
+        var motion = await ApplyCutMotionsAsync(cuts, parts, outputPath, ct).ConfigureAwait(false);
+        VideoStitchResult r;
+        try { r = await StitchCoreAsync(parts, outputPath, forceTranscode: motion.Applied > 0, ct).ConfigureAwait(false); }
+        finally { if (motion.Temps is not null) for (var i = 0; i < motion.Temps.Count; i++) TryDelete(motion.Temps[i]); }
         if (!r.Ok || ct.IsCancellationRequested) return r;
 
         // ⏱ ffprobe 실측 컷 길이 → 자막 타임코드 · 나레이션 · BGM 페이드 아웃(끝 1.5초)을 실제 클립 경계에 정렬(측정 실패 컷은 계획 길이 유지)
@@ -742,6 +750,11 @@ public sealed partial class FFmpegVideoStitchService
             muxed = await MuxNarrationAsync(r.OutputPath, cuts, tts, ct).ConfigureAwait(false);
         if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
 
+        // 📝 자막 문구 확정(고유명사 사전 치환 + 한국어 의미 단위 2줄 줄바꿈 — 100% 로컬) → SRT · 번인 · BGM 덕킹 구간이 같은 문구를 공유
+        var subCuts = subtitles is not null || burnSubtitles ? (SubtitlePostProcessorOverride ?? SubtitlePostProcessor.Shared).Apply(BuildSubtitleCuts(cuts, burnSubtitles)) : null;
+        // 🎚 자막/나레이션 활성 구간 → BGM −8dB 덕킹(어택/릴리즈 0.15초)
+        var duck = bgm is not null ? BuildDuckWindows(cuts, muxed, subCuts) : [];
+
         // 🏁 아웃트로 ON + BGM → BGM 은 아웃트로 덧붙임 '이후' 본편+1.5초 전체에 믹싱(아웃트로 끝까지 이어지고 마지막 1.5초 afade=t=out).
         var outro = !r.IsVirtual && r.OutputPath is not null ? SafeBrandOutro() : null;
         var bgmMixed = false;
@@ -751,7 +764,7 @@ public sealed partial class FFmpegVideoStitchService
             bgmSkip = StitchBgm.Validate(bgm.Path);
             if (bgmSkip is null && outro is null)
             {
-                bgmMixed = await MixBgmAsync(r.OutputPath, bgm, TotalDurationOf(cuts), muxed, ct).ConfigureAwait(false);
+                bgmMixed = await MixBgmAsync(r.OutputPath, bgm, TotalDurationOf(cuts), muxed, duck, ct).ConfigureAwait(false);
                 if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
                 if (!bgmMixed) bgmSkip = "ffmpeg BGM 믹싱 실패";
             }
@@ -761,7 +774,7 @@ public sealed partial class FFmpegVideoStitchService
         if (subtitles is not null || burnSubtitles)
         {
             var srtPath = SubtitleGeneratorService.SrtPathFor(Path.GetFullPath(outputPath));
-            srt = (subtitles ?? new SubtitleGeneratorService()).WriteSrt(BuildSubtitleCuts(cuts, burnSubtitles), srtPath);
+            srt = (subtitles ?? new SubtitleGeneratorService()).WriteSrt(subCuts ?? BuildSubtitleCuts(cuts, burnSubtitles), srtPath);
             if (srt is null) TryDelete(srtPath);   // 🧹 이번 합본에 자막이 없으면 이전 실행의 낡은 .srt 가 새 영상과 함께 발행되지 않게
         }
         var burned = false;
@@ -789,7 +802,7 @@ public sealed partial class FFmpegVideoStitchService
                 // ⏱ 아웃트로 덧붙임 후 실측 길이(ffprobe)로 atrim·afade=t=out 을 실제 파일 끝(본편+1.5초)에 정렬 — 측정 실패/이상치는 계획 길이 유지.
                 if (appended) total = await MeasureFinalDurationAsync(r.OutputPath, total, ct).ConfigureAwait(false);
                 if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
-                bgmMixed = await MixBgmAsync(r.OutputPath, bgm, total, muxed, ct).ConfigureAwait(false);
+                bgmMixed = await MixBgmAsync(r.OutputPath, bgm, total, muxed, duck, ct).ConfigureAwait(false);
                 if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
                 if (!bgmMixed) bgmSkip = "ffmpeg BGM 믹싱 실패";
             }
@@ -799,9 +812,12 @@ public sealed partial class FFmpegVideoStitchService
         if (cropped) msg += videoFilter!.Contains("scale=1920:1080", StringComparison.Ordinal) ? " · 🎬 시네마틱 마스터(1080p)" : "";
         if (cropped && videoFilter!.Contains(StoryboardStitchService.WatermarkCropFilter, StringComparison.Ordinal)) msg += " · ✂️ 워터마크 크롭 105%";
         else if (!cropped && wantFilter && !r.IsVirtual) msg += " · 마스터 필터 생략(ffmpeg 재인코딩 실패)";
+        if (motion.Applied > 0) msg += " · 🎥 카메라 모션 " + motion.Applied.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷";
+        if (motion.Skipped > 0) msg += " · 카메라 모션 생략 " + motion.Skipped.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷(원본 유지)";
         if (muxed) msg += " · 대본 음성 믹싱(AAC)";
         if (bgmMixed) msg += " · BGM 믹싱(" + StitchBgm.ClampVolume(bgm!.VolumePct).ToString(System.Globalization.CultureInfo.InvariantCulture) + "%)";
         else if (bgmSkip is not null) msg += " · BGM 생략(" + bgmSkip + ")";
+        if (bgmMixed && _lastBgmMastered) msg += duck.Length > 0 ? " · 🎚 BGM 덕킹 −8dB + 리미터" : " · 🎚 마스터 리미터";
         if (burned) msg += " · 📝 자막 번인";
         else if (burnSkip is not null) msg += " · 자막 번인 생략(" + burnSkip + ")";
         if (srt is not null) msg += " · 자막 " + Path.GetFileName(srt);
@@ -1049,6 +1065,7 @@ public sealed partial class FFmpegVideoStitchService
         TryDelete(full + SubtitleTempSuffix);
         TryDelete(full + CropTempSuffix);
         TryDelete(full + OutroTempSuffix);
+        SweepMotionTemps(full);
     }
 
     /// <summary>합본 총 길이(초) — 컷 길이 합(0 이하 컷은 <see cref="MultiDurationPlanner.ShotSeconds"/>).</summary>
@@ -1073,6 +1090,12 @@ public sealed partial class FFmpegVideoStitchService
     /// <c>amix</c> 의 입력 수 감쇠(1/2)를 <c>volume=2</c> 로 보정해 <c>normalize=0</c> 과 같은 레벨 유지.
     /// </param>
     public static string[] BuildBgmMixArgs(string videoPath, string bgmPath, double videoDurationSec, int volumePct, bool videoHasAudio, string outputPath, bool legacyAmix)
+        => BuildBgmMixArgs(videoPath, bgmPath, videoDurationSec, volumePct, videoHasAudio, outputPath, legacyAmix, duckWindows: null, masterLimiter: false);
+
+    /// <param name="duckWindows">🎚 자막/나레이션 활성 구간 — BGM 트랙에만 <see cref="BuildDuckVolumeFilter"/>(−8dB · 0.15초 램프) 적용. null/빈 = 덕킹 없음.</param>
+    /// <param name="masterLimiter">true = 최종 믹스 뒤 <see cref="MasterLimiterFilter"/>(피크 클리핑 방지).</param>
+    public static string[] BuildBgmMixArgs(string videoPath, string bgmPath, double videoDurationSec, int volumePct, bool videoHasAudio, string outputPath, bool legacyAmix,
+                                           IReadOnlyList<AudioDuckWindow>? duckWindows, bool masterLimiter)
     {
         var inv = System.Globalization.CultureInfo.InvariantCulture;
         var d = videoDurationSec > 0 && double.IsFinite(videoDurationSec) ? videoDurationSec : MultiDurationPlanner.ShotSeconds;
@@ -1085,14 +1108,16 @@ public sealed partial class FFmpegVideoStitchService
         f.Append("[1:a]").Append(norm).Append(",atrim=0:").Append(ds).Append(",asetpts=PTS-STARTPTS,volume=").Append(vol.ToString("0.###", inv))
          .Append(",afade=t=in:st=0:d=").Append(fin.ToString("0.###", inv))
          .Append(",afade=t=out:st=").Append(Math.Max(0, d - fout).ToString("0.###", inv)).Append(":d=").Append(fout.ToString("0.###", inv));
+        if (BuildDuckVolumeFilter(duckWindows) is { } duckFilter) f.Append(',').Append(duckFilter);
+        var mixOut = masterLimiter ? "[mix];[mix]" + MasterLimiterFilter + "[aout]" : "[aout]";
         if (videoHasAudio)
         {
             f.Append("[bgm];[0:a]").Append(norm).Append(",apad,atrim=0:").Append(ds).Append(",asetpts=PTS-STARTPTS[orig];")
              .Append(legacyAmix
-                 ? "[orig][bgm]amix=inputs=2:duration=first:dropout_transition=0,volume=2[aout]"
-                 : "[orig][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]");
+                 ? "[orig][bgm]amix=inputs=2:duration=first:dropout_transition=0,volume=2"
+                 : "[orig][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0").Append(mixOut);
         }
-        else f.Append("[aout]");
+        else f.Append(mixOut);
         return new[]
         {
             "-y", "-hide_banner", "-loglevel", "error", "-i", videoPath, "-stream_loop", "-1", "-i", bgmPath,
@@ -1102,8 +1127,15 @@ public sealed partial class FFmpegVideoStitchService
     }
 
     /// <summary>BGM 믹싱 → 합본 자리 교체. 오디오 유무: 나레이션 믹싱됨이면 true, 아니면 프로브(불명 = 무음 취급). 실패·취소 시 임시 파일 정리 · 원본 유지.</summary>
-    private async Task<bool> MixBgmAsync(string videoPath, StitchBgm bgm, double durationSec, bool knownAudio, CancellationToken ct)
+    /// <summary>직전 BGM 믹스가 마스터링(덕킹/리미터) 인자로 성공했는지 — false 면 종전 인자 폴백으로 성공(또는 실패).</summary>
+    private volatile bool _lastBgmMastered;
+
+    /// <summary>자막 문구 후처리기 교체(테스트·격리용) — 기본 <see cref="SubtitlePostProcessor.Shared"/>.</summary>
+    public SubtitlePostProcessor? SubtitlePostProcessorOverride { get; init; }
+
+    private async Task<bool> MixBgmAsync(string videoPath, StitchBgm bgm, double durationSec, bool knownAudio, IReadOnlyList<AudioDuckWindow>? duck, CancellationToken ct)
     {
+        _lastBgmMastered = false;
         var ffmpeg = SafeResolve();
         if (ffmpeg is null) return false;
         var tmp = videoPath + BgmTempSuffix;
@@ -1115,14 +1147,20 @@ public sealed partial class FFmpegVideoStitchService
             // 🛡️ amix normalize 는 FFmpeg 4.4+ — 확인된 구버전이면 처음부터 레거시, 불명/신버전은 최신 인자 시도 후 실패 시 레거시 1회 재시도.
             var legacy = hasAudio && !await SupportsAmixNormalizeAsync(ffmpeg, ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested) return false;
-            var ran = await _run(ffmpeg, BuildBgmMixArgs(videoPath, bgmFull, durationSec, bgm.VolumePct, hasAudio, tmp, legacy), ct).ConfigureAwait(false);
+            // 🎚 1차: 덕킹 + 마스터 리미터. 실패(구버전 ffmpeg 의 alimiter/eval 미지원 등)면 아래 종전 인자로 폴백 — BGM 자체는 유지.
+            var ran = await _run(ffmpeg, BuildBgmMixArgs(videoPath, bgmFull, durationSec, bgm.VolumePct, hasAudio, tmp, legacy, duck, masterLimiter: true), ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested) return false;
-            if (hasAudio && !legacy && (!ran || !File.Exists(tmp) || new FileInfo(tmp).Length == 0))
+            if (ran && File.Exists(tmp) && new FileInfo(tmp).Length > 0)
             {
-                TryDelete(tmp);
-                System.Diagnostics.Debug.WriteLine("[Stitch.BgmMix] amix normalize failed → retry with FFmpeg<4.4 legacy args");
-                ran = await _run(ffmpeg, BuildBgmMixArgs(videoPath, bgmFull, durationSec, bgm.VolumePct, hasAudio, tmp, legacyAmix: true), ct).ConfigureAwait(false);
+                File.Move(tmp, videoPath, overwrite: true);
+                _lastBgmMastered = true;
+                return true;
             }
+            TryDelete(tmp);
+            // 폴백 1회: 실패 원인이 amix normalize(FFmpeg<4.4)인지 alimiter/eval 인지 구분할 수 없으므로, 두 경우 모두 통과하는 종전 레거시 인자
+            // (normalize 생략 + volume=2 보정 — normalize=0 과 같은 레벨)로 곧바로 재시도한다. 무음 영상은 amix 가 없어 종전 인자와 동일.
+            System.Diagnostics.Debug.WriteLine("[Stitch.BgmMix] mastering/amix normalize failed → retry with FFmpeg<4.4 legacy args");
+            ran = await _run(ffmpeg, BuildBgmMixArgs(videoPath, bgmFull, durationSec, bgm.VolumePct, hasAudio, tmp, legacyAmix: true), ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested || !ran || !File.Exists(tmp) || new FileInfo(tmp).Length == 0) return false;
             File.Move(tmp, videoPath, overwrite: true);
             return true;

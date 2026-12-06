@@ -54,11 +54,11 @@ internal static class HeadlessUiRendererCheck
     {
         var bad = new List<string>();
         scanned = 0;
-        foreach (var path in Directory.EnumerateFiles(blazorRoot, "*.razor", SearchOption.AllDirectories))
+        foreach (var path in RepoSourceSnapshot.Files(blazorRoot, "*.razor"))
         {
-            var src = File.ReadAllText(path);
+            var src = RepoSourceSnapshot.Read(path);
             var cs = path + ".cs";
-            if (File.Exists(cs)) src += File.ReadAllText(cs);
+            if (File.Exists(cs)) src += RepoSourceSnapshot.Read(cs);
             scanned++;
             var disposable = Regex.IsMatch(src, @"@implements\s+(System\.)?I(Async)?Disposable|:\s*[^{;]*\bI(Async)?Disposable\b");
             foreach (Match m in Subscribe.Matches(src))

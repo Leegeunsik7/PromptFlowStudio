@@ -176,6 +176,8 @@
                 <label class="sb-sub-tg" title="완성본 하단 중앙에 컷별 자막을 입히고 같은 이름의 .srt 도 저장합니다">
                     <input type="checkbox" @bind="Vm.AutoSubtitles" disabled="@(_stitching || _autoStitching)" /> 📝 자동 자막 입히기
                 </label>
+                <button class="sb-tbtn" data-noun-dict="open" @onclick="RevealProperNounDictionary"
+                        title="자막 고유명사 사전(ProperNounDictionary.json)을 탐색기에서 엽니다 — &quot;틀린 표기&quot;: &quot;바른 표기&quot; 쌍을 추가하면 다음 합본부터 적용(100% 로컬)">📖 고유명사 사전 편집</button>
                 <div class="sb-bgm-row">
                     <select class="sb-bgm-sel" data-bgm-preset="select" value="@BgmChoiceValue" @onchange="OnBgmChoiceChanged"
                             disabled="@(_stitching || _autoStitching || _stitchBgmBusy || _bgmPresetBusy)" aria-label="무료 BGM 프리셋 선택">
@@ -480,6 +482,18 @@
                        @bind="cut.Caption" disabled="@(_stitching || _autoStitching)" aria-label="광고 자막 (선택)"
                        title="@(Vm.AutoSubtitles ? "합본 시 이 컷 하단에 입힐 자막" : "⚙️ 고급 설정에서 📝 자동 자막 입히기를 켜면 적용됩니다")"
                        placeholder="광고 자막 (비워두면 자동 생성) · 예: 혁신이 시작되는 곳, ANG Technology" />
+                @* 🎥 카메라 모션 프리셋 — 합본 시 이 컷 영상에 실제 픽셀 모션(zoompan)으로 적용. 렌더 프롬프트·재렌더와 무관 *@
+                <label class="sb-cd-motion" title="합본할 때 이 컷에 카메라 모션을 입힙니다(재렌더 없음 · 원본 컷 파일은 보존)">
+                    <span>🎥 카메라 모션 프리셋</span>
+                    <select data-cut-motion="@(cut.CutIndex.ToString(System.Globalization.CultureInfo.InvariantCulture))" @bind="cut.MotionPreset"
+                            disabled="@(_stitching || _autoStitching)" aria-label="카메라 모션 프리셋">
+                        <option value="">없음</option>
+                        @foreach (var mp in PromptFlowStudio.Services.Storyboard.StoryboardPresetService.DefaultMotionPresets)
+                        {
+                            <option value="@mp.Key">@PromptFlowStudio.Services.Render.MotionFilterCompiler.DisplayLabel(mp)</option>
+                        }
+                    </select>
+                </label>
                 <button class="sb-cd-more" data-cut-detail="@(cutOpen ? "open" : "closed")" @onclick="() => ToggleCutDetail(cut)">@(cutOpen ? "▴ 세부 옵션 닫기" : "▾ 세부 옵션")</button>
                 @if (cutOpen)
                 {
@@ -1785,6 +1799,9 @@
     .sb-cd-ta:focus { outline: none; border-color: var(--accent); }
     .sb-cd-cap { width: 100%; box-sizing: border-box; margin-top: 6px; background: var(--card-2); border: 1px dashed var(--line); border-radius: 8px; padding: 6px 10px; color: var(--text-primary); font: 12px/1.4 inherit; }
     .sb-cd-cap:focus { outline: none; border-style: solid; border-color: var(--accent); }
+    .sb-cd-motion { display: flex; align-items: center; gap: 8px; margin-top: 6px; font-size: 12px; font-weight: 600; color: var(--text-secondary); }
+    .sb-cd-motion select { flex: 1; min-width: 0; font: 600 12px inherit; background: var(--card-2); color: var(--text-primary); border: 1px solid var(--line); border-radius: 8px; padding: 4px 6px; }
+    .sb-cd-motion select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
     .sb-adv-pill { display: inline-block; margin-left: 8px; padding: 2px 10px; border-radius: 999px; background: var(--card-2); border: 1px solid var(--line); color: var(--text-primary); font-size: 12px; font-weight: 600; white-space: nowrap; }
     .sb-cd-f { display: flex; gap: 6px; flex-wrap: wrap; }
     .sb-cd-chip, .sb-cd-lock { font: 700 11px/1 inherit; padding: 4px 9px; border-radius: 999px; border: 1px solid var(--line); color: var(--text-secondary); }
@@ -3640,6 +3657,7 @@
             cuts = PromptFlowStudio.ViewModels.StoryboardViewModel.ApplyStitchOrder(cuts, Vm.BuildStitchOrder());
             var burn = Vm.AutoSubtitles;
             if (burn) cuts = Vm.ApplyStitchCaptions(cuts);
+            cuts = Vm.ApplyStitchMotions(cuts);   // 🎥 컷별 카메라 모션 프리셋
             var output = PromptFlowStudio.Services.Render.FFmpegVideoStitchService.BuildFullOutputPath(Media.MediaRoot, _project.Title);
             var r = await Stitcher.StitchCutsAsync(cuts, output, ScriptTts, Subtitles, Vm.BuildStitchBgm(), burn,
                 SbStitch.BuildExtrasVideoFilter(PromptFlowStudio.Services.Render.FFmpegVideoStitchService.TotalDurationOf(cuts)), ct);   // 🎬 워터마크 크롭 · 1080p · 색보정 · 페이드(자막 번인 전)
@@ -3699,6 +3717,14 @@
         if (!FolderLink.Reveal(path)) ShowToast("결과 폴더를 열 수 없습니다 — 파일이 이동·삭제되었는지 확인하세요.");
     }
 
+    /// <summary>📖 자막 고유명사 사전 — 없으면 내장 기본값으로 생성한 뒤 탐색기에서 선택 상태로 연다.</summary>
+    private void RevealProperNounDictionary()
+    {
+        var dict = PromptFlowStudio.Services.Export.SubtitlePostProcessor.Shared;
+        if (!dict.EnsureDictionaryFile() || !FolderLink.Reveal(dict.DictionaryPath)) ShowToast("고유명사 사전을 열 수 없습니다 — 내장 기본 사전으로 동작합니다.");
+        else ShowToast("📖 ProperNounDictionary.json — 저장하면 다음 합본부터 적용됩니다.");
+    }
+
     // ── 💾 3컷 프로젝트 구성 저장/불러오기 ──
     private string PresetDirectory => Path.Combine(Media.MediaRoot, PromptFlowStudio.Services.Storyboard.StoryboardPresetService.PresetFolderName);
 
@@ -3709,7 +3735,8 @@
         {
             var cuts = new List<PromptFlowStudio.Services.Storyboard.StoryboardPresetCut>(Vm.Cuts.Count);
             foreach (var c in Vm.Cuts)
-                cuts.Add(new PromptFlowStudio.Services.Storyboard.StoryboardPresetCut(Vm.CutReferenceImage(c), c.RawPrompt, string.IsNullOrWhiteSpace(c.Caption) ? null : c.Caption, c.DurationSec));
+                cuts.Add(new PromptFlowStudio.Services.Storyboard.StoryboardPresetCut(Vm.CutReferenceImage(c), c.RawPrompt, string.IsNullOrWhiteSpace(c.Caption) ? null : c.Caption, c.DurationSec,
+                    string.IsNullOrEmpty(c.MotionPreset) ? null : c.MotionPreset));
             var preset = new PromptFlowStudio.Services.Storyboard.StoryboardPreset(_project.Title, cuts, BgmChoiceValue, Vm.StitchBgmPath, Vm.StitchBgmVolumePct, Vm.AutoSubtitles);
             var path = PromptFlowStudio.Services.Storyboard.StoryboardPresetService.Save(PresetDirectory, preset, DateTime.Now);
             if (path is null) { ShowToast("❌ 구성 저장 실패 — 폴더 권한/디스크를 확인하세요."); return; }
@@ -3754,6 +3781,7 @@
             {
                 var cut = Vm.AddCut(pc.Prompt);
                 cut.Caption = pc.Caption ?? "";
+                cut.MotionPreset = pc.Motion ?? "";
                 if (pc.DurationSec > 0) Vm.SetCutDuration(cut, (float)pc.DurationSec);
                 if (pc.ImagePath is { } img)
                 {
@@ -4354,6 +4382,7 @@
             cuts = PromptFlowStudio.ViewModels.StoryboardViewModel.ApplyStitchOrder(cuts, Vm.BuildStitchOrder());   // 🔀 전송 후 ◀/▶ 재배치 반영(재렌더 없음)
             var burnSubs = Vm.AutoSubtitles;
             if (burnSubs) cuts = Vm.ApplyStitchCaptions(cuts);   // 📝 덱 컷 캡션(현재 순서) 부착
+            cuts = Vm.ApplyStitchMotions(cuts);                  // 🎥 컷별 카메라 모션 프리셋
             var r = await Stitcher.StitchCutsAsync(cuts, output, ScriptTts, Subtitles, Vm.BuildStitchBgm(), burnSubs, cts.Token);   // 대본 TTS AAC 믹싱 + 🎵 BGM 페이드 믹싱 + 📝 자막 번인 + {project}_full.srt
             _stitchMessage = r.Message;
             if (r.Ok && !r.IsVirtual && r.OutputPath is not null) _project.FinalVideoPath = r.OutputPath;

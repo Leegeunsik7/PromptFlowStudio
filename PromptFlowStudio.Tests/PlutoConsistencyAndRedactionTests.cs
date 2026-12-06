@@ -17,7 +17,7 @@ public class PlutoConsistencyAndRedactionTests
         throw new DirectoryNotFoundException("레포 루트");
     }
 
-    private static string Src(params string[] parts) => File.ReadAllText(Path.Combine(RepoRoot(), "PromptFlowStudio", Path.Combine(parts)));
+    private static string Src(params string[] parts) => RepoSourceSnapshot.Read(Path.Combine(RepoRoot(), "PromptFlowStudio", Path.Combine(parts)));
 
     [Fact]
     public void SelfTest_StageCountWording_Is10_InSettingsAndService()

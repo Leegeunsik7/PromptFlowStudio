@@ -1,14 +1,17 @@
-# STATUS (2026-12-06) 상업 라이선스 안전 3종 (#46 · #52 · #13)
+# STATUS (2026-12-06) 방송 마스터링 4종 + Openverse 실측 보강
 ## 변경
-- #46 Remotion: NuGet/npm(package-lock 포함)/소스 import 실의존 0건. 'remotion' 검색 적중은 `AvatarEmotionTag` 등 'Emotion' 부분일치뿐 → `LiveToShortsAutoClipperStudioRunner.cs` 감사 주석 + 회귀 테스트 3종으로 고정
-- #52 `Services/AI/OpenverseSfxProvider.cs` 신규: BCL `HttpClient`·`System.Text.Json`, 쿼리 `license=cc0,pdm` 고정 + 응답 2차 화이트리스트(cc0/pdm 외 전량 폐기) · https/GUID/확장자 검증 · 검색 1초 예산(시도 450ms·백오프 50→100ms) · 다운로드 8초·20MB 상한 · `PFS_OPENVERSE_DISABLE=1` 차단
-- `SfxCreditsWriter`: 병합 성공 시 출력 폴더 `credits.md`(제목·작성자·라이선스·원본 URL) 원자적 기록, URL 중복 차단, cc0/pdm 외 거부
-- `AudioSfxEngine.AutoFoleyAsync`: 선택 인자 `openverse`(기본 null=종전 로컬 전용 동작). `Workspace.razor` 는 `OpenverseSfxProvider.Shared` 전달 → 실패 시 즉시 로컬 SFX 폴백
-- #13 `Services/Storyboard/CinematicMotionPresets.cs` 신규: 오버슈트 0.5s · 스태거 0.07~0.16s · 오빗 3.0s · 패럴랙스 3.0s · 휩 팬 0.3s(표준 이징 수식, 0B). `StoryboardPresetService.DefaultMotionPresets` 노출
+- 🎥 `Services/Render/MotionFilterCompiler.cs` 신규: 모션 5종 이징 → `zoompan`(d=1) z/x/y 식 · 휩 팬 `gblur` 0.3s · `xfade=slideleft` 식. `StitchCut.MotionKey` 지정 컷만 선렌더(원본 컷 보존) → 모션 적용 시 copy concat 대신 정규화 재인코딩. 실패/비정방 픽셀 컷은 원본 유지
+- `Storyboard.razor` 컷 카드 `[🎥 카메라 모션 프리셋]` 드롭다운(`data-cut-motion`) → `Vm.ApplyStitchMotions`(자동·수동 합본 양쪽) · 구성 저장/불러오기에 `motion` 키 유지
+- 🎚 `FFmpegVideoStitchService.Mastering.cs` 신규: 자막/나레이션 구간 BGM −8dB 덕킹(`volume='…':eval=frame` · 어택/릴리즈 0.15s · 인접 구간 병합) + `alimiter=limit=0.95:level=0`. 실패 시 종전 레거시 BGM 인자로 1회 폴백
+- 📖 `Services/Export/SubtitlePostProcessor.cs` 신규(100% 로컬): `%LOCALAPPDATA%\PromptFlowStudio\ProperNounDictionary.json`(내장 2건 · 손상 시 내장 폴백 · 수정 즉시 반영) + 한국어 2줄 줄바꿈(18~22자 · 조사/부호 뒤 · '의' 뒤/의존명사 앞 회피). SRT 기록·번인 직전 적용, UI `📖 고유명사 사전 편집` 버튼
+- 🗂 `PromptFlowStudio.Tests/RepoSourceSnapshot.cs` 신규: 트리 1회 순회(bin/obj/.git 등 가지치기) + 본문 캐시, 스캔 테스트 8곳 이관 · `AssertNoOffenders` 로 위반 전체 일괄 보고(`docs/rules_testing.md` 규칙 추가)
+- 🔧 직전 작업 보완(`OpenverseSfxProvider`): 실 API 응답 1.1~1.8초 → 1초 예산(시도 450ms)에서 검색이 항상 타임아웃되던 문제 → 즉시 로컬 폴백 + 백그라운드 워밍으로 검색 캐시(7일) 저장, 다음 실행부터 적용 · 첫 결과가 12분/15MB 녹음이던 문제 → 2~60초 우선 선택 + 상한 초과 사전 제외 · 병합 불가 캐시 파일 폐기 · 사용자 취소 시 `.part` 정리 · credits.md 동시 기록 잠금
 ## 검증
 - Release `-warnaserror` 0W/0E
-- 전체 xUnit 2150/2150 PASS (신규 `CommercialLicenseSafetyTests` 포함, 필터 없음)
+- 전체 xUnit 2191/2191 PASS(필터 없음 · 직렬 · 15 m 15 s) — 신규 `BroadcastMasteringTests` 37건 + Openverse 보강 4건
+- 실 ffmpeg 9.0.2 실측(`PFS_FFMPEG` 지정): 모션 5종 파싱·픽셀 이동·프레임 수 보존, 덕킹 차이 7~9dB, 피크 ≤ −0.2dB
 ## 미검증 / 참고
-- 실 Openverse API 라이브 호출·실 ffmpeg 병합은 미실행(가짜 핸들러/먹서로 검증)
-- 모션 프리셋 UI 노출(선택 드롭다운) 미구현 — 데이터·수식 계층만
-- MAUI 빌드 미실행(Services 와일드카드 링크 대상)
+- 스위트 시간: 트리 스캔 구간만 4.1s → 0.1s(실측). 전체는 15~16분대로 사실상 동일 — 병목은 스캔이 아니라 타이밍/GC 직렬 컬렉션
+- Openverse: 실 API 는 curl 로 응답 형태·지연만 확인. 앱 내 실 다운로드→병합 E2E 는 미실행
+- 앱 UI 육안 확인(드롭다운·사전 버튼) · MAUI 빌드 미실행(신규 Services 는 모바일 링크 감사 테스트 통과)
+- 크로스페이드 합본의 휩 팬 `xfade` 는 식만 제공(미결선) · 자막만 있고 나레이션 없는 컷도 덕킹됨(요청 사양 그대로)

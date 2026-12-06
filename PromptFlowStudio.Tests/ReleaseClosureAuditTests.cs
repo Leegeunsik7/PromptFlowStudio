@@ -159,12 +159,12 @@ public class ReleaseClosureAuditTests : IDisposable
         var removed = MobileRemovedCompiles(File.ReadAllText(Path.Combine(root, "PromptFlowStudio.Mobile", "PromptFlowStudio.Mobile.csproj")));
         var leaks = new List<string>();
         var scanned = 0;
-        foreach (var f in Directory.EnumerateFiles(services, "*.cs", SearchOption.AllDirectories))
+        foreach (var f in RepoSourceSnapshot.Files(services, "*.cs"))
         {
             var rel = Path.GetRelativePath(services, f);
             if (IsBuildOutput(rel) || removed.Contains(Path.GetFullPath(f))) continue;
             scanned++;
-            var m = DesktopOnlyToken.Match(MobileVisibleCode(File.ReadAllText(f)));
+            var m = DesktopOnlyToken.Match(MobileVisibleCode(RepoSourceSnapshot.Read(f)));
             if (m.Success) leaks.Add(rel + " → " + m.Value);
         }
         Assert.True(scanned > 500, "스캔 모수 이상: " + scanned.ToString(System.Globalization.CultureInfo.InvariantCulture));
@@ -177,10 +177,10 @@ public class ReleaseClosureAuditTests : IDisposable
         var root = RepoRoot();
         var comps = Path.Combine(root, "PromptFlowStudio", "Blazor", "Components");
         var leaks = new List<string>();
-        foreach (var f in Directory.EnumerateFiles(comps, "*.razor", SearchOption.AllDirectories))
+        foreach (var f in RepoSourceSnapshot.Files(comps, "*.razor"))
         {
             if (string.Equals(Path.GetFileName(f), "PublishModal.razor", StringComparison.OrdinalIgnoreCase)) continue;   // 모바일 RazorComponent Remove
-            var m = DesktopOnlyToken.Match(File.ReadAllText(f));
+            var m = DesktopOnlyToken.Match(RepoSourceSnapshot.Read(f));
             if (m.Success) leaks.Add(Path.GetRelativePath(comps, f) + " → " + m.Value);
         }
         Assert.True(leaks.Count == 0, string.Join("; ", leaks));

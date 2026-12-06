@@ -137,3 +137,10 @@
 - `PlutoYouTubeAnalyticsApiTests.ScopeLatchExpiry_StaysRechecking_…`(`ProcessEnvironment` · 킬 스위치 설정): 24h 래치 만료 → `RecheckingScope` → 재403 시 `AwaitingScope` 복귀 → 성공 조회로만 `Active` · 킬 스위치 시 두 토글 실효 OFF.
 - 규칙: UI 문구에 단계 수 · 섹션 목록을 하드코딩하면 상수(`StageCount` 등) 변경 시 문자열 단언을 함께 추가. UI 토스트의 예외 메시지는 항상 가림 헬퍼 경유.
 - 측정: Pluto 루프 465/465(28 s) · 전체 **1440/1440(Release 직렬 · 17 m 23 s · 첫 실행 종료 코드 0)**.
+
+## 저장소 전수 스캔 테스트 · RepoSourceSnapshot (2026-12-06)
+- 소스 트리를 훑는 테스트는 `Directory.EnumerateFiles(…, AllDirectories)` + `File.ReadAllText` 를 직접 쓰지 않고 `RepoSourceSnapshot.Files(dir, pattern)` · `Read(path)` · `ReadLines(path)` 를 쓴다. 트리 순회는 프로세스당 1회(`bin` · `obj` · `.git` · `.claude` · `node_modules` · `publish` 는 디렉터리 단위 가지치기), 파일 본문은 첫 읽기만 디스크.
+- 레포 밖(임시 폴더) · 가지치기 폴더의 경로는 캐시하지 않는다 — 테스트가 쓰고 다시 읽는 파일은 `RepoSourceSnapshot.Read` 를 거쳐도 항상 최신.
+- **스캔 단언은 위반을 전부 모아 한 번에**: 루프 안 `Assert.False(…)` 금지(첫 위반에서 멈춰 나머지가 다음 실행까지 숨는다). 목록에 모은 뒤 `RepoSourceSnapshot.AssertNoOffenders(offenders, "무엇")` 1회 — 메시지에 건수와 전체 경로가 나온다.
+- 스캔 테스트가 실패하면 고친 뒤 **그 테스트만 필터로 재실행**하고, 통과한 다음에 전체 스위트(약 16분)를 돌린다.
+- 적용: `CommercialLicenseSafetyTests`(Remotion 매니페스트/임포트) · `CoreRobustnessTests` · `HeadlessUiRendererCheck.AuditRazorLifecycle` · `ReleaseClosureAuditTests`(모바일 링크 2종) · `TitanReleaseTests`(모달/구독 감사 2종). 회귀 잠금 = `BroadcastMasteringTests.RepoSnapshot_*`.

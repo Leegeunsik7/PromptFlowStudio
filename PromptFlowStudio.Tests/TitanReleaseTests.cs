@@ -34206,9 +34206,9 @@ public sealed class UiExhaustiveAuditIsolatedTests
         var root = Path.Combine(RepoRoot(), "PromptFlowStudio", "Blazor");
         int modals = 0, bad = 0;
         var fails = new System.Text.StringBuilder();
-        foreach (var f in Directory.EnumerateFiles(root, "*.razor", SearchOption.AllDirectories))
+        foreach (var f in RepoSourceSnapshot.Files(root, "*.razor"))
         {
-            var s = File.ReadAllText(f);
+            var s = RepoSourceSnapshot.Read(f);
             var m = ModalPair.Match(s);
             if (!m.Success) continue;
             modals++;
@@ -34234,9 +34234,9 @@ public sealed class UiExhaustiveAuditIsolatedTests
         var sub = new System.Text.RegularExpressions.Regex(@"[\w\]\)]\.\w+\s*\+=\s*[A-Za-z_]\w*\s*;|new\s+(System\.Threading\.)?(Timer|PeriodicTimer)\b|new\s+System\.Timers\.Timer\b");
         var fails = new System.Text.StringBuilder();
         int subscribers = 0;
-        foreach (var f in Directory.EnumerateFiles(root, "*.razor", SearchOption.AllDirectories))
+        foreach (var f in RepoSourceSnapshot.Files(root, "*.razor"))
         {
-            var s = File.ReadAllText(f);
+            var s = RepoSourceSnapshot.Read(f);
             if (!sub.IsMatch(s)) continue;
             subscribers++;
             if (!System.Text.RegularExpressions.Regex.IsMatch(s, @"@implements\s+(System\.)?I(Async)?Disposable")) fails.Append(Path.GetFileName(f)).Append(' ');

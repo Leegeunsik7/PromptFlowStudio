@@ -34,7 +34,7 @@ public class FinalPolishLiveCommercialLoginTests : IDisposable
         throw new DirectoryNotFoundException("레포 루트");
     }
 
-    private static string Src(params string[] parts) => File.ReadAllText(Path.Combine(RepoRoot(), Path.Combine(parts)));
+    private static string Src(params string[] parts) => RepoSourceSnapshot.Read(Path.Combine(RepoRoot(), Path.Combine(parts)));
 
     private static string WriteMp4(string path, int size = 32 * 1024)
     {

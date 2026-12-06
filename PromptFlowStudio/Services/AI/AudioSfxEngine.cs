@@ -120,6 +120,7 @@ public static class AudioSfxEngine
                         SfxCreditsWriter.Append(Path.GetDirectoryName(mr.OutputPath) ?? ovDir, ov.Track);
                         return mr;
                     }
+                    if (!ct.IsCancellationRequested) OpenverseSfxProvider.InvalidateCachedFile(ov.LocalPath);   // 병합 불가 음원(손상·비오디오)은 캐시에서 폐기 → 다음 실행이 같은 파일로 또 실패하지 않게
                 }
             }
             var audio = SfxResolver.FindByType(key);

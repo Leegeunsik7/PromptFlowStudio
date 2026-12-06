@@ -33,11 +33,11 @@ public class CoreRobustnessTests
         Assert.NotNull(root);
         var services = Path.Combine(root!, "Services");
         var offenders = new List<string>();
-        foreach (var file in Directory.EnumerateFiles(services, "*.cs", SearchOption.AllDirectories))
+        foreach (var file in RepoSourceSnapshot.Files(services, "*.cs"))
         {
             var rel = Path.GetRelativePath(root!, file);
             if (Array.IndexOf(AllowList, rel) >= 0) continue;
-            var lines = File.ReadAllLines(file);
+            var lines = RepoSourceSnapshot.ReadLines(file);
             for (var i = 0; i < lines.Length; i++)
             {
                 var t = lines[i].TrimStart();

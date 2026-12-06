@@ -7,7 +7,8 @@ using System.Text.Json.Nodes;
 namespace PromptFlowStudio.Services.Storyboard;
 
 /// <summary>💾 프로젝트 프리셋 컷 1건 — 참조 이미지 경로 · 프롬프트 · 1줄 자막 · 길이(초).</summary>
-public sealed record StoryboardPresetCut(string? ImagePath, string Prompt, string? Caption, double DurationSec);
+/// <param name="Motion">🎥 카메라 모션 프리셋 키(<see cref="CinematicMotionPreset.Key"/>) — 없으면 null(파일에 기록하지 않음).</param>
+public sealed record StoryboardPresetCut(string? ImagePath, string Prompt, string? Caption, double DurationSec, string? Motion = null);
 
 /// <summary>💾 3컷 프로젝트 프리셋 — 컷 구성 + BGM 선택(프리셋 ID · 파일 경로 · 음량) + 자동 자막.</summary>
 public sealed record StoryboardPreset(string? Title, IReadOnlyList<StoryboardPresetCut> Cuts, string? BgmChoice, string? BgmPath, int BgmVolumePct, bool AutoSubtitles);
@@ -68,13 +69,15 @@ public static class StoryboardPresetService
         var cuts = new JsonArray();
         foreach (var c in preset.Cuts)
         {
-            cuts.Add(new JsonObject
+            var o = new JsonObject
             {
                 ["imagePath"] = c.ImagePath,
                 ["prompt"] = c.Prompt,
                 ["caption"] = c.Caption,
                 ["durationSec"] = c.DurationSec,
-            });
+            };
+            if (CinematicMotionPresets.FindByKey(c.Motion) is { } motion) o["motion"] = motion.Key;   // 지정된 컷만 기록(기존 파일과 바이트 호환)
+            cuts.Add(o);
         }
         var root = new JsonObject
         {
@@ -117,7 +120,8 @@ public static class StoryboardPresetService
             if (caption is { Length: > MaxCaptionLength }) caption = caption[..MaxCaptionLength];
             var dur = Dbl(c["durationSec"]) ?? 0;
             if (!double.IsFinite(dur) || dur < 0 || dur > 60) dur = 0;
-            cuts.Add(new StoryboardPresetCut(NullIfBlank(Str(c["imagePath"])), prompt, NullIfBlank(caption), dur));
+            cuts.Add(new StoryboardPresetCut(NullIfBlank(Str(c["imagePath"])), prompt, NullIfBlank(caption), dur,
+                                             CinematicMotionPresets.FindByKey(Str(c["motion"]))?.Key));   // 모르는 키는 조용히 '없음'
         }
         var bgm = root["bgm"] as JsonObject;
         var vol = Int(bgm?["volumePct"]) ?? PromptFlowStudio.Services.Render.StitchBgm.DefaultVolumePct;

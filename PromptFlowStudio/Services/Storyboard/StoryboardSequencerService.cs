@@ -46,6 +46,9 @@ public sealed class StoryboardCut : INotifyPropertyChanged
     private string _caption = "";
     /// <summary>📝 자동 자막 캡션 덮어쓰기(빈 값 = 대본 → 프롬프트 요약 폴백) — 합본 시에만 사용, 렌더 프롬프트 무관.</summary>
     public string Caption { get => _caption; set => Set(ref _caption, value ?? ""); }
+    private string _motionPreset = "";
+    /// <summary>🎥 카메라 모션 프리셋 키(<see cref="CinematicMotionPreset.Key"/> · 빈 값 = 없음) — 합본 시 컷 영상에 zoompan 모션으로 적용, 렌더 프롬프트 무관.</summary>
+    public string MotionPreset { get => _motionPreset; set => Set(ref _motionPreset, CinematicMotionPresets.FindByKey(value)?.Key ?? ""); }
 
     private void Set<T>(ref T field, T value, [CallerMemberName] string? name = null)
     {

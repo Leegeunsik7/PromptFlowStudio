@@ -760,6 +760,24 @@ public sealed class StoryboardViewModel : INotifyPropertyChanged, IDisposable
         return r;
     }
 
+    /// <summary>
+    /// 🎥 덱 컷의 카메라 모션 프리셋을 합본 컷(현재 덱 순서)에 부착. <see cref="ApplyStitchCaptions"/> 와 같은 안전 규칙 —
+    /// 순서 맵이 없거나 컷 수가 다르면 잘못된 컷에 모션이 걸리지 않도록 원본 유지.
+    /// </summary>
+    public StitchCut[] ApplyStitchMotions(StitchCut[] orderedCuts)
+    {
+        ArgumentNullException.ThrowIfNull(orderedCuts);
+        if (BuildStitchOrder() is null || orderedCuts.Length != Cuts.Count) return orderedCuts;
+        StitchCut[]? r = null;
+        for (var p = 0; p < orderedCuts.Length; p++)
+        {
+            if (string.IsNullOrEmpty(Cuts[p].MotionPreset)) continue;
+            r ??= (StitchCut[])orderedCuts.Clone();
+            r[p] = orderedCuts[p] with { MotionKey = Cuts[p].MotionPreset };
+        }
+        return r ?? orderedCuts;
+    }
+
     /// <summary>프로세스 간 결정적 양수 시드(FNV-1a) — string.GetHashCode 는 실행마다 달라짐.</summary>
     private static long StableSeed(string text)
     {
