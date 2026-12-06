@@ -81,6 +81,13 @@
             </div>
         </div>
         <div class="pst-field">
+            <span class="pst-lab">색감 · 소리</span>
+            <div class="pst-row">
+                <label class="pst-check" title="실내·야외·공장처럼 조명이 다른 컷이 이어질 때 화면이 튀지 않도록, 전체 컷의 기준 톤(밝기·색조)에 각 컷을 부드럽게 맞춥니다(과보정 방지 상한 적용)"><input type="checkbox" data-pst-harmonize="1" checked="@Vm.Project.AutoColorHarmonize" disabled="@Vm.IsBusy" @onchange="e => { Vm.Project.AutoColorHarmonize = e.Value is true; Vm.NotifyOptionsChanged(); }" /> 🎨 자동 색감 통일</label>
+                <label class="pst-check" title="나레이션·현장음이 실제로 들어 있는 영상(mp4) 카드는 원본 소리를 살려 배경 음악(자동으로 낮춤)·효과음과 함께 믹싱합니다. 소리가 없는 영상은 자동으로 건너뜁니다"><input type="checkbox" data-pst-clipaudio="1" checked="@Vm.Project.KeepVideoAudio" disabled="@Vm.IsBusy" @onchange="e => { Vm.Project.KeepVideoAudio = e.Value is true; Vm.NotifyOptionsChanged(); }" /> 🎙 영상 원본 소리 유지</label>
+            </div>
+        </div>
+        <div class="pst-field">
             <span class="pst-lab">프레이밍</span>
             <div class="pst-row">
                 <label class="pst-check" title="사진의 엣지·대비가 몰린 곳(얼굴·로고)을 찾아 줌·패닝·크롭의 중심으로 삼습니다"><input type="checkbox" data-pst-focal="1" checked="@Vm.Project.SubjectFraming" disabled="@Vm.IsBusy" @onchange="e => { Vm.Project.SubjectFraming = e.Value is true; Vm.NotifyOptionsChanged(); }" /> 🎯 피사체 중심 자동 프레이밍</label>
@@ -124,7 +131,7 @@
                         @if (thumb is not null) { <img src="@thumb" alt="" loading="lazy" /> }
                         else { <span class="pst-thumb-ph">@(card.IsVideo ? "🎬" : "🖼️")</span> }
                         <span class="pst-no">@(i + 1)</span>
-                        @if (card.IsVideo) { <span class="pst-tag vid" title="AI 영상 컷 — 표준 규격으로 정규화해 사진 컷과 한 타임라인에 올립니다(카메라 모션 없음 · 원본 음성 제외)">🎬 영상</span> }
+                        @if (card.IsVideo) { <span class="pst-tag vid" title="AI 영상 컷 — 표준 규격으로 정규화해 사진 컷과 한 타임라인에 올립니다(카메라 모션 없음 · 소리가 있는 영상은 원본 소리 유지)">🎬 영상</span> }
                         @if (isWhip) { <span class="pst-tag" title="이 사진으로 넘어올 때 0.3초 휩 팬 전환">🌀 전환</span> }
                     </div>
                     <div class="pst-name" title="@card.ImagePath">@System.IO.Path.GetFileName(card.ImagePath)</div>
@@ -182,6 +189,10 @@
                 <div class="pst-prog-bar" style="width:@(ProgressPct)%"></div>
             </div>
             <div class="pst-hint">@(Vm.ProgressStage) @(Vm.ProgressDone)/@(Vm.ProgressTotal)</div>
+        }
+        @if (Vm.LastDelivery is { } delivery && Vm.LastOutputPath is not null && !Vm.IsBusy)
+        {
+            <div class="pst-delivery @(delivery.IsDeliverable ? "ok" : "warn")" role="status" data-pst-delivery="@(delivery.IsDeliverable ? "ok" : "warn")">@delivery.SummaryKo</div>
         }
         @if (!string.IsNullOrEmpty(Vm.Status))
         {
@@ -247,6 +258,9 @@
     .pst-prog-bar{height:100%; background:linear-gradient(135deg,#0ea5e9,#6366f1); transition:width .2s}
     .pst-status{font-size:12.5px; color:#22c55e; line-height:1.6em; word-break:keep-all}
     .pst-status.err{color:#f59e0b}
+    .pst-delivery{font:800 12.5px Pretendard,'Malgun Gothic',sans-serif; padding:8px 12px; border-radius:10px; line-height:1.5em; word-break:keep-all}
+    .pst-delivery.ok{color:#22c55e; border:1px solid color-mix(in srgb,#22c55e 45%,var(--line)); background:color-mix(in srgb,#22c55e 8%,transparent)}
+    .pst-delivery.warn{color:#f59e0b; border:1px solid color-mix(in srgb,#f59e0b 55%,var(--line)); background:color-mix(in srgb,#f59e0b 10%,transparent)}
     @@media (max-width:720px){ .pst-wrap{padding:12px} .pst-field.wide{grid-column:auto} .pst-count{margin-left:0} }
     @@media (prefers-reduced-motion:reduce){ .pst-prog-bar{transition:none} }
 </style>
@@ -316,7 +330,8 @@
         {
             try
             {
-                for (var i = 0; i < paths.Count && !_disposed; i++) PhotoStoryThumbnailCache.GetOrCreate(paths[i]);
+                // 사진 = GDI+ 축소 · 🎬 동영상 = FFmpeg 로 0.3초 지점 실제 프레임 추출(비동기)
+                for (var i = 0; i < paths.Count && !_disposed; i++) await PhotoStoryThumbnailCache.GetOrCreateAsync(paths[i]);
                 if (!_disposed) await InvokeAsync(StateHasChanged);
             }
             catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("PhotoStory.Thumbnails", ex); }   // 백그라운드 예외 격리

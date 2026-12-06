@@ -37,6 +37,10 @@ public sealed class PhotoStoryProject
     public bool SubjectFraming { get; set; } = true;
     /// <summary>🖼 화면 채움 — 흐린 배경 맞춤 대신 화면을 가득 채우도록 크롭(피사체 중심 기준). 기본은 원본 비율 유지.</summary>
     public bool FillFrame { get; set; }
+    /// <summary>🎨 자동 색감 통일 — <see cref="SceneColorHarmonizer"/> 가 전체 컷의 기준 톤을 구해 컷별 <c>eq</c>·<c>colorbalance</c> 보정을 부드럽게 건다.</summary>
+    public bool AutoColorHarmonize { get; set; } = true;
+    /// <summary>🎙 영상 원본 소리 유지 — 소리가 실제로 있는 mp4 카드의 원본 오디오를 BGM·효과음과 함께 마스터 믹싱(무음 클립은 자동 제외).</summary>
+    public bool KeepVideoAudio { get; set; } = true;
     /// <summary>내장 로열티 프리 BGM 프리셋 ID(<see cref="BuiltInBgmLibraryService"/>) · <c>none</c> · <c>local</c>.</summary>
     public string BgmId { get; set; } = BuiltInBgmLibraryService.NoneId;
     public string? BgmPath { get; set; }
@@ -80,7 +84,11 @@ public sealed record PhotoStoryRenderProfile(string Label, int LongEdge, int Sho
 public readonly record struct PhotoStoryProgress(string Stage, int Done, int Total);
 
 /// <summary>합성 결과 — 실패 시 <see cref="OutputPath"/> null · <see cref="Message"/> 에 사유.</summary>
-public sealed record PhotoStoryResult(bool Ok, string? OutputPath, string Message, int Photos, double ElapsedSec);
+public sealed record PhotoStoryResult(bool Ok, string? OutputPath, string Message, int Photos, double ElapsedSec)
+{
+    /// <summary>🛡 납품 검수 결과(본 렌더 성공 시에만 · 프리뷰/실패는 null). <see cref="PhotoStoryDeliveryReport.IsDeliverable"/> false = 요청 요소 누락.</summary>
+    public PhotoStoryDeliveryReport? Delivery { get; init; }
+}
 
 /// <summary>
 /// 📸 포토 스토리 합성 규칙(순수 함수 · BCL) — AI 비디오 생성 없이 정지 사진을 FFmpeg 로 곧바로 영상화한다.
@@ -438,6 +446,15 @@ public static class PhotoStoryComposer
     /// </summary>
     public static string[]? BuildStillClipArgs(string imagePath, string? motionKey, double durationSec, int width, int height, bool cinematicGrade, string outputPath,
                                                PhotoStoryRenderProfile profile, bool fill, SubjectFocalPoint focal)
+        => BuildStillClipArgs(imagePath, motionKey, durationSec, width, height, cinematicGrade, outputPath, profile, fill, focal, toneFilter: null);
+
+    /// <summary>
+    /// <see cref="BuildStillClipArgs(string, string?, double, int, int, bool, string, PhotoStoryRenderProfile, bool, SubjectFocalPoint)"/> +
+    /// 🎨 컷별 색감 통일 필터(<paramref name="toneFilter"/> — <see cref="SceneColorHarmonizer.BuildFilter"/>). 모션 뒤 · 마감 체인(색보정) 앞에 건다
+    /// → 통일된 톤 위에 시네마틱 색보정이 똑같이 얹힌다. null/빈 값 = 종전 그래프와 문자열까지 동일.
+    /// </summary>
+    public static string[]? BuildStillClipArgs(string imagePath, string? motionKey, double durationSec, int width, int height, bool cinematicGrade, string outputPath,
+                                               PhotoStoryRenderProfile profile, bool fill, SubjectFocalPoint focal, string? toneFilter)
     {
         ArgumentNullException.ThrowIfNull(imagePath);
         ArgumentNullException.ThrowIfNull(outputPath);
@@ -450,18 +467,26 @@ public static class PhotoStoryComposer
         if (motion is null) return null;
         var frames = MotionFilterCompiler.StillFrameCount(d, MotionFilterCompiler.StandardFps).ToString(Inv);
         var fit = BuildFitChain(w, h, profile.Supersample, fill, tracked ? focal.X : 0.5, tracked ? focal.Y : 0.5, null);
-        var graph = fit + "," + motion + FinishSegment(cinematicGrade, profile) + ",format=" + MotionFilterCompiler.StandardPixFmt + "[psv]";
+        var graph = fit + "," + motion + ToneSegment(toneFilter) + FinishSegment(cinematicGrade, profile) + ",format=" + MotionFilterCompiler.StandardPixFmt + "[psv]";
         return ClipArgs(imagePath, graph, frames, profile, outputPath);
     }
+
+    private static string ToneSegment(string? toneFilter) => string.IsNullOrWhiteSpace(toneFilter) ? "" : "," + toneFilter;
 
     /// <summary>
     /// 🎬 AI 동영상 컷 1개 → 스틸 클립과 같은 표준 규격 무음 클립 인자(스트림 정규화).
     ///   ▸ <c>fps=24</c>(Wan 2.2 의 16fps 등 → 표준 프레임률) · <c>setpts=PTS-STARTPTS</c> → 스틸과 같은 화면 맞춤(흐린 배경/채움) → 같은 마감 체인(색보정 · 밴딩 제거 · 선명화)
     ///   ▸ 영상이 카드 길이보다 짧으면 마지막 프레임을 유지(<c>tpad=stop_mode=clone</c>), 길면 <c>-frames:v</c> 로 자른다 → 프레임 수가 항상 카드 길이와 같다.
-    ///   ▸ 원본 음성은 버린다(스틸 컷과 섞이는 타임라인 — 소리는 BGM·효과음 마스터 믹스가 담당).
+    ///   ▸ 클립 자체는 무음(스틸 컷과 같은 규격 → 직통 복사 유지). 소리가 실제로 있는 영상의 원본 오디오는 합본 단계에서
+    ///     <see cref="FFmpegVideoStitchService.CutSourceAudio"/> 베드로 타임라인 위치에 얹어 BGM·효과음과 함께 마스터 믹싱한다.
     /// </summary>
     public static string[] BuildVideoClipArgs(string videoPath, double durationSec, int width, int height, bool cinematicGrade, string outputPath,
                                               PhotoStoryRenderProfile profile, bool fill)
+        => BuildVideoClipArgs(videoPath, durationSec, width, height, cinematicGrade, outputPath, profile, fill, toneFilter: null);
+
+    /// <summary><see cref="BuildVideoClipArgs(string, double, int, int, bool, string, PhotoStoryRenderProfile, bool)"/> + 🎨 컷별 색감 통일 필터(마감 체인 앞).</summary>
+    public static string[] BuildVideoClipArgs(string videoPath, double durationSec, int width, int height, bool cinematicGrade, string outputPath,
+                                              PhotoStoryRenderProfile profile, bool fill, string? toneFilter)
     {
         ArgumentNullException.ThrowIfNull(videoPath);
         ArgumentNullException.ThrowIfNull(outputPath);
@@ -471,7 +496,7 @@ public static class PhotoStoryComposer
         var frames = MotionFilterCompiler.StillFrameCount(d, MotionFilterCompiler.StandardFps).ToString(Inv);
         var pre = "fps=" + MotionFilterCompiler.StandardFps.ToString(Inv) + ",setpts=PTS-STARTPTS";
         var graph = BuildFitChain(w, h, 1, fill, 0.5, 0.5, pre) + ",tpad=stop_mode=clone:stop_duration=" + d.ToString("0.##", Inv)
-                  + FinishSegment(cinematicGrade, profile) + ",format=" + MotionFilterCompiler.StandardPixFmt + "[psv]";
+                  + ToneSegment(toneFilter) + FinishSegment(cinematicGrade, profile) + ",format=" + MotionFilterCompiler.StandardPixFmt + "[psv]";
         return ClipArgs(videoPath, graph, frames, profile, outputPath);
     }
 
@@ -666,7 +691,72 @@ public sealed class PhotoStoryService
     /// <summary>🥁 BGM 비트 분석기(ffmpeg 경로 · 음원). null = 기본 실행기일 때만 <see cref="AudioBeatDetector.AnalyzeFileAsync"/>.</summary>
     public Func<string, string, CancellationToken, Task<BeatAnalysis?>>? BeatAnalyzer { get; init; }
 
+    /// <summary>🎨 컷 색조 분석기(ffmpeg 경로 · 미디어 · 작업 폴더). null = 기본 실행기일 때만 <see cref="SceneColorHarmonizer.AnalyzeFileAsync"/>(주입 실행기는 분석 생략 = 보정 없음).</summary>
+    public Func<string, string, string, CancellationToken, Task<SceneToneStats?>>? ToneAnalyzer { get; init; }
+
+    /// <summary>🎙 영상 컷 오디오 음량 측정기(ffmpeg 경로 · 영상 · 측정 길이 초). null = 기본 실행기일 때만 <see cref="ClipAudioAnalyzer.AnalyzeFileAsync"/>(주입 실행기는 무음 취급).</summary>
+    public Func<string, string, double, CancellationToken, Task<ClipAudioLevel?>>? AudioLevelProber { get; init; }
+
+    /// <summary>🛡 완성 파일 실측기(ffmpeg 경로 · 완성 파일). null = 기본 실행기일 때만 <see cref="PhotoStoryDeliveryGate.ProbeFileAsync"/>(주입 실행기는 요청/적용 대조만).</summary>
+    public Func<string, string, CancellationToken, Task<PhotoStoryDeliveryProbe?>>? DeliveryProber { get; init; }
+
+    /// <summary>사전 분석(색조 · 오디오 음량) 동시 실행 상한 — 프레임 1장 디코딩이라 가볍다.</summary>
+    public const int MaxParallelAnalysis = 8;
+
     public bool IsFfmpegAvailable => SafeResolve() is not null;
+
+    /// <summary>
+    /// 사전 분석 패스 — 컷별 색조 통계(🎨 색감 통일용 · 전체 컷의 기준 톤이 필요해 렌더 전에 한꺼번에) + 영상 컷 오디오 음량(🎙 원본 오디오 보존 판별).
+    /// 분석 실패는 그 컷만 '보정 없음 / 무음 취급'(렌더는 계속). 취소만 전파.
+    /// </summary>
+    private async Task AnalyzeScenesAsync(IReadOnlyList<PhotoStoryCard> cards, string ffmpeg, string workDir, SceneToneStats?[] tones, bool[] audible,
+                                          Func<string, string, string, CancellationToken, Task<SceneToneStats?>>? toneAnalyzer,
+                                          Func<string, string, double, CancellationToken, Task<ClipAudioLevel?>>? audioProber, CancellationToken ct)
+    {
+        var n = cards.Count;
+        var next = -1;
+        async Task WorkerAsync()
+        {
+            while (true)
+            {
+                var i = Interlocked.Increment(ref next);
+                if (i >= n || ct.IsCancellationRequested) return;
+                try
+                {
+                    var media = Path.GetFullPath(cards[i].ImagePath);
+                    if (toneAnalyzer is not null) tones[i] = await toneAnalyzer(ffmpeg, media, workDir, ct).ConfigureAwait(false);
+                    if (audioProber is not null && cards[i].IsVideo)
+                        audible[i] = (await audioProber(ffmpeg, media, PhotoStoryComposer.ClampDuration(cards[i].DurationSec), ct).ConfigureAwait(false))?.IsAudible == true;
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+                catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("PhotoStory.Analyze", ex); }   // 분석기 예외 격리 — 이 컷만 생략
+            }
+        }
+        var workers = new Task[Math.Clamp(Math.Min(n, Environment.ProcessorCount / 2), 1, MaxParallelAnalysis)];
+        for (var k = 0; k < workers.Length; k++) workers[k] = WorkerAsync();
+        await Task.WhenAll(workers).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 🧯 이번 실행이 만든 미완성 산출물 정리 — 합본·마스터링 도중 취소/실패하면 BGM·자막·아웃트로가 빠진 반제품이 최종 파일명으로 남는다.
+    /// 그대로 두면 납품 파일로 오인되므로 지운다. 이번 실행 시작 '이후'에 쓰인 파일만 지운다(같은 경로의 이전 완성본이 아직 그대로면 보존).
+    /// </summary>
+    internal static void DeletePartialOutput(string fullOutputPath, DateTime startedUtc)
+    {
+        DeleteIfWrittenSince(fullOutputPath, startedUtc);
+        try { DeleteIfWrittenSince(Export.SubtitleGeneratorService.SrtPathFor(fullOutputPath), startedUtc); }
+        catch (ArgumentException) { }
+    }
+
+    private static void DeleteIfWrittenSince(string path, DateTime startedUtc)
+    {
+        try
+        {
+            var fi = new FileInfo(path);
+            if (fi.Exists && fi.LastWriteTimeUtc >= startedUtc) fi.Delete();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException) { }
+    }
 
     /// <summary>
     /// 🥁 BGM 파일의 비트 분석 — FFmpeg 부재 · 분석기 없음(주입 실행기) · 실패는 null(호출자는 고정 리듬 폴백). 취소만 전파.
@@ -729,6 +819,9 @@ public sealed class PhotoStoryService
         ArgumentNullException.ThrowIfNull(project);
         ArgumentNullException.ThrowIfNull(profile);
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var startedUtc = DateTime.UtcNow.AddSeconds(-2);   // 파일 시스템 시각 해상도 여유
+        var delivered = false;
+        string? outputFull = null;
         var cards = project.Cards ?? new();
         var n = cards.Count;
         PhotoStoryResult Fail(string why) => new(false, null, why, n, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds);
@@ -741,7 +834,7 @@ public sealed class PhotoStoryService
         string full, workDir;
         try
         {
-            full = Path.GetFullPath(outputPath);
+            outputFull = full = Path.GetFullPath(outputPath);
             var parent = Path.GetDirectoryName(full);
             if (string.IsNullOrEmpty(parent)) return Fail("출력 폴더를 확인할 수 없습니다.");
             Directory.CreateDirectory(parent);
@@ -763,6 +856,27 @@ public sealed class PhotoStoryService
             var focalAnalyzer = !project.SubjectFraming ? null
                 : FocalAnalyzer ?? (_defaultRunner ? static (ff, img, dir, c) => ImageFocalPointAnalyzer.AnalyzeFileAsync(ff, img, dir, c) : null);
 
+            // ⓪ 사전 분석 — 🎨 색감 통일(전체 컷 기준 톤) · 🎙 영상 컷 원본 오디오 유효 음량 판별
+            var toneAnalyzer = !project.AutoColorHarmonize || n < 2 ? null
+                : ToneAnalyzer ?? (_defaultRunner ? static (ff, media, dir, c) => SceneColorHarmonizer.AnalyzeFileAsync(ff, media, dir, c) : null);
+            var hasVideo = false;
+            for (var i = 0; i < n && !hasVideo; i++) hasVideo = cards[i].IsVideo;
+            var audioProber = !project.KeepVideoAudio || !hasVideo ? null
+                : AudioLevelProber ?? (_defaultRunner ? static (ff, media, sec, c) => ClipAudioAnalyzer.AnalyzeFileAsync(ff, media, sec, c) : null);
+            var tones = new SceneToneStats?[n];
+            var audible = new bool[n];
+            if (toneAnalyzer is not null || audioProber is not null)
+            {
+                progress?.Report(new PhotoStoryProgress("색감 · 오디오 분석", 0, n));
+                await AnalyzeScenesAsync(cards, ffmpeg, workDir, tones, audible, toneAnalyzer, audioProber, ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested) return Fail("취소됨");
+            }
+            var toneFilters = SceneColorHarmonizer.Harmonize(tones);
+            var harmonized = 0;
+            for (var i = 0; i < n; i++) if (toneFilters[i] is not null) harmonized++;
+            var clipAudio = new List<CutSourceAudio>();
+            for (var i = 0; i < n; i++) if (audible[i]) clipAudio.Add(new CutSourceAudio(i, Path.GetFullPath(cards[i].ImagePath)));
+
             // ① 사진별 클립 병렬 렌더 — state[0] = 다음 작업 번호 · state[1] = 첫 실패 번호(-1 = 없음) · state[2] = 완료 수 · state[3] = 피사체 추적 장수
             var state = new[] { -1, -1, 0, 0 };
             progress?.Report(new PhotoStoryProgress("사진 클립 렌더", 0, n));
@@ -778,13 +892,13 @@ public sealed class PhotoStoryService
                         var media = Path.GetFullPath(cards[i].ImagePath);
                         string[]? args;
                         if (cards[i].IsVideo)
-                            args = PhotoStoryComposer.BuildVideoClipArgs(media, cards[i].DurationSec, w, h, project.CinematicGrade, clips[i], profile, project.FillFrame);   // 🎬 스트림 정규화
+                            args = PhotoStoryComposer.BuildVideoClipArgs(media, cards[i].DurationSec, w, h, project.CinematicGrade, clips[i], profile, project.FillFrame, toneFilters[i]);   // 🎬 스트림 정규화
                         else
                         {
                             var focal = await SafeFocalAsync(focalAnalyzer, ffmpeg, media, workDir, ct).ConfigureAwait(false);   // 🎯 피사체 중심(실패 = 정중앙)
                             if (focal.Confidence > 0 && focal.Aspect > 0 && !focal.IsCenter) Interlocked.Increment(ref state[3]);
                             args = PhotoStoryComposer.BuildStillClipArgs(media, PhotoStoryComposer.InCutMotionKey(cards, i),
-                                cards[i].DurationSec, w, h, project.CinematicGrade, clips[i], profile, project.FillFrame, focal);
+                                cards[i].DurationSec, w, h, project.CinematicGrade, clips[i], profile, project.FillFrame, focal, toneFilters[i]);
                         }
                         ok = args is not null && await _run(ffmpeg, args, ct).ConfigureAwait(false) && File.Exists(clips[i]) && new FileInfo(clips[i]).Length > 0;
                     }
@@ -811,6 +925,7 @@ public sealed class PhotoStoryService
             var sfx = transitionSfx is null ? null : transitionSfx with { OnlyCutIndices = PhotoStoryComposer.WhipCutIndices(cards) };
             var stitcher = _stitcherFactory(BuildBrandOutro(project));
             stitcher.FastPreview = profile.FastPreview;   // ⚡ 프리뷰 = 1패스 loudnorm · ultrafast 세그먼트/자막 번인
+            if (clipAudio.Count > 0) stitcher.CutSourceAudio = clipAudio;   // 🎙 소리가 있는 영상 컷만 원본 오디오 베드로(4트랙 마스터)
             if (profile.FastPreview)
             {
                 // ⚡ 방금 만든 클립은 규격을 이미 안다(표준 · 무음 · 프레임 수 고정) → 컷당 ffprobe 3회 생략. 본 렌더는 종전대로 전부 실측.
@@ -831,7 +946,22 @@ public sealed class PhotoStoryService
             var tail = "";
             if (videos > 0) tail += " · 🎬 AI 영상 " + videos.ToString(inv) + "컷 + 스틸 " + (n - videos).ToString(inv) + "컷 하이브리드";
             if (state[3] > 0) tail += " · 🎯 피사체 프레이밍 " + state[3].ToString(inv) + "장";
-            return new PhotoStoryResult(true, r.OutputPath, head + r.Message + tail, n, elapsed);
+            if (harmonized > 0) tail += " · 🎨 색감 통일 " + harmonized.ToString(inv) + "컷";
+            delivered = true;
+            if (profile.FastPreview) return new PhotoStoryResult(true, r.OutputPath, head + r.Message + tail, n, elapsed);
+
+            // 🛡 납품 무결성 게이트(본 렌더) — 요청한 구성 대 실제 적용 + 완성 파일 실측. 영상은 그대로 두고(부분 구제) 납품 가능 여부만 판정.
+            var expected = PhotoStoryDeliveryGate.Expect(project, w, h, clipAudio.Count);
+            var deliveryProber = DeliveryProber ?? (_defaultRunner ? static (ff, path, c) => PhotoStoryDeliveryGate.ProbeFileAsync(ff, path, c) : null);
+            PhotoStoryDeliveryProbe? probe = null;
+            if (deliveryProber is not null)
+            {
+                try { probe = await deliveryProber(ffmpeg, r.OutputPath, ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+                catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("PhotoStory.DeliveryProbe", ex); }   // 실측기 예외 = 읽을 수 없음
+            }
+            var report = PhotoStoryDeliveryGate.Evaluate(expected, r, probe, deliveryProber is not null);
+            return new PhotoStoryResult(true, r.OutputPath, head + r.Message + tail + " · " + report.SummaryKo, n, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds) { Delivery = report };
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { return Fail("취소됨"); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -844,6 +974,8 @@ public sealed class PhotoStoryService
             // 🧯 성공·실패·취소 공통 — 사진 클립 작업 폴더 통째 삭제
             try { if (Directory.Exists(workDir)) Directory.Delete(workDir, recursive: true); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            // 🧯 취소·실패 — 마스터링이 끝나지 않은 반제품이 최종 파일명으로 남지 않게 정리(납품 오인 방지)
+            if (!delivered && outputFull is not null) DeletePartialOutput(outputFull, startedUtc);
         }
     }
 }

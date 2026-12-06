@@ -24,12 +24,38 @@ public static class PhotoStoryThumbnailCache
     public static string? TryGetCached(string? path)
         => KeyOf(path) is { } key && s_cache.TryGetValue(key, out var uri) ? uri : null;
 
+    /// <summary>
+    /// 썸네일 생성(비동기 · 캐시 적중 시 즉시 반환) — 🎬 동영상(mp4) 카드는 FFmpeg 로 0.3초 지점의 실제 프레임을 뽑고
+    /// (<see cref="PromptFlowStudio.Services.Render.VideoThumbnailExtractor"/>), 사진은 종전 GDI+ 경로.
+    /// 동영상 추출 실패(FFmpeg 부재 포함)는 캐시에 남기지 않는다 → FFmpeg 를 설치한 뒤 다시 열면 썸네일이 생긴다.
+    /// </summary>
+    /// <param name="resolveFfmpeg">ffmpeg 경로 조회. null = <see cref="PromptFlowStudio.Services.Render.FfmpegLocator"/>.</param>
+    /// <param name="runner">ffmpeg 실행기(테스트 주입). null = 기본 프로세스 실행기.</param>
+    public static async System.Threading.Tasks.Task<string?> GetOrCreateAsync(string? path, Func<string?>? resolveFfmpeg = null,
+        PromptFlowStudio.Services.Render.FfmpegRunner? runner = null, System.Threading.CancellationToken ct = default)
+    {
+        if (!PromptFlowStudio.Services.Render.PhotoStoryComposer.IsSupportedVideo(path)) return GetOrCreate(path);
+        var key = KeyOf(path);
+        if (key is null) return null;
+        if (s_cache.TryGetValue(key, out var hit) && hit is not null) return hit;
+        string? ffmpeg;
+        try { ffmpeg = resolveFfmpeg is not null ? resolveFfmpeg() : PromptFlowStudio.Services.Render.FfmpegLocator.Locate().Path; }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("PhotoStoryThumbnailCache.Ffmpeg", ex); ffmpeg = null; }
+        if (string.IsNullOrWhiteSpace(ffmpeg)) return null;
+        var uri = await PromptFlowStudio.Services.Render.VideoThumbnailExtractor.ExtractDataUriAsync(ffmpeg, path, runner, null, ct).ConfigureAwait(false);
+        if (uri is null) return null;
+        if (s_cache.Count >= MaxEntries) s_cache.Clear();
+        s_cache[key] = uri;
+        return uri;
+    }
+
     /// <summary>썸네일 생성(캐시 적중 시 즉시 반환) — 백그라운드 스레드에서 호출.</summary>
     public static string? GetOrCreate(string? path)
     {
         var key = KeyOf(path);
         if (key is null) return null;
         if (s_cache.TryGetValue(key, out var hit)) return hit;
+        if (PromptFlowStudio.Services.Render.PhotoStoryComposer.IsSupportedVideo(path)) return null;   // 🎬 동영상은 GetOrCreateAsync(FFmpeg 프레임 추출) 전용
         if (s_cache.Count >= MaxEntries) s_cache.Clear();
         var uri = Create(path!);
         s_cache[key] = uri;

@@ -44,6 +44,8 @@ public sealed class PhotoStoryViewModel : IDisposable
     public string Status { get; private set; } = "";
     public bool StatusIsError { get; private set; }
     public string? LastOutputPath { get; private set; }
+    /// <summary>🛡 마지막 본 렌더의 납품 검수 결과(<see cref="LastOutputPath"/> 와 짝 · 없으면 null).</summary>
+    public PhotoStoryDeliveryReport? LastDelivery { get; private set; }
     public int ProgressDone { get; private set; }
     public int ProgressTotal { get; private set; }
     public string ProgressStage { get; private set; } = "";
@@ -158,6 +160,7 @@ public sealed class PhotoStoryViewModel : IDisposable
         Project.Cards.Clear();
         Commit();
         LastOutputPath = null;
+        LastDelivery = null;
         SetStatus("");
         Raise();
     }
@@ -307,6 +310,7 @@ public sealed class PhotoStoryViewModel : IDisposable
         Project = loaded;
         Commit();
         LastOutputPath = null;
+        LastDelivery = null;
         var inv = CultureInfo.InvariantCulture;
         var missing = 0;
         for (var i = 0; i < loaded.Cards.Count; i++) if (!File.Exists(loaded.Cards[i].ImagePath)) missing++;
@@ -375,7 +379,7 @@ public sealed class PhotoStoryViewModel : IDisposable
         ProgressDone = 0;
         ProgressTotal = Count;
         ProgressStage = "준비";
-        if (preview) LastPreviewPath = null; else LastOutputPath = null;
+        if (preview) LastPreviewPath = null; else { LastOutputPath = null; LastDelivery = null; }
         SetStatus(preview ? "⚡ 초고속 프리뷰 합성 시작(854x480)…" : "🚀 포토 스토리 합성 시작…");
         Raise();
 
@@ -415,8 +419,13 @@ public sealed class PhotoStoryViewModel : IDisposable
             cts.Dispose();
         }
         if (preview) LastPreviewPath = result.Ok ? result.OutputPath : null;
-        else LastOutputPath = result.Ok ? result.OutputPath : null;
-        SetStatus(result.Message, error: !result.Ok);
+        else
+        {
+            LastOutputPath = result.Ok ? result.OutputPath : null;
+            LastDelivery = result.Ok ? result.Delivery : null;
+        }
+        // 🛡 요청한 요소(BGM · 자막 · 아웃트로 · 효과음 · 원본 오디오)가 빠진 완성본은 성공이어도 경고색으로 — 납품 전에 반드시 눈에 띄게
+        SetStatus(result.Message, error: !result.Ok || result.Delivery is { IsDeliverable: false });
         Raise();
         return result;
     }

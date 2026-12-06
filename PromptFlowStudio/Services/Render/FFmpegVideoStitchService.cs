@@ -15,7 +15,8 @@ namespace PromptFlowStudio.Services.Render;
 
 /// <summary>합본/후처리 결과 — IsVirtual=true 면 ffmpeg 부재로 실제 인코딩 없이 가상 처리(매니페스트 기록 또는 원본 유지).
 /// SubtitlePath = 합본 옆 <c>.srt</c>(없으면 null) · AudioMuxed = 대본 음성 AAC 트랙 믹싱 완료.</summary>
-public sealed record VideoStitchResult(bool Ok, bool IsVirtual, string? OutputPath, int PartCount, string Message, string? SubtitlePath = null, bool AudioMuxed = false, bool BgmMixed = false, bool SubtitlesBurned = false);
+public sealed record VideoStitchResult(bool Ok, bool IsVirtual, string? OutputPath, int PartCount, string Message, string? SubtitlePath = null, bool AudioMuxed = false, bool BgmMixed = false, bool SubtitlesBurned = false,
+    bool SfxMixed = false, bool OutroAppended = false, bool ClipAudioMixed = false);
 
 /// <summary>🎵 최종 합본 BGM — 로컬 mp3/wav/m4a · 음량 % (<see cref="MinVolumePct"/>~<see cref="MaxVolumePct"/>, 기본 <see cref="DefaultVolumePct"/>).</summary>
 public sealed record StitchBgm(string Path, int VolumePct = StitchBgm.DefaultVolumePct)
@@ -738,6 +739,7 @@ public sealed partial class FFmpegVideoStitchService
         {
             s_sessionDir.Value = null;
             DeleteSessionDir(session);
+            if (session is null && CutSourceAudio is { Count: > 0 }) TryDeleteClipBed(outputPath);   // 세션 밖 폴백 위치의 원본 오디오 베드
         }
     }
 
@@ -791,6 +793,19 @@ public sealed partial class FFmpegVideoStitchService
         // 🎚 자막/나레이션 활성 구간 → BGM −8dB 덕킹(어택/릴리즈 0.15초)
         var duck = bgm is not null ? BuildDuckWindows(cuts, muxed, subCuts) : [];
 
+        // 🎙 영상 컷 원본 오디오 베드 — 소리가 있는 컷의 원본 오디오를 실측 타임라인 위치에 배치(컷 클립은 무음 표준 그대로). 그 구간은 BGM 덕킹에 합류.
+        string? clipBed = null;
+        var clipWanted = !r.IsVirtual && r.OutputPath is not null && CutSourceAudio is { Count: > 0 };
+        var clipCount = 0;
+        if (clipWanted)
+        {
+            (clipBed, var placed) = await BuildClipAudioBedAsync(cuts, r.OutputPath!, TotalDurationOf(cuts), ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
+            clipCount = placed.Length;
+            if (clipBed is not null && bgm is not null) duck = MergeDuckWindows(duck, placed);
+        }
+        var clipMixed = false;
+
         // 🔊 컷 전환 효과음 배치 계획 — 경계 = 실측(싱크 · 휩 팬 보정 후) 컷 길이 누적
         var sfxPlan = !r.IsVirtual && r.OutputPath is not null ? await BuildTransitionSfxPlanAsync(transitionSfx, cuts, ct).ConfigureAwait(false) : null;
         if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
@@ -805,18 +820,26 @@ public sealed partial class FFmpegVideoStitchService
             bgmSkip = StitchBgm.Validate(bgm.Path);
             if (bgmSkip is null && outro is null)
             {
-                if (sfxPlan is not null) bgmMixed = sfxMixed = await MixMasterWithSfxAsync(r.OutputPath, bgm, sfxPlan, TotalDurationOf(cuts), muxed, duck, ct).ConfigureAwait(false);
+                if (sfxPlan is not null) bgmMixed = sfxMixed = await MixMasterWithSfxAsync(r.OutputPath, bgm, sfxPlan, TotalDurationOf(cuts), muxed, duck, ct, clipBed).ConfigureAwait(false);
                 if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
-                if (!bgmMixed) bgmMixed = await MixBgmAsync(r.OutputPath, bgm, TotalDurationOf(cuts), muxed, duck, ct).ConfigureAwait(false);   // 효과음 믹스 실패/없음 → 종전 BGM 믹스
+                if (!bgmMixed) bgmMixed = await MixBgmAsync(r.OutputPath, bgm, TotalDurationOf(cuts), muxed, duck, ct, clipBed).ConfigureAwait(false);   // 효과음 믹스 실패/없음 → 종전 BGM 믹스
                 if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
                 if (!bgmMixed) bgmSkip = "ffmpeg BGM 믹싱 실패";
+                clipMixed = bgmMixed && clipBed is not null;
             }
         }
         // 🔊 BGM 이 없거나 쓸 수 없으면 효과음만 원본 오디오에 얹는다(아웃트로 + 유효 BGM 조합은 아웃트로 덧붙임 뒤 BGM 과 함께).
         var sfxWithOutroBgm = bgm is not null && bgmSkip is null && outro is not null;
         if (sfxPlan is not null && !sfxMixed && !sfxWithOutroBgm && r.OutputPath is not null && !(bgm is not null && bgmSkip is null && outro is null))   // 방금 실패한 효과음 믹스는 재시도하지 않음
         {
-            sfxMixed = await MixMasterWithSfxAsync(r.OutputPath, null, sfxPlan, TotalDurationOf(cuts), muxed || bgmMixed, null, ct).ConfigureAwait(false);
+            sfxMixed = await MixMasterWithSfxAsync(r.OutputPath, null, sfxPlan, TotalDurationOf(cuts), muxed || bgmMixed, null, ct, clipMixed ? null : clipBed).ConfigureAwait(false);
+            if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
+            if (sfxMixed && clipBed is not null) clipMixed = true;
+        }
+        // 🎙 BGM · 효과음 믹스에 실리지 못한 원본 오디오(둘 다 없음 · 믹스 실패) → 원본 오디오 단독 마스터(−14 LUFS). 아웃트로 + 유효 BGM 조합은 아웃트로 뒤에서 함께.
+        if (clipBed is not null && !clipMixed && !sfxWithOutroBgm && r.OutputPath is not null)
+        {
+            clipMixed = await MixClipAudioOnlyAsync(r.OutputPath, clipBed, TotalDurationOf(cuts), muxed || bgmMixed || sfxMixed, ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
         }
 
@@ -844,7 +867,7 @@ public sealed partial class FFmpegVideoStitchService
         var appended = false;
         if (outro is not null && r.OutputPath is not null)
         {
-            appended = await AppendBrandOutroAsync(r.OutputPath, outro, muxed, ct).ConfigureAwait(false);
+            appended = await AppendBrandOutroAsync(r.OutputPath, outro, muxed || clipMixed, ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
             if (bgm is not null && bgmSkip is null)
             {
@@ -852,11 +875,19 @@ public sealed partial class FFmpegVideoStitchService
                 // ⏱ 아웃트로 덧붙임 후 실측 길이(ffprobe)로 atrim·afade=t=out 을 실제 파일 끝(본편+1.5초)에 정렬 — 측정 실패/이상치는 계획 길이 유지.
                 if (appended) total = await MeasureFinalDurationAsync(r.OutputPath, total, ct).ConfigureAwait(false);
                 if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
-                if (sfxPlan is not null) bgmMixed = sfxMixed = await MixMasterWithSfxAsync(r.OutputPath, bgm, sfxPlan, total, muxed, duck, ct).ConfigureAwait(false);
+                var bedLate = clipMixed ? null : clipBed;
+                if (sfxPlan is not null) bgmMixed = sfxMixed = await MixMasterWithSfxAsync(r.OutputPath, bgm, sfxPlan, total, muxed, duck, ct, bedLate).ConfigureAwait(false);
                 if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
-                if (!bgmMixed) bgmMixed = await MixBgmAsync(r.OutputPath, bgm, total, muxed, duck, ct).ConfigureAwait(false);
+                if (!bgmMixed) bgmMixed = await MixBgmAsync(r.OutputPath, bgm, total, muxed, duck, ct, bedLate).ConfigureAwait(false);
                 if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
                 if (!bgmMixed) bgmSkip = "ffmpeg BGM 믹싱 실패";
+                if (bgmMixed && bedLate is not null) clipMixed = true;
+                // 아웃트로 뒤 BGM 믹스까지 실패 → 원본 오디오만이라도 살린다
+                if (clipBed is not null && !clipMixed)
+                {
+                    clipMixed = await MixClipAudioOnlyAsync(r.OutputPath, clipBed, total, muxed, ct).ConfigureAwait(false);
+                    if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
+                }
             }
         }
 
@@ -870,6 +901,8 @@ public sealed partial class FFmpegVideoStitchService
         if (sfxMixed) msg += " · 🔊 전환 효과음 " + sfxPlan!.BoundariesSec.Length.ToString(System.Globalization.CultureInfo.InvariantCulture) + "곳" + (sfxPlan.Credit is not null ? "(Openverse " + sfxPlan.Credit.License.ToUpperInvariant() + ")" : "");
         else if (transitionSfx is not null && !r.IsVirtual) msg += sfxPlan is null ? " · 전환 효과음 생략(넣을 경계 없음)" : " · 전환 효과음 생략(ffmpeg 믹싱 실패)";
         if (muxed) msg += " · 대본 음성 믹싱(AAC)";
+        if (clipMixed) msg += " · 🎙 영상 원본 오디오 " + clipCount.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷 유지(4트랙 마스터 −14 LUFS)";
+        else if (clipWanted) msg += " · 영상 원본 오디오 생략(ffmpeg 믹싱 실패)";
         if (bgmMixed) msg += " · BGM 믹싱(" + StitchBgm.ClampVolume(bgm!.VolumePct).ToString(System.Globalization.CultureInfo.InvariantCulture) + "%)";
         else if (bgmSkip is not null) msg += " · BGM 생략(" + bgmSkip + ")";
         if (bgmMixed && _lastBgmMastered) msg += duck.Length > 0 ? " · 🎚 BGM 덕킹 −8dB + 리미터" : " · 🎚 마스터 리미터";
@@ -879,7 +912,7 @@ public sealed partial class FFmpegVideoStitchService
         if (synced > 0) msg += " · ⏱ ffprobe 싱크 보정 " + synced.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷";
 
         if (outro is not null) msg += appended ? (bgmMixed ? " · 🏁 브랜드 아웃트로 1.5초(BGM 연장·페이드아웃)" : " · 🏁 브랜드 아웃트로 1.5초") : " · 브랜드 아웃트로 생략(ffmpeg 합성 실패)";
-        return r with { Message = msg, SubtitlePath = srt, AudioMuxed = muxed, BgmMixed = bgmMixed, SubtitlesBurned = burned };
+        return r with { Message = msg, SubtitlePath = srt, AudioMuxed = muxed, BgmMixed = bgmMixed, SubtitlesBurned = burned, SfxMixed = sfxMixed, OutroAppended = appended, ClipAudioMixed = clipMixed };
     }
 
     /// <summary>컷 실제 재생 시간 측정기(초) — null/0 이하 = 측정 실패.</summary>
@@ -1157,7 +1190,16 @@ public sealed partial class FFmpegVideoStitchService
     /// <param name="masterLimiter">true = 최종 믹스 뒤 <see cref="MasterLimiterFilter"/>(피크 클리핑 방지).</param>
     public static string[] BuildBgmMixArgs(string videoPath, string bgmPath, double videoDurationSec, int volumePct, bool videoHasAudio, string outputPath, bool legacyAmix,
                                            IReadOnlyList<AudioDuckWindow>? duckWindows, bool masterLimiter)
+        => BuildBgmMixArgs(videoPath, bgmPath, videoDurationSec, volumePct, videoHasAudio, outputPath, legacyAmix, duckWindows, masterLimiter, clipAudioPath: null);
+
+    /// <param name="clipAudioPath">
+    /// 🎙 영상 컷 원본 오디오 베드(<see cref="BuildClipAudioBedArgs"/> — 타임라인 전체 길이 · 입력 2). null/빈 값 = 종전 인자와 문자열까지 동일.
+    /// 있으면 [원본/나레이션] · [영상 컷 원본 오디오] · [BGM] 을 한 번에 <c>amix</c>(트랙 간 레벨 간섭 없음).
+    /// </param>
+    public static string[] BuildBgmMixArgs(string videoPath, string bgmPath, double videoDurationSec, int volumePct, bool videoHasAudio, string outputPath, bool legacyAmix,
+                                           IReadOnlyList<AudioDuckWindow>? duckWindows, bool masterLimiter, string? clipAudioPath)
     {
+        var hasClip = !string.IsNullOrWhiteSpace(clipAudioPath);
         var inv = System.Globalization.CultureInfo.InvariantCulture;
         var d = videoDurationSec > 0 && double.IsFinite(videoDurationSec) ? videoDurationSec : MultiDurationPlanner.ShotSeconds;
         var fin = Math.Min(StitchBgm.FadeInSec, d * 0.4);
@@ -1171,20 +1213,25 @@ public sealed partial class FFmpegVideoStitchService
          .Append(",afade=t=out:st=").Append(Math.Max(0, d - fout).ToString("0.###", inv)).Append(":d=").Append(fout.ToString("0.###", inv));
         if ((masterLimiter ? BuildDuckChain(duckWindows) : BuildDuckVolumeFilter(duckWindows)) is { } duckFilter) f.Append(',').Append(duckFilter);   // 🎙 마스터링 = 2.2kHz EQ + 전체 볼륨
         var mixOut = masterLimiter ? "[mix];[mix]" + MasterOutputChain + "[aout]" : "[aout]";   // 📺 리미터 → EBU R128 −14 LUFS
-        if (videoHasAudio)
+        if (videoHasAudio || hasClip)
         {
-            f.Append("[bgm];[0:a]").Append(norm).Append(",apad,atrim=0:").Append(ds).Append(",asetpts=PTS-STARTPTS[orig];")
-             .Append(legacyAmix
-                 ? "[orig][bgm]amix=inputs=2:duration=first:dropout_transition=0,volume=2"
-                 : "[orig][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0").Append(mixOut);
+            var tracks = 1;
+            f.Append("[bgm];");
+            if (videoHasAudio) { f.Append("[0:a]").Append(norm).Append(",apad,atrim=0:").Append(ds).Append(",asetpts=PTS-STARTPTS[orig];"); tracks++; }
+            if (hasClip) { f.Append("[2:a]").Append(norm).Append(",apad,atrim=0:").Append(ds).Append(",asetpts=PTS-STARTPTS[clip];"); tracks++; }
+            if (videoHasAudio) f.Append("[orig]");
+            if (hasClip) f.Append("[clip]");
+            var ts = tracks.ToString(inv);
+            f.Append("[bgm]amix=inputs=").Append(ts).Append(":duration=first:dropout_transition=0");
+            if (legacyAmix) f.Append(",volume=").Append(ts); else f.Append(":normalize=0");
+            f.Append(mixOut);
         }
         else f.Append(mixOut);
-        return new[]
-        {
-            "-y", "-hide_banner", "-loglevel", "error", "-i", videoPath, "-stream_loop", "-1", "-i", bgmPath,
-            "-filter_complex", f.ToString(), "-map", "0:v:0", "-map", "[aout]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-            "-t", ds, "-movflags", "+faststart", outputPath,
-        };
+        var args = new List<string>(28) { "-y", "-hide_banner", "-loglevel", "error", "-i", videoPath, "-stream_loop", "-1", "-i", bgmPath };
+        if (hasClip) { args.Add("-i"); args.Add(clipAudioPath!); }
+        args.AddRange(["-filter_complex", f.ToString(), "-map", "0:v:0", "-map", "[aout]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+            "-t", ds, "-movflags", "+faststart", outputPath]);
+        return args.ToArray();
     }
 
     /// <summary>BGM 믹싱 → 합본 자리 교체. 오디오 유무: 나레이션 믹싱됨이면 true, 아니면 프로브(불명 = 무음 취급). 실패·취소 시 임시 파일 정리 · 원본 유지.</summary>
@@ -1194,7 +1241,7 @@ public sealed partial class FFmpegVideoStitchService
     /// <summary>자막 문구 후처리기 교체(테스트·격리용) — 기본 <see cref="SubtitlePostProcessor.Shared"/>.</summary>
     public SubtitlePostProcessor? SubtitlePostProcessorOverride { get; init; }
 
-    private async Task<bool> MixBgmAsync(string videoPath, StitchBgm bgm, double durationSec, bool knownAudio, IReadOnlyList<AudioDuckWindow>? duck, CancellationToken ct)
+    private async Task<bool> MixBgmAsync(string videoPath, StitchBgm bgm, double durationSec, bool knownAudio, IReadOnlyList<AudioDuckWindow>? duck, CancellationToken ct, string? clipBed = null)
     {
         _lastBgmMastered = false;
         var ffmpeg = SafeResolve();
@@ -1206,11 +1253,11 @@ public sealed partial class FFmpegVideoStitchService
             if (ct.IsCancellationRequested) return false;
             var bgmFull = Path.GetFullPath(bgm.Path);
             // 🛡️ amix normalize 는 FFmpeg 4.4+ — 확인된 구버전이면 처음부터 레거시, 불명/신버전은 최신 인자 시도 후 실패 시 레거시 1회 재시도.
-            var legacy = hasAudio && !await SupportsAmixNormalizeAsync(ffmpeg, ct).ConfigureAwait(false);
+            var legacy = (hasAudio || clipBed is not null) && !await SupportsAmixNormalizeAsync(ffmpeg, ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested) return false;
             // 🎚 1차: 덕킹 + 마스터 리미터. 실패(구버전 ffmpeg 의 alimiter/eval 미지원 등)면 아래 종전 인자로 폴백 — BGM 자체는 유지.
             // 📺 실측 가능하면 2패스 선형 −14 LUFS(덕킹 보존), 아니면 단일 패스 loudnorm
-            var mastered = await WithMeasuredLoudnessAsync(ffmpeg, BuildBgmMixArgs(videoPath, bgmFull, durationSec, bgm.VolumePct, hasAudio, tmp, legacy, duck, masterLimiter: true), ct).ConfigureAwait(false);
+            var mastered = await WithMeasuredLoudnessAsync(ffmpeg, BuildBgmMixArgs(videoPath, bgmFull, durationSec, bgm.VolumePct, hasAudio, tmp, legacy, duck, masterLimiter: true, clipBed), ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested) return false;
             var ran = await _run(ffmpeg, mastered, ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested) return false;
@@ -1224,7 +1271,9 @@ public sealed partial class FFmpegVideoStitchService
             // 폴백 1회: 실패 원인이 amix normalize(FFmpeg<4.4)인지 alimiter/eval 인지 구분할 수 없으므로, 두 경우 모두 통과하는 종전 레거시 인자
             // (normalize 생략 + volume=2 보정 — normalize=0 과 같은 레벨)로 곧바로 재시도한다. 무음 영상은 amix 가 없어 종전 인자와 동일.
             System.Diagnostics.Debug.WriteLine("[Stitch.BgmMix] mastering/amix normalize failed → retry with FFmpeg<4.4 legacy args");
-            ran = await _run(ffmpeg, BuildBgmMixArgs(videoPath, bgmFull, durationSec, bgm.VolumePct, hasAudio, tmp, legacyAmix: true), ct).ConfigureAwait(false);
+            ran = await _run(ffmpeg, clipBed is null
+                ? BuildBgmMixArgs(videoPath, bgmFull, durationSec, bgm.VolumePct, hasAudio, tmp, legacyAmix: true)
+                : BuildBgmMixArgs(videoPath, bgmFull, durationSec, bgm.VolumePct, hasAudio, tmp, legacyAmix: true, null, masterLimiter: false, clipBed), ct).ConfigureAwait(false);   // 🎙 폴백에서도 원본 오디오 유지
             if (ct.IsCancellationRequested || !ran || !File.Exists(tmp) || new FileInfo(tmp).Length == 0) return false;
             File.Move(tmp, videoPath, overwrite: true);
             return true;

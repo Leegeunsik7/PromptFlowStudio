@@ -635,8 +635,18 @@ public sealed partial class FFmpegVideoStitchService
     /// </summary>
     public static string[] BuildMasterMixArgs(string videoPath, string? bgmPath, TransitionSfxPlan sfx, double videoDurationSec, int bgmVolumePct, bool videoHasAudio,
                                               string outputPath, bool legacyAmix, IReadOnlyList<AudioDuckWindow>? duckWindows)
+        => BuildMasterMixArgs(videoPath, bgmPath, sfx, videoDurationSec, bgmVolumePct, videoHasAudio, outputPath, legacyAmix, duckWindows, clipAudioPath: null);
+
+    /// <summary>
+    /// 🎚 4트랙 마스터 믹스 인자 — 3트랙(<see cref="BuildMasterMixArgs(string, string?, TransitionSfxPlan, double, int, bool, string, bool, IReadOnlyList{AudioDuckWindow}?)"/>)
+    /// + 🎙 영상 컷 원본 오디오 베드(<paramref name="clipAudioPath"/> — 마지막 입력). 트랙 순서 = [원본/나레이션] · [영상 컷 원본 오디오] · [BGM] · [효과음].
+    /// 베드가 null/빈 값이면 3트랙 인자와 문자열까지 동일.
+    /// </summary>
+    public static string[] BuildMasterMixArgs(string videoPath, string? bgmPath, TransitionSfxPlan sfx, double videoDurationSec, int bgmVolumePct, bool videoHasAudio,
+                                              string outputPath, bool legacyAmix, IReadOnlyList<AudioDuckWindow>? duckWindows, string? clipAudioPath)
     {
         ArgumentNullException.ThrowIfNull(sfx);
+        var hasClip = !string.IsNullOrWhiteSpace(clipAudioPath);
         var inv = CultureInfo.InvariantCulture;
         var d = videoDurationSec > 0 && double.IsFinite(videoDurationSec) ? videoDurationSec : MultiDurationPlanner.ShotSeconds;
         var ds = d.ToString("0.###", inv);
@@ -645,9 +655,11 @@ public sealed partial class FFmpegVideoStitchService
         var args = new List<string>(32) { "-y", "-hide_banner", "-loglevel", "error", "-i", videoPath };
         if (hasBgm) args.AddRange(["-stream_loop", "-1", "-i", bgmPath!]);
         args.AddRange(["-i", sfx.Path]);
+        if (hasClip) args.AddRange(["-i", clipAudioPath!]);
         var f = new StringBuilder(512);
         var tracks = 0;
         if (videoHasAudio) { f.Append("[0:a]").Append(norm).Append(",apad,atrim=0:").Append(ds).Append(",asetpts=PTS-STARTPTS[orig];"); tracks++; }
+        if (hasClip) { f.Append(hasBgm ? "[3:a]" : "[2:a]").Append(norm).Append(",apad,atrim=0:").Append(ds).Append(",asetpts=PTS-STARTPTS[clip];"); tracks++; }
         if (hasBgm)
         {
             var fin = Math.Min(StitchBgm.FadeInSec, d * 0.4);
@@ -662,6 +674,7 @@ public sealed partial class FFmpegVideoStitchService
         f.Append(AudioSfxEngine.BuildTransitionSfxChain((hasBgm ? "2" : "1") + ":a", sfx.BoundariesSec, sfx.ClipSec, d, "sfx", legacyAmix)).Append(';');
         tracks++;
         if (videoHasAudio) f.Append("[orig]");
+        if (hasClip) f.Append("[clip]");
         if (hasBgm) f.Append("[bgm]");
         f.Append("[sfx]");
         if (tracks > 1)
@@ -712,7 +725,7 @@ public sealed partial class FFmpegVideoStitchService
     /// 🔊 효과음 포함 마스터 믹스 → 합본 자리 교체. <paramref name="bgm"/> null = 원본 오디오 + 효과음 2트랙(무음 영상이면 효과음 단독).
     /// 실패는 false(합본 원본 유지) — 호출자가 BGM 만이라도 종전 경로로 믹싱한다.
     /// </summary>
-    private async Task<bool> MixMasterWithSfxAsync(string videoPath, StitchBgm? bgm, TransitionSfxPlan sfx, double durationSec, bool knownAudio, IReadOnlyList<AudioDuckWindow>? duck, CancellationToken ct)
+    private async Task<bool> MixMasterWithSfxAsync(string videoPath, StitchBgm? bgm, TransitionSfxPlan sfx, double durationSec, bool knownAudio, IReadOnlyList<AudioDuckWindow>? duck, CancellationToken ct, string? clipBed = null)
     {
         var ffmpeg = SafeResolve();
         if (ffmpeg is null) return false;
@@ -724,7 +737,7 @@ public sealed partial class FFmpegVideoStitchService
             var legacy = !await SupportsAmixNormalizeAsync(ffmpeg, ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested) return false;
             var bgmFull = bgm is null ? null : Path.GetFullPath(bgm.Path);
-            var mixArgs = await WithMeasuredLoudnessAsync(ffmpeg, BuildMasterMixArgs(videoPath, bgmFull, sfx, durationSec, bgm?.VolumePct ?? StitchBgm.DefaultVolumePct, hasAudio, tmp, legacy, duck), ct).ConfigureAwait(false);
+            var mixArgs = await WithMeasuredLoudnessAsync(ffmpeg, BuildMasterMixArgs(videoPath, bgmFull, sfx, durationSec, bgm?.VolumePct ?? StitchBgm.DefaultVolumePct, hasAudio, tmp, legacy, duck, clipBed), ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested) return false;
             var ran = await _run(ffmpeg, mixArgs, ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested || !ran || !File.Exists(tmp) || new FileInfo(tmp).Length == 0)

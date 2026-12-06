@@ -17,6 +17,7 @@ namespace PromptFlowStudio.Tests;
 ///   ② 「+ 새 컷 추가」로 늘린 4번째 컷이 원클릭 제작 시 3컷 재구성(NeedsCompose)으로 사라졌다.
 ///   ③ 실패(URL 저장 불가 · 다운로드 실패 · FFmpeg 합성 실패)는 「렌더 완료」 없이 단계별 원인으로 기록돼야 한다.
 /// </summary>
+[Collection("SerialWallClock")]   // 초 단위 벽시계 단언(렌더 대기 상한 · 하트비트) + 실 FFmpeg — CPU 포화 시 병렬 풀 경합으로 간헐 실패 → 단독 실행
 public sealed class StoryboardRenderPipelineE2eTests : IDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "pfs_sbpipe_" + Guid.NewGuid().ToString("N"));
