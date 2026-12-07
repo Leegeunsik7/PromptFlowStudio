@@ -775,9 +775,28 @@ public sealed partial class FFmpegVideoStitchService
             if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
         }
 
+        // 📝 자막 문구 확정(고유명사 사전 치환 + 한국어 의미 단위 2줄 줄바꿈 — 100% 로컬) → SRT · 번인 · BGM 덕킹 구간이 같은 문구를 공유
+        var subCuts = subtitles is not null || burnSubtitles ? (SubtitlePostProcessorOverride ?? SubtitlePostProcessor.Shared).Apply(BuildSubtitleCuts(cuts, burnSubtitles)) : null;
+
         var cropped = false;
         var wantFilter = !string.IsNullOrWhiteSpace(videoFilter);
-        if (wantFilter && !r.IsVirtual && r.OutputPath is not null)
+        // ⚡ 단일 패스 마스터링 — 마스터 필터와 자막 번인이 둘 다 걸리면 `-vf "마스터 필터,subtitles=…"` 한 번의 인코딩으로 끝낸다
+        //    (종전: 합본 전체를 두 번 연달아 재인코딩). 자막은 종전과 같이 마스터 필터 '뒤' 해상도에 그려진다. 실패하면 아래 종전 2패스가 그대로 돈다.
+        string? srt = null;
+        bool srtWritten = false, burned = false, singlePass = false;
+        if (SinglePassMastering && wantFilter && burnSubtitles && !r.IsVirtual && r.OutputPath is not null)
+        {
+            var srtPath = SubtitleGeneratorService.SrtPathFor(Path.GetFullPath(outputPath));
+            srt = (subtitles ?? new SubtitleGeneratorService()).WriteSrt(subCuts ?? BuildSubtitleCuts(cuts, burnSubtitles), srtPath);
+            if (srt is null) TryDelete(srtPath);   // 🧹 이번 합본에 자막이 없으면 이전 실행의 낡은 .srt 가 새 영상과 함께 발행되지 않게
+            srtWritten = true;
+            if (srt is not null)
+            {
+                singlePass = cropped = burned = await ApplyFilterAndBurnAsync(r.OutputPath, BuildMasteringVideoFilter(videoFilter), srt, ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
+            }
+        }
+        if (wantFilter && !cropped && !r.IsVirtual && r.OutputPath is not null)
         {
             cropped = await ApplyVideoFilterAsync(r.OutputPath, BuildMasteringVideoFilter(videoFilter), ct).ConfigureAwait(false);   // 🌈 gradfun 밴딩 제거 + 🔬 cas 적응형 선명화 결합
             if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
@@ -788,8 +807,6 @@ public sealed partial class FFmpegVideoStitchService
             muxed = await MuxNarrationAsync(r.OutputPath, cuts, tts, ct).ConfigureAwait(false);
         if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
 
-        // 📝 자막 문구 확정(고유명사 사전 치환 + 한국어 의미 단위 2줄 줄바꿈 — 100% 로컬) → SRT · 번인 · BGM 덕킹 구간이 같은 문구를 공유
-        var subCuts = subtitles is not null || burnSubtitles ? (SubtitlePostProcessorOverride ?? SubtitlePostProcessor.Shared).Apply(BuildSubtitleCuts(cuts, burnSubtitles)) : null;
         // 🎚 자막/나레이션 활성 구간 → BGM −8dB 덕킹(어택/릴리즈 0.15초)
         var duck = bgm is not null ? BuildDuckWindows(cuts, muxed, subCuts) : [];
 
@@ -843,16 +860,14 @@ public sealed partial class FFmpegVideoStitchService
             if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
         }
 
-        string? srt = null;
-        if (subtitles is not null || burnSubtitles)
+        if (!srtWritten && (subtitles is not null || burnSubtitles))
         {
             var srtPath = SubtitleGeneratorService.SrtPathFor(Path.GetFullPath(outputPath));
             srt = (subtitles ?? new SubtitleGeneratorService()).WriteSrt(subCuts ?? BuildSubtitleCuts(cuts, burnSubtitles), srtPath);
             if (srt is null) TryDelete(srtPath);   // 🧹 이번 합본에 자막이 없으면 이전 실행의 낡은 .srt 가 새 영상과 함께 발행되지 않게
         }
-        var burned = false;
         string? burnSkip = null;
-        if (burnSubtitles)
+        if (burnSubtitles && !burned)   // 단일 패스에서 이미 번인됐으면 건너뜀
         {
             if (srt is null) burnSkip = "자막 문구 없음";
             else if (r.IsVirtual || r.OutputPath is null) burnSkip = "ffmpeg 부재 — .srt 만 기록";
@@ -906,7 +921,7 @@ public sealed partial class FFmpegVideoStitchService
         if (bgmMixed) msg += " · BGM 믹싱(" + StitchBgm.ClampVolume(bgm!.VolumePct).ToString(System.Globalization.CultureInfo.InvariantCulture) + "%)";
         else if (bgmSkip is not null) msg += " · BGM 생략(" + bgmSkip + ")";
         if (bgmMixed && _lastBgmMastered) msg += duck.Length > 0 ? " · 🎚 BGM 덕킹 −8dB + 리미터" : " · 🎚 마스터 리미터";
-        if (burned) msg += " · 📝 자막 번인";
+        if (burned) msg += singlePass ? " · 📝 자막 번인(⚡ 마스터 필터와 단일 패스)" : " · 📝 자막 번인";
         else if (burnSkip is not null) msg += " · 자막 번인 생략(" + burnSkip + ")";
         if (srt is not null) msg += " · 자막 " + Path.GetFileName(srt);
         if (synced > 0) msg += " · ⏱ ffprobe 싱크 보정 " + synced.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷";
@@ -985,14 +1000,9 @@ public sealed partial class FFmpegVideoStitchService
     }
 
     /// <summary>ffmpeg 옆 ffprobe(없으면 PATH) <c>-show_entries format=duration</c> — 실패는 null.</summary>
+    /// <remarks>🗂 <see cref="MediaProbeCache"/> 통합 프로브 결과의 <c>format.duration</c> — 해상도 프로브와 같은 1회 호출을 공유.</remarks>
     private static async Task<double?> DefaultDurationProbeAsync(string ffmpeg, string video, CancellationToken ct)
-    {
-        var dir = Path.GetDirectoryName(ffmpeg);
-        var name = OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe";
-        var probe = !string.IsNullOrEmpty(dir) && File.Exists(Path.Combine(dir, name)) ? Path.Combine(dir, name) : name;
-        var pr = await ProcessRunner.RunAsync(probe, ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", video], ProcessCategory.LightweightProbe, ct: ct).ConfigureAwait(false);
-        return pr.Ok && double.TryParse(pr.StdOut.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var d) && d > 0 ? d : null;
-    }
+        => (await MediaProbeCache.Shared.GetAsync(ffmpeg, video, ct).ConfigureAwait(false))?.DurationSec;
 
     /// <summary>
     /// 합본 컷 → SRT 자막 컷. 길이는 <see cref="TotalDurationOf"/> 와 같은 규칙(0 이하/NaN 컷 = <see cref="MultiDurationPlanner.ShotSeconds"/>)으로
@@ -1109,6 +1119,51 @@ public sealed partial class FFmpegVideoStitchService
             return false;
         }
         finally { TryDelete(tmp); }   // 🧯 실패/취소 시 부분 .sub.mp4 잔존 방지
+    }
+
+    /// <summary>
+    /// ⚡ 단일 패스 마스터링(기본 ON) — 마스터 필터와 자막 번인을 한 번의 인코딩으로 합친다. false 면 종전 2패스(필터 → 번인).
+    /// </summary>
+    public bool SinglePassMastering { get; init; } = true;
+
+    /// <summary>
+    /// ⚡ 단일 패스 마스터링 인자 — <c>-vf "{마스터 필터},subtitles=…"</c> 1회 인코딩(자막은 마스터 필터 뒤 해상도에 그려짐 · 오디오 <c>-c:a copy</c>).
+    /// 본 렌더는 마스터 필터 패스와 같은 <c>fast · crf 18</c>, ⚡ 프리뷰는 번인 패스와 같은 <c>ultrafast · crf 28</c>.
+    /// </summary>
+    public static string[] BuildMasterBurnArgs(string videoPath, string masterFilter, string srtPath, string? fontPath, string outputPath, bool fastPreview = false)
+    {
+        var args = BuildSubtitleBurnArgs(videoPath, srtPath, fontPath, outputPath, fastPreview);
+        for (var i = 0; i + 1 < args.Length; i++)
+        {
+            if (args[i] == "-vf") args[i + 1] = masterFilter + "," + args[i + 1];
+            else if (args[i] == "-preset" && !fastPreview) args[i + 1] = "fast";
+        }
+        return args;
+    }
+
+    /// <summary>마스터 필터 + 자막 번인 단일 패스 → 합본 자리 교체. 실패·취소 시 임시 파일 정리 · 원본 유지(호출자가 종전 2패스로 폴백).</summary>
+    private async Task<bool> ApplyFilterAndBurnAsync(string videoPath, string masterFilter, string srtPath, CancellationToken ct)
+    {
+        var ffmpeg = SafeResolve();
+        if (ffmpeg is null) return false;
+        var tmp = videoPath + SubtitleTempSuffix;
+        try
+        {
+            string? font;
+            try { font = (SubtitleFontResolver ?? (static () => PromptFlowStudio.Services.Media.FontResolver.FindKoreanFont(bold: false)))(); }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("Stitch.SubtitleFont", ex); font = null; }
+            var ran = await _run(ffmpeg, BuildMasterBurnArgs(Path.GetFullPath(videoPath), masterFilter, Path.GetFullPath(srtPath), font, tmp, FastPreview), ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested || !ran || !File.Exists(tmp) || new FileInfo(tmp).Length == 0) return false;
+            File.Move(tmp, videoPath, overwrite: true);
+            return true;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return false; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Program.Log("Stitch.MasterBurn", ex);
+            return false;
+        }
+        finally { TryDelete(tmp); }   // 🧯 실패/취소 시 부분 임시본 잔존 방지
     }
 
     /// <summary>워터마크 크롭 임시 산출물 접미사.</summary>
@@ -1556,13 +1611,11 @@ public sealed partial class FFmpegVideoStitchService
     private static async Task<RenderFrameSamples?> DefaultSampleFramesAsync(string ffmpeg, string video, CancellationToken ct)
     {
         var inv = System.Globalization.CultureInfo.InvariantCulture;
-        var dir = Path.GetDirectoryName(ffmpeg);
-        var name = OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe";
-        var probe = !string.IsNullOrEmpty(dir) && File.Exists(Path.Combine(dir, name)) ? Path.Combine(dir, name) : name;
-        var pr = await ProcessRunner.RunAsync(probe, ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", video], ProcessCategory.LightweightProbe, ct: ct).ConfigureAwait(false);
+        // 🗂 길이는 통합 프로브 캐시에서(합본 직후 QC 는 같은 파일을 이미 측정한 경우가 대부분 → ffprobe 0회)
+        var info = await MediaProbeCache.Shared.GetAsync(ffmpeg, video, ct).ConfigureAwait(false);
         ct.ThrowIfCancellationRequested();
-        if (!pr.Ok || !double.TryParse(pr.StdOut.Trim(), System.Globalization.NumberStyles.Float, inv, out var dur)) return null;
-        if (dur <= 0) return new RenderFrameSamples(dur, Array.Empty<byte[]?>());
+        if (info is null) return null;
+        if (info.DurationSec is not { } dur) return new RenderFrameSamples(0, Array.Empty<byte[]?>());
         var times = new[] { dur * 0.05, dur * 0.5, Math.Max(0, dur * 0.95 - 0.05) };
         var frames = new byte[]?[times.Length];
         var scale = "scale=" + QcThumbWidth.ToString(inv) + ":" + QcThumbHeight.ToString(inv) + ",format=gray";
@@ -1616,20 +1669,13 @@ public sealed partial class FFmpegVideoStitchService
     }
 
     /// <summary>ffmpeg 옆 ffprobe(없으면 PATH) — 실패/부재는 null(copy 시도 → 실패 시 재인코딩 폴백).</summary>
+    /// <remarks>🗂 <see cref="MediaProbeCache"/> 통합 프로브 — 해상도·길이·스트림 규격을 ffprobe 1회로 얻고 파일 지문으로 캐싱(같은 파일 재질의는 프로세스 0회).</remarks>
     private static async Task<StitchProbe?> DefaultProbeAsync(string ffmpeg, string part, CancellationToken ct)
-    {
-        var dir = Path.GetDirectoryName(ffmpeg);
-        var name = OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe";
-        var probe = !string.IsNullOrEmpty(dir) && File.Exists(Path.Combine(dir, name)) ? Path.Combine(dir, name) : name;
-        var r = await ProcessRunner.RunAsync(probe, ["-v", "error", "-show_entries", "stream=codec_type,width,height,sample_aspect_ratio,r_frame_rate", "-of", "csv=p=0", part], ct: ct).ConfigureAwait(false);
-        return r.Ok ? ParseProbeOutput(r.StdOut) : null;
-    }
+        => (await MediaProbeCache.Shared.GetAsync(ffmpeg, part, ct).ConfigureAwait(false))?.Probe;
 
-    private static async Task<bool> DefaultRunAsync(string exe, IReadOnlyList<string> args, CancellationToken ct)
-    {
-        var r = await ProcessRunner.RunAsync(exe, args, ct: ct).ConfigureAwait(false);
-        return r.Ok && r.ExitCode == 0;
-    }
+    /// <summary>기본 실행기 — ⚡ <see cref="GpuEncodeRunner"/>(NVENC 감지 시 <c>h264_nvenc</c> 치환 → 실패하면 원본 libx264 인자로 재실행 · 꺼져 있으면 그대로 통과).</summary>
+    private static Task<bool> DefaultRunAsync(string exe, IReadOnlyList<string> args, CancellationToken ct)
+        => GpuEncodeRunner.Shared.RunAsync(exe, args, ct);
 
     /// <summary>부분 산출물 제거 — 입력과 같은 파일이면 절대 삭제하지 않음(원본 보호).</summary>
     internal static void TryDeleteOutput(string output, string? input)

@@ -436,14 +436,9 @@ public sealed partial class FFmpegVideoStitchService
         return !planAudio || (string.Equals(spec.AudioCodec, "aac", StringComparison.OrdinalIgnoreCase) && spec.AudioSampleRate == 44100 && spec.AudioChannels == 2);
     }
 
+    /// <remarks>🗂 <see cref="MediaProbeCache"/> 통합 프로브 결과의 스트림 규격 — 해상도·길이 프로브와 같은 1회 호출을 공유.</remarks>
     private static async Task<StitchStreamSpec?> DefaultStreamSpecProbeAsync(string ffmpeg, string video, CancellationToken ct)
-    {
-        var dir = Path.GetDirectoryName(ffmpeg);
-        var name = OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe";
-        var probe = !string.IsNullOrEmpty(dir) && File.Exists(Path.Combine(dir, name)) ? Path.Combine(dir, name) : name;
-        var pr = await ProcessRunner.RunAsync(probe, ["-v", "error", "-show_entries", "stream=codec_type,codec_name,pix_fmt,sample_rate,channels", "-of", "json", video], ProcessCategory.LightweightProbe, ct: ct).ConfigureAwait(false);
-        return pr.Ok ? ParseStreamSpecJson(pr.StdOut) : null;
-    }
+        => (await MediaProbeCache.Shared.GetAsync(ffmpeg, video, ct).ConfigureAwait(false))?.Spec;
 
     /// <summary>
     /// 하이브리드 합본 결과 — <see cref="Result"/> null = 하이브리드 미적용(모션 없음 · 전제 불충족 · 실패) → 호출자가 종전 경로로 진행.

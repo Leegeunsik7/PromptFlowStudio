@@ -102,6 +102,10 @@ public sealed class ComfyUiVideoEngine(EngineConfigService engines) : IVideoGene
                 catch (Exception ex) { Program.Log("ComfyUiVideoEngine.PreFlush", ex); }   // best-effort — 렌더는 계속
             }
             var template = BuildQcTemplate(BuildMotionProfileTemplate(BuildKeepModelTemplate(BuildQualityTemplate(BuildI2vTemplate(rawArgs, imagePath), cfgExe), cfgExe), cfgExe), cfgExe, engines.AutoQcRerenderEnabled);
+            // ⚡ 초경량 터보(8GB VRAM): 768×432 · 8-step · 65프레임 + GPU/고속 후처리 — 스크립트가 --turbo 를 지원할 때만 덧붙인다(구버전 CLI 보호)
+            var turbo = engines.LowVramTurboEnabled;
+            if (turbo)
+                template = LowVramTurboProfile.BuildTemplate(template, cfgExe, true, TurboUsesNvenc(), LowVramTurboProfile.CliSupportsTurbo(LowVramTurboProfile.FindCliScript(template, cfgExe)));
             // 🧠 연속 컷 VRAM 유지: Wan 래퍼면 --keep-model 로 성공 컷 뒤 모델 유지 → 마지막 컷 · 실패 · 취소 때만 /free(Vram 관리자)
             keepModel = HasKeepModelFlag(template);
             if (keepModel) Vram.BeginCut();
@@ -111,6 +115,7 @@ public sealed class ComfyUiVideoEngine(EngineConfigService engines) : IVideoGene
                 ["size"] = string.IsNullOrWhiteSpace(request.Size) ? "1280*720" : request.Size!,
                 ["out"] = outPath,
             };
+            if (turbo) vars["size"] = LowVramTurboProfile.ClampSize(vars["size"]);   // ⚡ 해상도 상한 768×432 — 래퍼가 아닌 CLI 에도 적용(VRAM 스와핑 차단)
             // v15.4.0: 튜너 값은 템플릿이 자리표시자를 쓸 때만 반영({steps} {cfg} {motion} {seed} {negative} {face_sharpen} {interp60}).
             if (request.Tuning is WanTuning t)
             {
@@ -138,6 +143,8 @@ public sealed class ComfyUiVideoEngine(EngineConfigService engines) : IVideoGene
             // ⏱ 렌더 데드라인(Auto-QC 재렌더 최대 2회×5분 + 모델 로드 여유 수용) — 사용자 취소와 구분해 Failed 로 보고
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
             deadline.CancelAfter(LocalRenderTimeout);
+            // 🪶 GPU 추론 구간 동안 앱이 물러난다(우선순위 BelowNormal · 미리보기/WebView2 메모리 해제) — ComfyUI 자동 기동 '뒤'에 진입해 서버가 낮은 우선순위를 물려받지 않게 한다
+            using var lowSpec = ResourceGuard.Enter();
             var runTask = ProcessRunner.RunAsync(exe, args, workingDir: Path.GetDirectoryName(exe), onLine: onLine, ct: deadline.Token);
             await HeartbeatWhileRunningAsync(runTask, progress, sw, HeartbeatInterval, ct).ConfigureAwait(false);
             var r = await runTask.ConfigureAwait(false);
@@ -168,6 +175,15 @@ public sealed class ComfyUiVideoEngine(EngineConfigService engines) : IVideoGene
 
     /// <summary>연속 컷 VRAM 유지 관리자(엔진 싱글턴 수명) — 마지막 컷 · 실패 · 취소 시에만 ComfyUI <c>/free</c>.</summary>
     public ComfyVramKeeper Vram { get; init; } = new();
+
+    /// <summary>🪶 저사양 리소스 가드(테스트 주입점) — 기본 공용 인스턴스(앱 시작에서만 켜짐).</summary>
+    public PromptFlowStudio.Services.LowSpec.LowSpecResourceGuard ResourceGuard { get; init; } = PromptFlowStudio.Services.LowSpec.LowSpecResourceGuard.Shared;
+
+    /// <summary>
+    /// ⚡ 터보 컷 후처리(16→24fps + 768×432 정렬 1패스) 인코더 판정(테스트 주입점) — 기본 false(libx264 veryfast).
+    /// 실측(RTX 5050 · 4초 736×416 컷): libx264 0.16초 대 h264_nvenc 1.03초 — 짧은 컷은 NVENC 세션 초기화가 인코딩보다 길다. NVENC 는 긴 합본·마스터링 패스에서만 이득.
+    /// </summary>
+    public Func<bool> TurboUsesNvenc { get; init; } = static () => false;
 
     /// <summary>ComfyUI 자동 기동 워치독(엔진 싱글턴 수명 · 동시 컷 기동 1회).</summary>
     public ComfyUiLaunchWatchdog Watchdog { get; init; } = new();

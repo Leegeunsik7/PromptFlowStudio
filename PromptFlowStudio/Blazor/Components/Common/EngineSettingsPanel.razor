@@ -47,6 +47,13 @@
         <span class="es-ve-hint">로컬 Wan 2.2 CLI(comfy_wan_cli)에 <code>--quality</code> 로 전달. 균형은 컷당 약 4~6분, 고품질은 약 6~9분(RTX 5050), 초안은 약 2~4분.</span>
     </div>
 
+    @* ⚡ 초경량 터보 모드 — 8GB VRAM 에서 공유 메모리(시스템 RAM) 침범 없이 ComfyUI 단독 실행과 같은 추론 속도 *@
+    <div class="es-videoeng" data-low-vram-turbo-panel="1">
+        <span class="es-ve-lbl">⚡ 저사양 가속</span>
+        <label class="es-lr-chk"><input type="checkbox" data-lr-toggle="@(EngineConfigService.ToggleLowVramTurbo)" checked="@Engines.LowVramTurboEnabled" @onchange="e => OnToggle(EngineConfigService.ToggleLowVramTurbo, e)" /> ⚡ 초경량 터보 모드 (8GB VRAM 최적화)</label>
+        <span class="es-ve-hint">해상도 상한 <code>768×432</code> · <code>8-step</code> · <code>65프레임</code>(약 4초)으로 VRAM 스와핑을 차단하고, 16→24fps 보간·해상도 정렬은 고속 1패스(1초 이내)로 끝냅니다. 합본·마스터링은 NVENC 감지 시 GPU 인코딩. 품질 모드보다 우선 적용 · 렌더 중에는 미리보기 영상이 잠시 멈춥니다.</span>
+    </div>
+
     @* 🎛️ 로컬 Wan 렌더 토글(환경변수 불필요 · engines.json "LocalRender") + ⚡ 3초 사전 진단 *@
     <div class="es-videoeng es-lr" data-local-render-panel="1">
         <span class="es-ve-lbl">🎛️ 로컬 Wan 렌더 옵션</span>

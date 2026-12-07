@@ -1,19 +1,16 @@
-# STATUS (2026-12-07) 📸 포토 스토리 완성도 — 🎬 실제 프레임 썸네일 · 🎙 4트랙 원본 오디오 · 🎨 자동 색감 통일 · 🛡 납품 무결성 게이트 (`master` 병합)
+# STATUS (2026-12-07) ⚡ 저사양(RTX 5050 · 8GB VRAM) 렌더 병목 해소 — NVENC 자동 가속 · 초경량 터보 · 프로브 캐시 · 단일 패스 마스터링
 ## 변경
-- 🎬 `VideoThumbnailExtractor`(신규) + `PhotoStoryThumbnailCache.GetOrCreateAsync`: mp4 카드 등록 시 FFmpeg 로 0.3초 지점 실제 프레임(폭 240 JPEG)을 비동기 추출해 캐시(0.3초보다 짧으면 첫 프레임 · 실패는 캐시 안 함)
-- 🎙 `ClipAudioAnalyzer`(신규 · `volumedetect`): 영상 카드의 오디오 유무·유효 음량(평균 ≥ −50dB ∧ 최대 ≥ −35dB) 사전 판별 → 무음(Wan 기본 출력)은 무시, 유음 컷만 `FFmpegVideoStitchService.CutSourceAudio` 베드(컷 길이 트림 · 페이드 · 타임라인 지연 WAV)로 [원본/나레이션]·[영상 원본 오디오]·[BGM 덕킹]·[효과음] 마스터 믹스(`loudnorm` −14 LUFS). 컷 클립은 무음 표준 그대로(직통 복사 유지) · 유음 구간은 BGM 덕킹에 합류 · BGM/효과음이 없으면 원본 오디오 단독 마스터
-- 🎨 `SceneColorHarmonizer`(Pure BCL · 신규): 컷별 64×64 RGB → 평균 휘도·대비·RGB 편차·채도 → 기준 톤 = 중앙값 → 60%만 당김 + 안전 상한(감마 0.80~1.25 · 대비 0.92~1.10 · 채도 0.88~1.15 · 색 균형 ±0.10 · 흑백 컷 색 보정 제외) → `eq`·`colorbalance` 를 모션 뒤/색보정 앞에 삽입. 토글 `[🎨 자동 색감 통일]`(기본 ON) · `[🎙 영상 원본 소리 유지]`(기본 ON)
-- 🛡 `PhotoStoryDeliveryGate`(신규 · 과제 4): 본 렌더 종료 시 요청(BGM·자막·아웃트로·효과음·원본 오디오) 대 실제 적용 + 완성 파일 실측(오디오 스트림·길이·해상도) 대조 → 누락이면 성공이어도 경고색 + `⚠ 납품 전 확인 필요` 배지. 취소/실패로 최종 파일명에 남던 반제품(무음·무자막)은 삭제(이번 실행 이후에 쓰인 파일만)
-- 🧪 `RenderQueueResilienceTests` · `StoryboardRenderPipelineE2eTests` → `[Collection("SerialWallClock")]` 격리
-- 🔀 `feat/photo-story-nextgen` → `master` `--no-ff` 병합(충돌 없음) · Release exe 재빌드 → `Start_PromptFlowStudio.bat` 즉시 실행
+- ⚡ `GpuEncodeRunner`(신규): 합본·마스터링·프리뷰·포토 스토리의 `libx264` 인자를 실행 직전 `h264_nvenc -preset p4 -rc vbr -cq 20 -b:v 0` 로 치환(프리뷰 `ultrafast` → `p1` · CQ 유지) → 실패하면 같은 작업을 원본 libx264 인자로 재실행, 연속 2회면 세션 CPU 고정. 감지는 기존 `HardwareAccelDetector`(`-encoders` + 1프레임 실검증)를 앱 시작 때 1회 캐싱. 인자 빌더는 무변경 · 동시 NVENC 4개 초과분은 CPU
+- ⚡ 초경량 터보(`LowVramTurboProfile` · `EngineConfigService.LowVramTurboEnabled` · 엔진 설정 패널 토글 · 기본 OFF): 출력 상한 `768×432` · `8-step` · `65프레임`. `comfy_wan_cli.py --turbo`(레포 밖 `D:\Project\PromptFlowStudioTools` · 백업 `.bak-20261207-preturbo`)가 추론 `736×416`(32px 격자) → 보간+정렬+타임스케일 24000 을 1패스로 처리. 스크립트가 `--turbo` 를 지원할 때만 플래그 부착
+- 🪶 `LowSpecResourceGuard`(신규): 로컬 GPU 추론 구간 동안 앱 우선순위 `BelowNormal` · 관리 힙 압축 회수 · 미리보기 `<video>` 정지(`promptflow.renderLite`) · WebView2 `MemoryUsageTargetLevel=Low` → 종료 시 복원. CLI 가 띄우는 ComfyUI 서버는 `NORMAL_PRIORITY_CLASS` 고정
+- 🗂 `MediaProbeCache`(신규): 파일별 ffprobe 3종(해상도 · 길이 · 스트림 규격)을 1회 호출로 통합 + 파일 지문(경로·크기·수정 시각) 캐싱. `FFmpegVideoStitchService` 기본 프로버 3개와 QC 길이 측정이 공유
+- 🚀 자율 최적화 — 단일 패스 마스터링(`SinglePassMastering` 기본 ON): 마스터 필터와 자막 번인이 함께 걸리면 `-vf "필터,subtitles=…"` 1회 인코딩(종전 2회 연속 전체 재인코딩). 실패 시 종전 2패스 폴백
 ## 검증
-- Release `-warnaserror` 0W/0E(병합 후 master 재빌드 포함) · 전체 xUnit **2320/2320 PASS · 병렬 모드 1회**(10 m 36 s · `PFS_FFMPEG` 실 ffmpeg 9.0.2) — 신규 37건(`PhotoStoryMasteryTests` 33 · `PhotoStoryMasteryRealFfmpegTests` 4)
-- 실 ffmpeg 실측: 유음 컷 −16.2dB / 스틸·무음 영상 컷 −91dB · 880Hz 원본 오디오 +32dB(유음 구간 대 스틸) · BGM 덕킹 −8.0dB · 통합 −14.0 LUFS / 색감 통일 휘도 편차 0.327 → 0.165 · R−B 편차 0.228 → 0.111
-## 과제 4 선정 근거
-- 합본은 '부분 구제' 설계라 BGM 믹싱·자막 번인·아웃트로가 실패해도 `Ok=true` + 초록 문구 끝의 "…생략" 한 구절로만 알렸고, 마스터링 중 취소 시 무음·무자막 반제품이 `…_full.mp4` 로 남았다 → 기업 홍보영상을 그대로 납품하는 사고 경로. 영상은 지우지 않고(부분 구제 보존) 판정·표시만 추가
-## 설계 메모 / 편차
-- `colorbalance` 중간 톤(`rm/gm/bm`)만으로는 평균 색조가 움직이지 않음을 실측으로 확인 → 암부·중간·명부 3영역 균일 적용(`docs/lessons_learned.md` §12)
-- 전체 스위트는 병합 전 feat 브랜치에서 1회 실행(병합 후 master 트리는 feat 과 동일 · diff 0) — 2회 연속 실행은 하지 않음
-## 미검증 / 참고
-- 포토 스토리 UI 육안 확인(새 토글 2개 · 납품 배지 · 영상 썸네일) · MAUI 빌드 미실행(신규 Services 파일은 와일드카드 링크 대상) · `git push` 미실행
-- 유효 음량 임계(−50/−35dB)·색감 강도(60%)는 합성 소스 기준 — 실제 촬영 소재로 조정 여지
+- Release `-warnaserror` 0W/0E · 전체 xUnit **2351/2351 PASS**(병렬 모드 · 13분 · `PFS_FFMPEG` 실 ffmpeg) — 신규 31건(`LowSpecTurboNvencProbeCacheTests` 27 · `LowSpecNvencRealFfmpegTests` 3 · 토글 영속 1). 1차 실행은 2건 실패(아래) 후 수정·재실행
+- 실측(RTX 5050): 60초 720p→1080p 마스터 패스 libx264 75.0초 → NVENC 6.5초(노이즈 합성 소스 = x264 최악 조건) / 30초 필터+번인 libx264 2패스 7.4초 → 단일 패스 4.0초 → NVENC 단일 패스 2.4초 / ffprobe 1회 62ms · 캐시 적중 0.15ms / NVENC+libx264 세그먼트 혼합 concat copy 디코딩 오류 0 / 폭 8192 입력은 NVENC 거부 → libx264 구제
+## 편차 / 미검증
+- 터보 컷 후처리는 `--encoder cpu` 기본: 4초 컷은 libx264 0.16초 대 NVENC 1.03초(세션 초기화)로 CPU 가 빠름. 짧은 세그먼트(2초 640×360)도 NVENC 460ms 대 libx264 104ms — NVENC 이득은 긴 합본·마스터링 패스
+- "CPU 부하 80% 감축"은 측정하지 않음(벽시계만 실측). 터보 추론 시간은 미실측 — 연산량(픽셀×프레임×스텝)이 균형 품질의 49% 라는 계산값뿐
+- `ComfyUiVideoEngine.cs` 에는 ffprobe 호출이 원래 없었음(중복 프로브는 합본 서비스에만 존재)
+- `StoryboardStitchService_ExtrasPath_CropRunsBeforeSubtitleBurn` 은 '크롭 호출 뒤 번인 호출' 단언을 '한 체인 안에서 크롭 → 자막' 단언으로 갱신. 1차 실행의 다른 1건(`Lossless1080pBitstream_And_LiveChatGateway_Check` · 벽시계 예산)은 단독·재실행 통과
+- 앱 UI 육안 확인(토글 · 렌더 중 미리보기 정지) · 실제 ComfyUI 터보 렌더 · MAUI 빌드 · `git push` 미실행. HUD 카드 미추가
