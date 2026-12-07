@@ -66,7 +66,8 @@ public sealed class GpuEncodeRunner
     public static bool ShouldUseNvenc(double? outputSeconds) => outputSeconds is not { } s || s >= ShortClipThresholdSec;
 
     /// <summary>
-    /// 인자에 적힌 출력 길이(초) — 마지막 <c>-i</c> 뒤의 <c>-t</c>(출력 제한)가 우선, 없으면 입력 쪽 <c>-t</c>(<c>-loop 1 -t N -i 사진</c>) 중 최댓값. 없거나 해석 불가는 null.
+    /// 인자에 적힌 출력 길이(초) — 마지막 <c>-i</c> 뒤의 <c>-t</c>(출력 제한)가 우선, 없으면 비디오/이미지 입력 쪽 <c>-t</c>(<c>-loop 1 -t N -i 사진</c>) 중 최댓값
+    /// (오디오 전용 입력에 걸린 <c>-t</c> 는 제외). 없거나 해석 불가는 null.
     /// </summary>
     public static double? ExplicitOutputSeconds(IReadOnlyList<string> args)
     {
@@ -82,11 +83,32 @@ public sealed class GpuEncodeRunner
             if (i > lastInput && a is "-r" or "-r:v") { _ = double.TryParse(args[i + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out rate); continue; }
             if (a is not "-t" || !TryParseSeconds(args[i + 1], out var s)) continue;
             if (i > lastInput) output = s;
+            else if (IsAudioOnlyInput(NextInputAfter(args, i))) continue;   // 🎵 BGM/나레이션 입력 제한(-t 120 -i bgm.mp3)은 영상 길이가 아니다
             else if (input is not { } cur || s > cur) input = s;
         }
         // 포토 스토리 조각: `-frames:v N … -r 24` — 프레임 수 ÷ 출력 fps
         if (output is null && frames > 0 && rate > 0) output = frames / rate;
         return output ?? input;
+    }
+
+    /// <summary>
+    /// 오디오 전용 입력(BGM · 나레이션 · 효과음)인지 — 확장자 <c>.mp3/.wav/.m4a/.aac/.ogg/.flac</c>. 이런 입력의 길이는 출력 영상 길이 판정에서 뺀다
+    /// (3초 컷 + 2분 BGM 을 123초로 세어 단편 작업이 NVENC 로 빠지던 오차 교정).
+    /// </summary>
+    public static bool IsAudioOnlyInput(string? path)
+    {
+        if (string.IsNullOrEmpty(path)) return false;
+        var ext = System.IO.Path.GetExtension(path.AsSpan());
+        return ext.Equals(".mp3", StringComparison.OrdinalIgnoreCase) || ext.Equals(".wav", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".m4a", StringComparison.OrdinalIgnoreCase) || ext.Equals(".aac", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".ogg", StringComparison.OrdinalIgnoreCase) || ext.Equals(".flac", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary><paramref name="from"/> 뒤에 처음 나오는 <c>-i</c> 의 입력 경로(입력 옵션이 적용되는 대상). 없으면 null.</summary>
+    private static string? NextInputAfter(IReadOnlyList<string> args, int from)
+    {
+        for (var i = from + 1; i + 1 < args.Count; i++) if (args[i] is "-i") return args[i + 1];
+        return null;
     }
 
     private static bool TryParseSeconds(string text, out double seconds)
@@ -98,7 +120,8 @@ public sealed class GpuEncodeRunner
     }
 
     /// <summary>
-    /// 이 작업의 출력 길이 추정 — ① 인자의 <c>-t</c> ② 없으면 <c>-i</c> 입력들의 실측 길이 합(이어 붙이는 합본 기준). 입력 하나라도 길이를 모르면(concat 목록 · lavfi · 프로브 실패) null.
+    /// 이 작업의 출력 길이 추정 — ① 인자의 명시적 <c>-t</c>(최우선) ② 없으면 비디오/이미지 <c>-i</c> 입력들의 실측 길이 합(이어 붙이는 합본 기준).
+    /// 오디오 전용 입력(<see cref="IsAudioOnlyInput"/> — BGM · 나레이션)은 프로브도 합산도 하지 않는다. 비디오/이미지 입력 하나라도 길이를 모르면(concat 목록 · lavfi · 프로브 실패) null.
     /// </summary>
     private async Task<double?> EstimateOutputSecondsAsync(string ffmpegExe, IReadOnlyList<string> args, CancellationToken ct)
     {
@@ -108,7 +131,7 @@ public sealed class GpuEncodeRunner
         var inputs = 0;
         for (var i = 0; i + 1 < args.Count; i++)
         {
-            if (args[i] is not "-i") continue;
+            if (args[i] is not "-i" || IsAudioOnlyInput(args[i + 1])) continue;   // 🎵 오디오 전용 입력은 영상 길이가 아니다
             if (await _durationProbe(ffmpegExe, args[i + 1], ct).ConfigureAwait(false) is not { } d || d <= 0) return null;
             total += d;
             inputs++;

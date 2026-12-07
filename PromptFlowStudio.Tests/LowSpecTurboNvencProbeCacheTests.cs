@@ -688,6 +688,57 @@ public sealed class LowSpecTurboNvencProbeCacheTests : IDisposable
         Assert.Equal(5, calls.Count);   // 작업당 정확히 1회 실행
     }
 
+    [Fact]
+    public async Task Routing_AudioOnlyInputsAreIgnored_ExplicitOutputT_WinsOverInputLengths()
+    {
+        foreach (var ext in new[] { ".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac", ".MP3" }) Assert.True(GpuEncodeRunner.IsAudioOnlyInput("bgm" + ext), ext);
+        foreach (var name in new[] { "cut.mp4", "p.jpg", "clip.ts", "list.txt", "noext", "" }) Assert.False(GpuEncodeRunner.IsAudioOnlyInput(name), name);
+        Assert.False(GpuEncodeRunner.IsAudioOnlyInput(null));
+
+        // 오디오 입력에 걸린 -t(BGM 120초 제한)는 영상 길이가 아니다 · 사진 루프 -t 는 그대로 읽힌다
+        Assert.Null(GpuEncodeRunner.ExplicitOutputSeconds(EncodeArgs("-i", "cut.mp4", "-t", "120", "-i", "bgm.mp3")));
+        Assert.Equal(3.0, GpuEncodeRunner.ExplicitOutputSeconds(EncodeArgs("-loop", "1", "-t", "3", "-i", "p.jpg", "-t", "120", "-i", "bgm.mp3")));
+        Assert.Equal(4.0, GpuEncodeRunner.ExplicitOutputSeconds(EncodeArgs("-i", "cut.mp4", "-t", "120", "-i", "bgm.mp3", "-t", "4")));   // 출력 -t 최우선
+
+        var calls = new List<string[]>();
+        var durations = new Dictionary<string, double?> { ["cut.mp4"] = 3, ["full.mp4"] = 64, ["bgm.mp3"] = 120, ["narr.wav"] = 120, ["p.jpg"] = 3 };
+        var probed = new List<string>();
+        var runner = new GpuEncodeRunner(Detector(NvencListing), (_, args, _) => { calls.Add(args.ToArray()); return Task.FromResult(true); }, enabled: true,
+            (_, input, _) => { probed.Add(input); return Task.FromResult(durations[input]); });
+
+        // ① 3초 영상 + 2분 BGM(종전: 합 123초 → NVENC 오판) → 비디오 길이 3초 기준 CPU, BGM 은 프로브조차 하지 않는다
+        Assert.True(await runner.RunAsync("ffmpeg", EncodeArgs("-i", "cut.mp4", "-i", "bgm.mp3", "-shortest"), CancellationToken.None));
+        Assert.Contains("libx264", calls[^1]);
+        Assert.DoesNotContain("h264_nvenc", calls[^1]);
+        Assert.Equal(new[] { "cut.mp4" }, probed);
+        // ② 오디오가 먼저 와도(입력 순서 무관) 같다 · 오디오 2개
+        Assert.True(await runner.RunAsync("ffmpeg", EncodeArgs("-i", "narr.wav", "-i", "bgm.mp3", "-i", "cut.mp4"), CancellationToken.None));
+        Assert.DoesNotContain("h264_nvenc", calls[^1]);
+        // ③ BGM 입력에 -t 120 이 걸려 있어도 3초 컷은 CPU
+        Assert.True(await runner.RunAsync("ffmpeg", EncodeArgs("-i", "cut.mp4", "-t", "120", "-i", "bgm.mp3"), CancellationToken.None));
+        Assert.DoesNotContain("h264_nvenc", calls[^1]);
+        Assert.Equal(3, runner.ShortClipCpuRuns);
+        Assert.DoesNotContain("bgm.mp3", probed);
+        Assert.DoesNotContain("narr.wav", probed);
+
+        // ④ 명시적 출력 -t 최우선 — 64초 원본이라도 `-t 3` 이면 CPU(프로브 0회), 3초 컷이라도 `-t 30`(루프 등) 이면 NVENC
+        var before = probed.Count;
+        Assert.True(await runner.RunAsync("ffmpeg", EncodeArgs("-i", "full.mp4", "-i", "bgm.mp3", "-t", "3"), CancellationToken.None));
+        Assert.DoesNotContain("h264_nvenc", calls[^1]);
+        Assert.True(await runner.RunAsync("ffmpeg", EncodeArgs("-stream_loop", "-1", "-i", "cut.mp4", "-i", "bgm.mp3", "-t", "30"), CancellationToken.None));
+        Assert.Contains("h264_nvenc", calls[^1]);
+        Assert.Equal(before, probed.Count);
+
+        // ⑤ 64초 합본 + BGM 마스터링은 그대로 NVENC · 비디오/이미지 입력이 하나도 없으면 길이 불명 = 종전대로 NVENC
+        Assert.True(await runner.RunAsync("ffmpeg", EncodeArgs("-i", "full.mp4", "-i", "bgm.mp3"), CancellationToken.None));
+        Assert.Contains("h264_nvenc", calls[^1]);
+        Assert.True(await runner.RunAsync("ffmpeg", EncodeArgs("-i", "bgm.mp3"), CancellationToken.None));
+        Assert.Contains("h264_nvenc", calls[^1]);
+        Assert.Equal(4, runner.ShortClipCpuRuns);
+        Assert.Equal(3, runner.GpuRuns);
+        Assert.Equal(7, calls.Count);
+    }
+
     // ───────────── 🔬 터보(736×416) → 1080p 업스케일 선예도 ─────────────
 
     [Fact]
@@ -739,6 +790,45 @@ public sealed class LowSpecTurboNvencProbeCacheTests : IDisposable
         var vf2 = ValueAfter(calls2.Last(IsVideoEncode), "-vf");
         Assert.Contains("cas=strength=0.35", vf2, StringComparison.Ordinal);
         Assert.DoesNotContain("cas=strength=0.48", vf2, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task TurboSharpen_PhotoStoryStillSequence_Keeps035_EvenWhenLowResAndUpscaled()
+    {
+        var up = StoryboardStitchService.UpscaleFilter;
+        // 순수 체인: 스틸 시퀀스는 터보 판정·업스케일 여부와 무관하게 항상 cas 0.35
+        Assert.Equal(up + "," + FFmpegVideoStitchService.AdaptiveQualityChain, FFmpegVideoStitchService.BuildMasteringVideoFilter(up, turboSource: true, stillSequence: true));
+        Assert.Equal(up + "," + FFmpegVideoStitchService.TurboQualityChain, FFmpegVideoStitchService.BuildMasteringVideoFilter(up, turboSource: true, stillSequence: false));   // AI 비디오 터보 컷만 0.48
+        Assert.Equal(FFmpegVideoStitchService.BuildMasteringVideoFilter(up, turboSource: true), FFmpegVideoStitchService.BuildMasteringVideoFilter(up, turboSource: true, stillSequence: false));
+
+        // 포토 스토리 스틸 클립 마감 체인(색보정 유/무 · 본 렌더 프로파일)에는 0.48 이 절대 실리지 않는다
+        foreach (var grade in new[] { true, false })
+        {
+            var finish = PhotoStoryComposer.BuildFinishChain(grade);
+            Assert.EndsWith("cas=strength=0.35", finish, StringComparison.Ordinal);
+            Assert.DoesNotContain("cas=strength=0.48", finish, StringComparison.Ordinal);
+            Assert.DoesNotContain("cas=strength=0.48", PhotoStoryComposer.BuildFinishChain(grade, PhotoStoryRenderProfile.Master) ?? "", StringComparison.Ordinal);
+        }
+        var still = PhotoStoryComposer.BuildStillClipArgs(Path.Combine(_dir, "low.jpg"), MotionFilterCompiler.ZoomInKey, 3, 1920, 1080, cinematicGrade: true, Path.Combine(_dir, "low.ts"));
+        Assert.DoesNotContain(still!, a => a.Contains("cas=strength=0.48", StringComparison.Ordinal));
+
+        // 합본 마스터링: 스틸 시퀀스 합본이 터보 해상도(768×432)로 프로브돼도 1080p 업스케일에 0.35 유지(2패스 · 단일 패스 번인 모두)
+        foreach (var burn in new[] { false, true })
+        {
+            var (svc, calls, cuts) = MasteringRig(singlePass: true, probeW: 768, probeH: 432);
+            svc.StillSequenceSource = true;
+            var r = await svc.StitchCutsAsync(cuts, Path.Combine(_dir, "still_" + (burn ? "burn" : "plain") + "_full.mp4"), null, null, null, burnSubtitles: burn, up, null);
+            Assert.True(r.Ok, r.Message);
+            var vf = ValueAfter(calls.Last(IsVideoEncode), "-vf");
+            Assert.Contains(up + ",gradfun=strength=1.2:radius=8,cas=strength=0.35", vf, StringComparison.Ordinal);
+            Assert.DoesNotContain("cas=strength=0.48", vf, StringComparison.Ordinal);
+        }
+        Assert.False(MasteringRig(singlePass: true).Svc.StillSequenceSource);   // 기본값 = AI 비디오 컷 합본(터보 판정 유지)
+
+        // 결선: 포토 스토리 합성기가 합본 서비스에 스틸 시퀀스임을 알린다
+        var composer = File.ReadAllText(Path.Combine(RepoRoot(), "PromptFlowStudio", "Services", "Render", "PhotoStoryComposer.cs"));
+        Assert.Contains("stitcher.StillSequenceSource = true;", composer, StringComparison.Ordinal);
+        Assert.Contains("turboSource: false, stillSequence: true", composer, StringComparison.Ordinal);
     }
 
     // ───────────── ⚡ 사전 진단: 외부 comfy_wan_cli.py 터보 호환성 ─────────────

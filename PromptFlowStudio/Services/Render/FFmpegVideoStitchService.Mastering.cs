@@ -191,7 +191,21 @@ public sealed partial class FFmpegVideoStitchService
     /// <see cref="TurboQualityChain"/>(cas 0.48), 그 외는 종전 <see cref="AdaptiveQualityChain"/>(cas 0.35) 그대로.
     /// </summary>
     public static string BuildMasteringVideoFilter(string? baseFilter, bool turboSource)
+        => BuildMasteringVideoFilter(baseFilter, turboSource, stillSequence: false);
+
+    /// <summary>
+    /// 🖼 이 합본의 컷이 포토 스토리 스틸 시퀀스(사진 → 모션 클립)인지 — true 면 합본 해상도가 터보 범위(≤768×432)여도 터보 컷으로 보지 않는다.
+    /// 저해상도 사진이 섞인 스틸 시퀀스에 강화 선명화(<see cref="TurboSharpenFilter"/> 0.48)가 걸려 윤곽이 과하게 서는 것을 막는다. 기본 false(AI 비디오 컷 합본).
+    /// </summary>
+    public bool StillSequenceSource { get; set; }
+
+    /// <summary>
+    /// 🎬 마스터 비디오 필터 체인(소스 종류 인지) — <see cref="TurboQualityChain"/>(cas 0.48)은 <b>AI 비디오 터보 컷</b>(<paramref name="turboSource"/>)의 1080p 업스케일 경로에서만.
+    /// <paramref name="stillSequence"/>(포토 스토리 스틸 시퀀스)는 해상도·업스케일과 무관하게 항상 기본 <see cref="AdaptiveQualityChain"/>(cas 0.35).
+    /// </summary>
+    public static string BuildMasteringVideoFilter(string? baseFilter, bool turboSource, bool stillSequence)
     {
+        if (stillSequence) turboSource = false;   // 🖼 스틸 시퀀스는 터보 선예도 대상이 아니다
         if (string.IsNullOrWhiteSpace(baseFilter)) return AdaptiveQualityChain;
         if (baseFilter.Contains(DebandFilter, StringComparison.Ordinal)) return baseFilter;   // 이미 결합됨(중복 방지)
         var upscale = baseFilter.Contains(StoryboardStitchService.UpscaleFilter, StringComparison.Ordinal);

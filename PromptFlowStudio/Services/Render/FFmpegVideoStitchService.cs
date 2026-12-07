@@ -1186,6 +1186,7 @@ public sealed partial class FFmpegVideoStitchService
     /// </summary>
     private async Task<bool> IsTurboUpscaleAsync(string videoPath, string? videoFilter, CancellationToken ct)
     {
+        if (StillSequenceSource) return false;   // 🖼 포토 스토리 스틸 시퀀스 — 저해상도 사진이 섞여도 기본 cas 0.35 유지(프로브도 생략)
         if (videoFilter is null || !videoFilter.Contains(StoryboardStitchService.UpscaleFilter, StringComparison.Ordinal)) return false;
         var ffmpeg = SafeResolve();
         if (ffmpeg is null) return false;

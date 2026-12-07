@@ -409,7 +409,7 @@ public static class PhotoStoryComposer
 
     /// <summary>클립 마감 체인 — [색보정(S-커브 · 비네팅)] → 밴딩 제거 → 적응형 선명화.</summary>
     public static string BuildFinishChain(bool cinematicGrade)
-        => FFmpegVideoStitchService.BuildMasteringVideoFilter(cinematicGrade ? StoryboardStitchService.GradingFilter : null);
+        => FFmpegVideoStitchService.BuildMasteringVideoFilter(cinematicGrade ? StoryboardStitchService.GradingFilter : null, turboSource: false, stillSequence: true);   // 🖼 스틸은 항상 cas 0.35
 
     /// <summary>
     /// 프로파일별 마감 체인 — ⚡ 프리뷰는 밴딩 제거·적응형 선명화(480p 에서는 보이지 않는 비용)를 빼고 색보정만(색감은 본 렌더와 같게 확인). 없으면 null.
@@ -923,6 +923,7 @@ public sealed class PhotoStoryService
             var sfx = transitionSfx is null ? null : transitionSfx with { OnlyCutIndices = PhotoStoryComposer.WhipCutIndices(cards) };
             var stitcher = _stitcherFactory(BuildBrandOutro(project));
             stitcher.FastPreview = profile.FastPreview;   // ⚡ 프리뷰 = 1패스 loudnorm · ultrafast 세그먼트/자막 번인
+            stitcher.StillSequenceSource = true;          // 🖼 스틸 시퀀스 — 터보 선예도(cas 0.48) 대상 아님(기본 0.35 유지)
             if (clipAudio.Count > 0) stitcher.CutSourceAudio = clipAudio;   // 🎙 소리가 있는 영상 컷만 원본 오디오 베드로(4트랙 마스터)
             if (profile.FastPreview)
             {
