@@ -792,13 +792,13 @@ public sealed partial class FFmpegVideoStitchService
             srtWritten = true;
             if (srt is not null)
             {
-                singlePass = cropped = burned = await ApplyFilterAndBurnAsync(r.OutputPath, BuildMasteringVideoFilter(videoFilter), srt, ct).ConfigureAwait(false);
+                singlePass = cropped = burned = await ApplyFilterAndBurnAsync(r.OutputPath, BuildMasteringVideoFilter(videoFilter, await IsTurboUpscaleAsync(r.OutputPath, videoFilter, ct).ConfigureAwait(false)), srt, ct).ConfigureAwait(false);
                 if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
             }
         }
         if (wantFilter && !cropped && !r.IsVirtual && r.OutputPath is not null)
         {
-            cropped = await ApplyVideoFilterAsync(r.OutputPath, BuildMasteringVideoFilter(videoFilter), ct).ConfigureAwait(false);   // 🌈 gradfun 밴딩 제거 + 🔬 cas 적응형 선명화 결합
+            cropped = await ApplyVideoFilterAsync(r.OutputPath, BuildMasteringVideoFilter(videoFilter, await IsTurboUpscaleAsync(r.OutputPath, videoFilter, ct).ConfigureAwait(false)), ct).ConfigureAwait(false);   // 🌈 gradfun 밴딩 제거 + 🔬 cas 적응형 선명화 결합
             if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
         }
 
@@ -1180,6 +1180,18 @@ public sealed partial class FFmpegVideoStitchService
         "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
         "-c:a", "copy", "-movflags", "+faststart", outputPath,
     ];
+
+    /// <summary>
+    /// ⚡ 터보 컷 합본(≤768×432)을 1080p 로 올리는 마스터링인지 — 업스케일 필터가 걸렸을 때만 합본 해상도를 프로브한다(캐시 공유 · 실패/불명 = false → 일반 선명화).
+    /// </summary>
+    private async Task<bool> IsTurboUpscaleAsync(string videoPath, string? videoFilter, CancellationToken ct)
+    {
+        if (videoFilter is null || !videoFilter.Contains(StoryboardStitchService.UpscaleFilter, StringComparison.Ordinal)) return false;
+        var ffmpeg = SafeResolve();
+        if (ffmpeg is null) return false;
+        var p = await SafeProbeAsync(ffmpeg, videoPath, ct).ConfigureAwait(false);
+        return p is not null && IsTurboSource(p.Width, p.Height);
+    }
 
     private async Task<bool> ApplyVideoFilterAsync(string videoPath, string videoFilter, CancellationToken ct)
     {

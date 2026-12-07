@@ -21,6 +21,9 @@ public sealed record DiagItem(string Name, DiagLevel Level, string Detail);
 public sealed record LocalEngineDiagReport(DiagItem Comfy, DiagItem Gpu, DiagItem Cli, TimeSpan Elapsed)
 {
     public bool AllOk => Comfy.Level == DiagLevel.Ok && Gpu.Level == DiagLevel.Ok && Cli.Level == DiagLevel.Ok;
+
+    /// <summary>④ 외부 <c>comfy_wan_cli.py</c> 터보 모드(<c>--turbo</c> · <c>--encoder</c> · 768×432/8-step/65f) 호환성 — 보조 항목(<see cref="AllOk"/> 에는 넣지 않는다 · 미지원이면 앱이 일반 모드로 렌더).</summary>
+    public DiagItem? Turbo { get; init; }
 }
 
 /// <summary>
@@ -63,7 +66,41 @@ public sealed class LocalEngineDiagnostics
         var gpu = Guard("GPU", CheckGpuAsync(cts.Token), cts.Token);
         var cli = Guard("comfy_wan_cli", CheckCliAsync(cts.Token), cts.Token);
         await Task.WhenAll(comfy, gpu, cli).ConfigureAwait(false);
-        return new LocalEngineDiagReport(comfy.Result, ReconcileGpu(gpu.Result, comfy.Result, _lastGpuFreeMb), cli.Result, sw.Elapsed);
+        var turbo = CheckTurboCompat(ResolveCli().Script, _engines?.LowVramTurboEnabled ?? false);
+        return new LocalEngineDiagReport(comfy.Result, ReconcileGpu(gpu.Result, comfy.Result, _lastGpuFreeMb), cli.Result, sw.Elapsed) { Turbo = turbo };
+    }
+
+    /// <summary>스크립트 본문에 있어야 하는 터보 계약 — 앱 프로파일(<see cref="LowVramTurboProfile"/>)과 같은 값이어야 한다(표시 이름 · 본문 표식).</summary>
+    private static readonly (string Label, string Marker)[] s_turboContract =
+    [
+        ("--encoder", "\"" + LowVramTurboProfile.EncoderFlag + "\""),
+        ("해상도 768×432", "TURBO_MAX_W, TURBO_MAX_H = " + LowVramTurboProfile.MaxWidth.ToString(CultureInfo.InvariantCulture) + ", " + LowVramTurboProfile.MaxHeight.ToString(CultureInfo.InvariantCulture)),
+        ("8-step", "TURBO_STEPS = " + LowVramTurboProfile.Steps.ToString(CultureInfo.InvariantCulture)),
+        ("65프레임", "TURBO_MAX_FRAMES = " + LowVramTurboProfile.Frames.ToString(CultureInfo.InvariantCulture)),
+    ];
+
+    /// <summary>
+    /// ④ 터보 호환성 — 외부 <c>comfy_wan_cli.py</c> 에 <c>--turbo</c> 인자 정의와 터보 상수(<c>--encoder</c> · 768×432 · 8-step · 65프레임)가 앱 프로파일대로 반영돼 있는지 본문을 읽어 확인한다(프로세스 0회).
+    ///   ▸ 스크립트 없음 = Fail · <c>--turbo</c> 없음(구버전) 또는 상수 불일치 = Warn · 전부 일치 = Ok. 읽기 실패는 Warn 으로 격리.
+    /// </summary>
+    public static DiagItem CheckTurboCompat(string? scriptPath, bool turboEnabled)
+    {
+        const string name = "터보 호환";
+        var state = turboEnabled ? "터보 ON" : "터보 OFF";
+        if (string.IsNullOrWhiteSpace(scriptPath) || !File.Exists(scriptPath)) return new DiagItem(name, DiagLevel.Fail, "comfy_wan_cli.py 미발견 — 터보 인자 확인 불가");
+        string src;
+        try { src = File.ReadAllText(scriptPath); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or System.Security.SecurityException)
+        {
+            return new DiagItem(name, DiagLevel.Warn, "스크립트 읽기 실패: " + ex.Message);
+        }
+        if (!src.Contains("\"" + LowVramTurboProfile.TurboFlag + "\"", StringComparison.Ordinal))
+            return new DiagItem(name, DiagLevel.Warn, "--turbo 인자 미반영(구버전 스크립트) — " + state + (turboEnabled ? " 이지만 일반 모드로 렌더됩니다" : ""));
+        string? missing = null;
+        foreach (var (label, marker) in s_turboContract)
+            if (!src.Contains(marker, StringComparison.Ordinal)) missing = missing is null ? label : missing + ", " + label;
+        if (missing is not null) return new DiagItem(name, DiagLevel.Warn, "--turbo 있음 · 앱 프로파일과 불일치: " + missing + " — " + state);
+        return new DiagItem(name, DiagLevel.Ok, "--turbo · --encoder 반영 · 768×432 · 8-step · 65f — " + state);
     }
 
     private int? _lastGpuFreeMb;

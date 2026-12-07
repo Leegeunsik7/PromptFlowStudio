@@ -13,12 +13,19 @@ namespace PromptFlowStudio.Services.Render;
 ///   ▸ 감지: <see cref="HardwareAccelDetector"/> 1회 캐싱(<c>ffmpeg -encoders</c> + 1프레임 실검증). NVENC 가 아니면 원본 인자 그대로 통과.
 ///   ▸ GPU 실패 후 CPU 가 성공하는 일이 <see cref="DemoteAfterFailures"/>회 연속이면 세션 동안 CPU 로 고정(<see cref="HardwareAccelDetector.MarkFailed"/>).
 ///     GPU·CPU 가 함께 실패한 작업(입력 문제)은 인코더 탓으로 세지 않는다.
+///   ▸ ⏱ 스마트 길이 라우팅: <see cref="ShortClipThresholdSec"/>초 미만 개별 컷·포토 스토리 조각은 libx264 그대로(세션 초기화 > 인코딩 시간), 그 이상 합본·마스터링만 NVENC.
 ///   ▸ <see cref="Enabled"/> 기본 false — 앱 시작(<see cref="EnableForApp"/>)에서만 켠다. 테스트·주입 실행기 경로는 영향 0.
 /// </summary>
 public sealed class GpuEncodeRunner
 {
     /// <summary>앱 공용 인스턴스(공용 감지기 + 기본 프로세스 실행기).</summary>
-    public static GpuEncodeRunner Shared { get; } = new(HardwareAccelDetector.Shared, null);
+    public static GpuEncodeRunner Shared { get; } = new(HardwareAccelDetector.Shared, null, enabled: false, ProbeDurationAsync);
+
+    /// <summary>
+    /// ⏱ 스마트 길이 임계치(초) — 이보다 짧은 개별 컷·포토 스토리 조각은 NVENC 세션 초기화 비용이 인코딩 시간보다 커서 libx264 가 더 빠르다(실측 2~4초 컷 104ms 대 460ms).
+    /// 이 값 이상(전체 합본·마스터링 패스 · 실측 6.5초 대 75초)과 길이 불명 작업만 <c>h264_nvenc</c> 로 보낸다.
+    /// </summary>
+    public const double ShortClipThresholdSec = 5.0;
 
     /// <summary>마스터링 기본 NVENC 품질 — <c>-preset p4 -cq 20</c>.</summary>
     public const string NvencEncoder = "h264_nvenc", SoftwareEncoder = "libx264", MasterPreset = "p4", FastPreset = "p1", SlowPreset = "p6";
@@ -33,20 +40,86 @@ public sealed class GpuEncodeRunner
     private readonly HardwareAccelDetector _detector;
     private readonly FfmpegRunner _inner;
     private readonly SemaphoreSlim _sessions = new(MaxConcurrentGpuEncodes, MaxConcurrentGpuEncodes);
+    private readonly Func<string, string, CancellationToken, Task<double?>>? _durationProbe;
     private int _streak;
-    private long _gpuRuns, _fallbacks;
+    private long _gpuRuns, _fallbacks, _shortCpuRuns;
     private volatile bool _enabled;
 
     /// <param name="detector">GPU 인코더 감지기.</param>
     /// <param name="inner">실제 ffmpeg 실행기(null = <see cref="Engines.ProcessRunner"/>).</param>
     /// <param name="enabled">치환 사용 여부(공용 인스턴스는 앱 시작 때 켠다).</param>
-    public GpuEncodeRunner(HardwareAccelDetector detector, FfmpegRunner? inner, bool enabled = false)
+    /// <param name="durationProbe">입력 파일 길이(초) 조회(ffmpeg 경로 · 입력 경로) — null 이면 인자에 적힌 <c>-t</c> 만으로 판단한다(프로세스 0회).</param>
+    public GpuEncodeRunner(HardwareAccelDetector detector, FfmpegRunner? inner, bool enabled = false,
+        Func<string, string, CancellationToken, Task<double?>>? durationProbe = null)
     {
         ArgumentNullException.ThrowIfNull(detector);
         _detector = detector;
         _inner = inner ?? DefaultRunAsync;
         _enabled = enabled;
+        _durationProbe = durationProbe;
     }
+
+    /// <summary>길이 임계치(<see cref="ShortClipThresholdSec"/>) 미만이라 NVENC 를 건너뛰고 libx264 로 바로 돌린 인코딩 수.</summary>
+    public long ShortClipCpuRuns => Interlocked.Read(ref _shortCpuRuns);
+
+    /// <summary>NVENC 로 보낼 길이인지 — 길이 불명(null)은 종전대로 NVENC(긴 합본을 CPU 로 떨어뜨리지 않는다).</summary>
+    public static bool ShouldUseNvenc(double? outputSeconds) => outputSeconds is not { } s || s >= ShortClipThresholdSec;
+
+    /// <summary>
+    /// 인자에 적힌 출력 길이(초) — 마지막 <c>-i</c> 뒤의 <c>-t</c>(출력 제한)가 우선, 없으면 입력 쪽 <c>-t</c>(<c>-loop 1 -t N -i 사진</c>) 중 최댓값. 없거나 해석 불가는 null.
+    /// </summary>
+    public static double? ExplicitOutputSeconds(IReadOnlyList<string> args)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+        var lastInput = -1;
+        for (var i = 0; i + 1 < args.Count; i++) if (args[i] is "-i") lastInput = i;
+        double? input = null, output = null;
+        double frames = 0, rate = 0;
+        for (var i = 0; i + 1 < args.Count; i++)
+        {
+            var a = args[i];
+            if (i > lastInput && a is "-frames:v" or "-vframes") { _ = double.TryParse(args[i + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out frames); continue; }
+            if (i > lastInput && a is "-r" or "-r:v") { _ = double.TryParse(args[i + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out rate); continue; }
+            if (a is not "-t" || !TryParseSeconds(args[i + 1], out var s)) continue;
+            if (i > lastInput) output = s;
+            else if (input is not { } cur || s > cur) input = s;
+        }
+        // 포토 스토리 조각: `-frames:v N … -r 24` — 프레임 수 ÷ 출력 fps
+        if (output is null && frames > 0 && rate > 0) output = frames / rate;
+        return output ?? input;
+    }
+
+    private static bool TryParseSeconds(string text, out double seconds)
+    {
+        if (double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out seconds)) return seconds > 0;
+        if (TimeSpan.TryParse(text, CultureInfo.InvariantCulture, out var ts)) { seconds = ts.TotalSeconds; return seconds > 0; }
+        seconds = 0;
+        return false;
+    }
+
+    /// <summary>
+    /// 이 작업의 출력 길이 추정 — ① 인자의 <c>-t</c> ② 없으면 <c>-i</c> 입력들의 실측 길이 합(이어 붙이는 합본 기준). 입력 하나라도 길이를 모르면(concat 목록 · lavfi · 프로브 실패) null.
+    /// </summary>
+    private async Task<double?> EstimateOutputSecondsAsync(string ffmpegExe, IReadOnlyList<string> args, CancellationToken ct)
+    {
+        if (ExplicitOutputSeconds(args) is { } t) return t;
+        if (_durationProbe is null) return null;
+        double total = 0;
+        var inputs = 0;
+        for (var i = 0; i + 1 < args.Count; i++)
+        {
+            if (args[i] is not "-i") continue;
+            if (await _durationProbe(ffmpegExe, args[i + 1], ct).ConfigureAwait(false) is not { } d || d <= 0) return null;
+            total += d;
+            inputs++;
+            if (total >= ShortClipThresholdSec) return total;   // 이미 임계치 이상 — 나머지 입력은 볼 필요 없다
+        }
+        return inputs == 0 ? null : total;
+    }
+
+    /// <summary>공용 인스턴스의 길이 조회 — 🗂 <see cref="MediaProbeCache"/> 통합 프로브(합본 서비스가 이미 조회한 컷은 프로세스 0회).</summary>
+    private static async Task<double?> ProbeDurationAsync(string ffmpegExe, string input, CancellationToken ct)
+        => (await MediaProbeCache.Shared.GetAsync(ffmpegExe, input, ct).ConfigureAwait(false))?.DurationSec;
 
     /// <summary>NVENC 치환 사용 여부.</summary>
     public bool Enabled { get => _enabled; set => _enabled = value; }
@@ -153,6 +226,12 @@ public sealed class GpuEncodeRunner
         try
         {
             if (await _detector.DetectAsync(ct).ConfigureAwait(false) == GpuEncoderVendor.Nvenc) gpu = RewriteForNvenc(args);
+            // ⏱ 스마트 길이 라우팅 — 5초 미만 단편 컷·조각은 NVENC 세션 초기화가 손해라 CPU 초고속 경로 유지(합본·마스터링만 GPU)
+            if (gpu is not null && !ShouldUseNvenc(await EstimateOutputSecondsAsync(ffmpegExe, args, ct).ConfigureAwait(false)))
+            {
+                gpu = null;
+                Interlocked.Increment(ref _shortCpuRuns);
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException) { Program.Log("GpuEncode.Detect", ex); }
         // NVENC 동시 세션 한도(드라이버별 5~8) 보호 — 자리가 없으면 기다리지 않고 이 작업만 libx264 로 돌린다(병렬 클립 렌더 유지)

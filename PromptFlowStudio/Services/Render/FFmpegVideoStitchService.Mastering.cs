@@ -170,13 +170,34 @@ public sealed partial class FFmpegVideoStitchService
     /// 🎬 마스터 비디오 필터 체인 — <paramref name="baseFilter"/>(1080p 업스케일 · 색보정 · 페이드) 뒤에 <see cref="AdaptiveQualityChain"/> 결합.
     /// 마스터 마감(업스케일/색보정)이 없는 단순 필터(워터마크 크롭만)는 그대로 돌려준다 · null/빈 값 = 적응형 화질 체인 단독.
     /// </summary>
-    public static string BuildMasteringVideoFilter(string? baseFilter)
+    public static string BuildMasteringVideoFilter(string? baseFilter) => BuildMasteringVideoFilter(baseFilter, turboSource: false);
+
+    /// <summary>⚡ 터보 컷(416p 급) → 1080p 업스케일 전용 선명화 — 2.5배 확대로 무뎌진 디테일을 살리도록 일반(<see cref="AdaptiveSharpenFilter"/> 0.35)보다 강하게.</summary>
+    public const string TurboSharpenFilter = "cas=strength=0.48";
+    /// <summary>터보 업스케일 화질 마감 체인 — 밴딩 제거 → 강화 선명화.</summary>
+    public const string TurboQualityChain = DebandFilter + "," + TurboSharpenFilter;
+
+    /// <summary>
+    /// 터보 컷 판정 — 긴 변 ≤ <see cref="Wan.LowVramTurboProfile.MaxWidth"/> · 짧은 변 ≤ <see cref="Wan.LowVramTurboProfile.MaxHeight"/>
+    /// (후처리 정렬본 768×432 · 추론 격자 736×416 · 세로형 포함). 해상도 불명(0)은 false.
+    /// </summary>
+    public static bool IsTurboSource(int width, int height)
+        => width > 0 && height > 0
+        && Math.Max(width, height) <= Wan.LowVramTurboProfile.MaxWidth
+        && Math.Min(width, height) <= Wan.LowVramTurboProfile.MaxHeight;
+
+    /// <summary>
+    /// 🎬 마스터 비디오 필터 체인(터보 인지) — <paramref name="turboSource"/> 이고 1080p 업스케일(<see cref="StoryboardStitchService.UpscaleFilter"/>)이 걸린 경우에만
+    /// <see cref="TurboQualityChain"/>(cas 0.48), 그 외는 종전 <see cref="AdaptiveQualityChain"/>(cas 0.35) 그대로.
+    /// </summary>
+    public static string BuildMasteringVideoFilter(string? baseFilter, bool turboSource)
     {
         if (string.IsNullOrWhiteSpace(baseFilter)) return AdaptiveQualityChain;
         if (baseFilter.Contains(DebandFilter, StringComparison.Ordinal)) return baseFilter;   // 이미 결합됨(중복 방지)
-        var master = baseFilter.Contains(StoryboardStitchService.UpscaleFilter, StringComparison.Ordinal)
-                  || baseFilter.Contains(StoryboardStitchService.GradingFilter, StringComparison.Ordinal);
-        return master ? baseFilter + "," + AdaptiveQualityChain : baseFilter;
+        var upscale = baseFilter.Contains(StoryboardStitchService.UpscaleFilter, StringComparison.Ordinal);
+        var master = upscale || baseFilter.Contains(StoryboardStitchService.GradingFilter, StringComparison.Ordinal);
+        if (!master) return baseFilter;
+        return baseFilter + "," + (turboSource && upscale ? TurboQualityChain : AdaptiveQualityChain);
     }
 
     /// <summary>🎙 대사 핵심 대역(명료도) 중심 주파수(Hz) · Q · 감쇠량(dB) — 자막 활성 구간에 BGM 의 이 대역만 추가로 눌러 대사·자막 전달력을 확보.</summary>

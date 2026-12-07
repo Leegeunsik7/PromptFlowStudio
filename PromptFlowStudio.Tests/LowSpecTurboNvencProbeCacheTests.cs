@@ -544,7 +544,7 @@ public sealed class LowSpecTurboNvencProbeCacheTests : IDisposable
         Assert.Equal(MotionFilterCompiler.PreviewPreset, ValueAfter(preview, "-preset"));
     }
 
-    private (FFmpegVideoStitchService Svc, List<string[]> Calls, StitchCut[] Cuts) MasteringRig(bool singlePass, Func<string[], bool>? fail = null)
+    private (FFmpegVideoStitchService Svc, List<string[]> Calls, StitchCut[] Cuts) MasteringRig(bool singlePass, Func<string[], bool>? fail = null, int probeW = 1280, int probeH = 720)
     {
         var a = Path.Combine(_dir, "c1_" + Guid.NewGuid().ToString("N") + ".mp4");
         var b = Path.Combine(_dir, "c2_" + Guid.NewGuid().ToString("N") + ".mp4");
@@ -557,7 +557,7 @@ public sealed class LowSpecTurboNvencProbeCacheTests : IDisposable
             if (fail is not null && fail(arr)) return Task.FromResult(false);
             File.WriteAllText(arr[^1], "out");
             return Task.FromResult(true);
-        }, static (_, _, _) => Task.FromResult<StitchProbe?>(new StitchProbe(1280, 720, HasAudio: false, Fps: 24)))
+        }, (_, _, _) => Task.FromResult<StitchProbe?>(new StitchProbe(probeW, probeH, HasAudio: false, Fps: 24)))
         {
             SubtitleFontResolver = static () => null,
             SinglePassMastering = singlePass,
@@ -622,5 +622,177 @@ public sealed class LowSpecTurboNvencProbeCacheTests : IDisposable
         Assert.True(onlyBurn.SubtitlesBurned);
         Assert.DoesNotContain("단일 패스", onlyBurn.Message, StringComparison.Ordinal);
         Assert.Single(calls2.Where(IsVideoEncode));
+    }
+
+    // ───────────── ⏱ 5초 기준 CPU / NVENC 스마트 라우팅 ─────────────
+
+    private static string[] EncodeArgs(params string[] head)
+        => [.. head, "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", "out.mp4"];
+
+    [Fact]
+    public void Routing_ExplicitOutputSeconds_ReadsOutputT_LoopedInputT_AndFrameCount()
+    {
+        Assert.Equal(5.0, GpuEncodeRunner.ShortClipThresholdSec);
+        Assert.Equal(3.5, GpuEncodeRunner.ExplicitOutputSeconds(EncodeArgs("-i", "a.mp4", "-t", "3.5")));                 // 출력 제한
+        Assert.Equal(4.0, GpuEncodeRunner.ExplicitOutputSeconds(EncodeArgs("-loop", "1", "-t", "4", "-i", "p.jpg")));      // 사진 루프 입력
+        Assert.Equal(12.0, GpuEncodeRunner.ExplicitOutputSeconds(EncodeArgs("-loop", "1", "-t", "4", "-i", "p.jpg", "-t", "12")));   // 출력 쪽이 우선
+        Assert.Equal(3.0, GpuEncodeRunner.ExplicitOutputSeconds(EncodeArgs("-i", "p.jpg", "-frames:v", "72", "-r", "24")));  // 포토 스토리 조각
+        Assert.Equal(90.0, GpuEncodeRunner.ExplicitOutputSeconds(EncodeArgs("-i", "a.mp4", "-t", "00:01:30")));
+        Assert.Null(GpuEncodeRunner.ExplicitOutputSeconds(EncodeArgs("-i", "a.mp4")));                                    // 길이 표기 없음
+        Assert.Null(GpuEncodeRunner.ExplicitOutputSeconds(EncodeArgs("-i", "a.mp4", "-frames:v", "72")));                 // fps 없이는 환산 불가
+
+        Assert.False(GpuEncodeRunner.ShouldUseNvenc(4.99));
+        Assert.True(GpuEncodeRunner.ShouldUseNvenc(5.0));
+        Assert.True(GpuEncodeRunner.ShouldUseNvenc(null));   // 길이 불명 = 종전대로 NVENC
+
+        // 실제 포토 스토리 3초 조각 인자는 임계치 미만으로 읽힌다
+        var still = PhotoStoryComposer.BuildStillClipArgs(Path.Combine(_dir, "p.jpg"), MotionFilterCompiler.ZoomInKey, 3, 1920, 1080, cinematicGrade: true, Path.Combine(_dir, "p.ts"));
+        var stillSec = GpuEncodeRunner.ExplicitOutputSeconds(still!);
+        Assert.NotNull(stillSec);
+        Assert.InRange(stillSec!.Value, 2.5, 4.5);
+    }
+
+    [Fact]
+    public async Task Routing_ShortClipStaysOnLibx264_LongMasterPassGoesToNvenc()
+    {
+        var calls = new List<string[]>();
+        var durations = new Dictionary<string, double?> { ["cut.mp4"] = 3.2, ["full.mp4"] = 64, ["a.mp4"] = 3, ["b.mp4"] = 3, ["list.txt"] = null };
+        var probed = new List<string>();
+        var runner = new GpuEncodeRunner(Detector(NvencListing), (_, args, _) => { calls.Add(args.ToArray()); return Task.FromResult(true); }, enabled: true,
+            (_, input, _) => { probed.Add(input); return Task.FromResult(durations[input]); });
+
+        // ① 3.2초 개별 컷(실측 길이) → CPU 초고속 경로 그대로
+        Assert.True(await runner.RunAsync("ffmpeg", EncodeArgs("-i", "cut.mp4"), CancellationToken.None));
+        Assert.Contains("libx264", calls[^1]);
+        Assert.DoesNotContain("h264_nvenc", calls[^1]);
+        // ② 3초 포토 스토리 조각(인자에 길이 표기) → 프로브 없이 CPU
+        var before = probed.Count;
+        Assert.True(await runner.RunAsync("ffmpeg", EncodeArgs("-i", "p.jpg", "-frames:v", "72", "-r", "24"), CancellationToken.None));
+        Assert.Contains("libx264", calls[^1]);
+        Assert.Equal(before, probed.Count);
+        Assert.Equal(2, runner.ShortClipCpuRuns);
+        Assert.Equal(0, runner.GpuRuns);
+        Assert.Equal(0, runner.CpuFallbacks);   // 라우팅은 폴백이 아니다(강등 카운트에 영향 0)
+
+        // ③ 64초 전체 합본 마스터링 → h264_nvenc
+        Assert.True(await runner.RunAsync("ffmpeg", EncodeArgs("-i", "full.mp4", "-vf", "scale=1920:1080"), CancellationToken.None));
+        Assert.Contains("h264_nvenc", calls[^1]);
+        // ④ 3초 + 3초 이어 붙이기(합 6초) → NVENC
+        Assert.True(await runner.RunAsync("ffmpeg", EncodeArgs("-i", "a.mp4", "-i", "b.mp4", "-filter_complex", "concat=n=2"), CancellationToken.None));
+        Assert.Contains("h264_nvenc", calls[^1]);
+        // ⑤ 길이를 알 수 없는 입력(concat 목록) → 종전대로 NVENC
+        Assert.True(await runner.RunAsync("ffmpeg", EncodeArgs("-f", "concat", "-i", "list.txt"), CancellationToken.None));
+        Assert.Contains("h264_nvenc", calls[^1]);
+        Assert.Equal(3, runner.GpuRuns);
+        Assert.Equal(2, runner.ShortClipCpuRuns);
+        Assert.Equal(5, calls.Count);   // 작업당 정확히 1회 실행
+    }
+
+    // ───────────── 🔬 터보(736×416) → 1080p 업스케일 선예도 ─────────────
+
+    [Fact]
+    public void TurboSharpen_Cas048_OnlyForTurboSourceUpscaledTo1080p()
+    {
+        Assert.Equal("cas=strength=0.48", FFmpegVideoStitchService.TurboSharpenFilter);
+        Assert.Equal("cas=strength=0.35", FFmpegVideoStitchService.AdaptiveSharpenFilter);   // 일반 모드는 그대로
+
+        var up = "crop=iw/1.05:ih/1.05," + StoryboardStitchService.UpscaleFilter;
+        Assert.Equal(up + ",gradfun=strength=1.2:radius=8,cas=strength=0.48", FFmpegVideoStitchService.BuildMasteringVideoFilter(up, turboSource: true));
+        Assert.Equal(up + ",gradfun=strength=1.2:radius=8,cas=strength=0.35", FFmpegVideoStitchService.BuildMasteringVideoFilter(up, turboSource: false));
+        Assert.Equal(FFmpegVideoStitchService.BuildMasteringVideoFilter(up, turboSource: false), FFmpegVideoStitchService.BuildMasteringVideoFilter(up));
+        // 업스케일이 없는 마감(색보정만)·단순 크롭·빈 필터는 터보 컷이어도 종전 그대로
+        Assert.EndsWith(FFmpegVideoStitchService.AdaptiveQualityChain, FFmpegVideoStitchService.BuildMasteringVideoFilter(StoryboardStitchService.GradingFilter, turboSource: true), StringComparison.Ordinal);
+        Assert.Equal(StoryboardStitchService.WatermarkCropFilter, FFmpegVideoStitchService.BuildMasteringVideoFilter(StoryboardStitchService.WatermarkCropFilter, turboSource: true));
+        Assert.Equal(FFmpegVideoStitchService.AdaptiveQualityChain, FFmpegVideoStitchService.BuildMasteringVideoFilter(null, turboSource: true));
+        // 멱등 — 이미 결합된 체인은 다시 붙지 않는다
+        var turbo = FFmpegVideoStitchService.BuildMasteringVideoFilter(up, turboSource: true);
+        Assert.Equal(turbo, FFmpegVideoStitchService.BuildMasteringVideoFilter(turbo, turboSource: true));
+
+        Assert.True(FFmpegVideoStitchService.IsTurboSource(768, 432));
+        Assert.True(FFmpegVideoStitchService.IsTurboSource(736, 416));
+        Assert.True(FFmpegVideoStitchService.IsTurboSource(432, 768));   // 세로형
+        Assert.False(FFmpegVideoStitchService.IsTurboSource(1280, 720));
+        Assert.False(FFmpegVideoStitchService.IsTurboSource(832, 480));
+        Assert.False(FFmpegVideoStitchService.IsTurboSource(0, 0));
+    }
+
+    [Fact]
+    public async Task Stitch_TurboCutsMasteredTo1080p_CarryStrongerSharpen_NormalCutsKeep035()
+    {
+        var up = StoryboardStitchService.UpscaleFilter;
+        var (svc, calls, cuts) = MasteringRig(singlePass: true, probeW: 768, probeH: 432);
+        var r = await svc.StitchCutsAsync(cuts, Path.Combine(_dir, "turbo_full.mp4"), null, null, null, burnSubtitles: false, up, null);
+        Assert.True(r.Ok, r.Message);
+        var vf = ValueAfter(calls.Last(IsVideoEncode), "-vf");
+        Assert.Contains(up + ",gradfun=strength=1.2:radius=8,cas=strength=0.48", vf, StringComparison.Ordinal);
+        Assert.DoesNotContain("cas=strength=0.35", vf, StringComparison.Ordinal);
+
+        // 단일 패스(필터 + 자막 번인)도 같은 판정을 쓴다
+        var (svcB, callsB, cutsB) = MasteringRig(singlePass: true, probeW: 736, probeH: 416);
+        var rb = await svcB.StitchCutsAsync(cutsB, Path.Combine(_dir, "turbo_burn_full.mp4"), null, null, null, burnSubtitles: true, up, null);
+        Assert.True(rb.Ok, rb.Message);
+        Assert.Contains("cas=strength=0.48", ValueAfter(callsB.Last(IsVideoEncode), "-vf"), StringComparison.Ordinal);
+
+        var (svc2, calls2, cuts2) = MasteringRig(singlePass: true);   // 1280×720 일반 컷
+        var r2 = await svc2.StitchCutsAsync(cuts2, Path.Combine(_dir, "normal_full.mp4"), null, null, null, burnSubtitles: false, up, null);
+        Assert.True(r2.Ok, r2.Message);
+        var vf2 = ValueAfter(calls2.Last(IsVideoEncode), "-vf");
+        Assert.Contains("cas=strength=0.35", vf2, StringComparison.Ordinal);
+        Assert.DoesNotContain("cas=strength=0.48", vf2, StringComparison.Ordinal);
+    }
+
+    // ───────────── ⚡ 사전 진단: 외부 comfy_wan_cli.py 터보 호환성 ─────────────
+
+    private const string TurboCliSource =
+        "TURBO_MAX_W, TURBO_MAX_H = 768, 432\nTURBO_STEPS = 8\nTURBO_MAX_FRAMES = 65\n"
+        + "ap.add_argument(\"--turbo\", action=\"store_true\")\nap.add_argument(\"--encoder\", default=\"cpu\")\n";
+
+    [Fact]
+    public void Diag_TurboCompat_ReportsSupportedLegacyMismatchedAndMissingScripts()
+    {
+        var modern = Path.Combine(_dir, "comfy_wan_cli_diag.py");
+        File.WriteAllText(modern, TurboCliSource);
+        var ok = LocalEngineDiagnostics.CheckTurboCompat(modern, turboEnabled: true);
+        Assert.Equal(DiagLevel.Ok, ok.Level);
+        Assert.Contains("--turbo", ok.Detail, StringComparison.Ordinal);
+        Assert.Contains("--encoder", ok.Detail, StringComparison.Ordinal);
+        Assert.Contains("터보 ON", ok.Detail, StringComparison.Ordinal);
+        Assert.Contains("터보 OFF", LocalEngineDiagnostics.CheckTurboCompat(modern, turboEnabled: false).Detail, StringComparison.Ordinal);
+
+        var legacy = Path.Combine(_dir, "comfy_wan_cli_legacy.py");
+        File.WriteAllText(legacy, "ap.add_argument(\"--quality\")\n");
+        var old = LocalEngineDiagnostics.CheckTurboCompat(legacy, turboEnabled: true);
+        Assert.Equal(DiagLevel.Warn, old.Level);
+        Assert.Contains("--turbo 인자 미반영", old.Detail, StringComparison.Ordinal);
+        Assert.Contains("일반 모드로 렌더", old.Detail, StringComparison.Ordinal);
+
+        var drift = Path.Combine(_dir, "comfy_wan_cli_drift.py");
+        File.WriteAllText(drift, TurboCliSource.Replace("TURBO_STEPS = 8", "TURBO_STEPS = 6", StringComparison.Ordinal).Replace("ap.add_argument(\"--encoder\", default=\"cpu\")\n", "", StringComparison.Ordinal));
+        var mismatch = LocalEngineDiagnostics.CheckTurboCompat(drift, turboEnabled: false);
+        Assert.Equal(DiagLevel.Warn, mismatch.Level);
+        Assert.Contains("--encoder", mismatch.Detail, StringComparison.Ordinal);
+        Assert.Contains("8-step", mismatch.Detail, StringComparison.Ordinal);
+        Assert.DoesNotContain("65프레임", mismatch.Detail, StringComparison.Ordinal);
+
+        Assert.Equal(DiagLevel.Fail, LocalEngineDiagnostics.CheckTurboCompat(Path.Combine(_dir, "none.py"), turboEnabled: true).Level);
+        Assert.Equal(DiagLevel.Fail, LocalEngineDiagnostics.CheckTurboCompat(null, turboEnabled: false).Level);
+    }
+
+    [Fact]
+    public async Task Diag_Run_AttachesTurboItem_AndPanelShowsItAsFourthBadge()
+    {
+        var diag = new LocalEngineDiagnostics(null, static _ => Task.FromResult<string?>(null),
+            static (_, _, _) => Task.FromResult(new ProcessResult(false, -1, "", "")));
+        var report = await diag.RunAsync(CancellationToken.None);
+        Assert.NotNull(report.Turbo);
+        // 설치된 외부 스크립트가 터보를 지원하면 진단도 Ok 여야 한다(미설치 = Fail · 구버전 = Warn)
+        var installed = LocalEngineDiagnostics.DefaultCliPath;
+        if (File.Exists(installed) && LowVramTurboProfile.CliSupportsTurbo(installed)) Assert.Equal(DiagLevel.Ok, report.Turbo!.Level);
+        else Assert.NotEqual(DiagLevel.Ok, report.Turbo!.Level);
+
+        var panel = File.ReadAllText(Path.Combine(RepoRoot(), "PromptFlowStudio", "Blazor", "Components", "Common", "EngineSettingsPanel.razor"));
+        Assert.Contains("data-diag-item=\"turbo\"", panel, StringComparison.Ordinal);
+        Assert.Contains("d.Turbo is { } turbo", panel, StringComparison.Ordinal);
+        Assert.True(panel.IndexOf("data-diag-item=\"cli\"", StringComparison.Ordinal) < panel.IndexOf("data-diag-item=\"turbo\"", StringComparison.Ordinal));
     }
 }

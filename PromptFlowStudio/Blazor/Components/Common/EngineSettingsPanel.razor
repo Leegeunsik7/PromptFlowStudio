@@ -104,6 +104,10 @@
                 <span class="es-badge @(DiagCls(d.Comfy.Level))" data-diag-item="comfy" title="@d.Comfy.Detail">@(DiagDot(d.Comfy.Level)) ① ComfyUI · @d.Comfy.Detail</span>
                 <span class="es-badge @(DiagCls(d.Gpu.Level))" data-diag-item="gpu" title="@d.Gpu.Detail">@(DiagDot(d.Gpu.Level)) ② GPU · @d.Gpu.Detail</span>
                 <span class="es-badge @(DiagCls(d.Cli.Level))" data-diag-item="cli" title="@d.Cli.Detail">@(DiagDot(d.Cli.Level)) ③ CLI · @d.Cli.Detail</span>
+                @if (d.Turbo is { } turbo)
+                {
+                    <span class="es-badge @(DiagCls(turbo.Level))" data-diag-item="turbo" title="@turbo.Detail">@(DiagDot(turbo.Level)) ④ 터보 CLI · @turbo.Detail</span>
+                }
                 <span class="es-testmsg">@(d.Elapsed.TotalSeconds.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture))초</span>
             }
         </div>
