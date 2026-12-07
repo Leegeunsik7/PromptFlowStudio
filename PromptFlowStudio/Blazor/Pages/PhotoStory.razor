@@ -277,7 +277,8 @@
         catch (Exception ex) when (ex is InvalidOperationException or Microsoft.JSInterop.JSException or TaskCanceledException) { }
     }
 
-    /// <summary>⌨ Ctrl+Z = 실행 취소 · Ctrl+Y / Ctrl+Shift+Z = 다시 실행. 글자 입력 칸은 전파를 막아 브라우저 자체 텍스트 되돌리기를 유지한다.</summary>
+    /// <summary>⌨ Ctrl+Z = 실행 취소 · Ctrl+Y / Ctrl+Shift+Z = 다시 실행. 글자 입력 칸은 전파를 막아 브라우저 자체 텍스트 되돌리기를 유지한다
+    /// (이중 가드: 칸별 onkeydown 전파 차단 + promptflow.js <c>pfsPhotoStoryUndoGuard</c> 가 INPUT 텍스트형·TEXTAREA·contenteditable 포커스 시 window 캡처 단계에서 차단).</summary>
     private void OnKey(KeyboardEventArgs e)
     {
         if (!(e.CtrlKey || e.MetaKey) || e.AltKey) return;

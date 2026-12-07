@@ -421,8 +421,31 @@ public static class PhotoStoryComposer
         return cinematicGrade ? StoryboardStitchService.GradingFilter : null;
     }
 
-    private static string FinishSegment(bool cinematicGrade, PhotoStoryRenderProfile profile)
-        => BuildFinishChain(cinematicGrade, profile) is { Length: > 0 } f ? "," + f : "";
+    /// <summary>
+    /// <see cref="BuildFinishChain(bool, PhotoStoryRenderProfile)"/> + 🎬 저해상도 AI 영상 카드(<paramref name="lowResAiVideo"/>) — 본 렌더에서만
+    /// 스틸 기본(cas 0.35) 대신 AI 터보 컷과 같은 <see cref="FFmpegVideoStitchService.TurboQualityChain"/>(밴딩 제거 → cas 0.48). ⚡ 프리뷰는 종전대로 색보정만.
+    /// </summary>
+    public static string? BuildFinishChain(bool cinematicGrade, PhotoStoryRenderProfile profile, bool lowResAiVideo)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        if (!lowResAiVideo || profile.FastPreview) return BuildFinishChain(cinematicGrade, profile);
+        return cinematicGrade
+            ? StoryboardStitchService.GradingFilter + "," + FFmpegVideoStitchService.TurboQualityChain
+            : FFmpegVideoStitchService.TurboQualityChain;
+    }
+
+    /// <summary>
+    /// 🎬 저해상도 AI 영상 카드 판정 — 영상 카드이고 실측 소스 해상도가 터보 범위(긴 변 ≤768 · 짧은 변 ≤432, 세로형 포함)일 때만 true.
+    /// 스틸 사진 · 해상도 불명(프로브 실패/0) · 고해상도 영상은 false(기본 cas 0.35).
+    /// </summary>
+    public static bool IsLowResAiVideoCard(PhotoStoryCard card, int sourceWidth, int sourceHeight)
+    {
+        ArgumentNullException.ThrowIfNull(card);
+        return card.IsVideo && FFmpegVideoStitchService.IsTurboSource(sourceWidth, sourceHeight);
+    }
+
+    private static string FinishSegment(bool cinematicGrade, PhotoStoryRenderProfile profile, bool lowResAiVideo = false)
+        => BuildFinishChain(cinematicGrade, profile, lowResAiVideo) is { Length: > 0 } f ? "," + f : "";
 
     /// <summary>카드의 '컷 내' 모션 키 — 2번째 이후 휩 팬 카드는 전환이 합본 단계에서 걸리므로 컷 안에서는 부드러운 줌인.</summary>
     public static string InCutMotionKey(IReadOnlyList<PhotoStoryCard> cards, int index)
@@ -487,6 +510,14 @@ public static class PhotoStoryComposer
     /// <summary><see cref="BuildVideoClipArgs(string, double, int, int, bool, string, PhotoStoryRenderProfile, bool)"/> + 🎨 컷별 색감 통일 필터(마감 체인 앞).</summary>
     public static string[] BuildVideoClipArgs(string videoPath, double durationSec, int width, int height, bool cinematicGrade, string outputPath,
                                               PhotoStoryRenderProfile profile, bool fill, string? toneFilter)
+        => BuildVideoClipArgs(videoPath, durationSec, width, height, cinematicGrade, outputPath, profile, fill, toneFilter, lowResAiVideo: false);
+
+    /// <summary>
+    /// <see cref="BuildVideoClipArgs(string, double, int, int, bool, string, PhotoStoryRenderProfile, bool, string?)"/> +
+    /// 🎬 저해상도 AI 영상 카드(<see cref="IsLowResAiVideoCard"/>)면 마감 선명화를 AI 터보 컷과 같은 cas 0.48 로.
+    /// </summary>
+    public static string[] BuildVideoClipArgs(string videoPath, double durationSec, int width, int height, bool cinematicGrade, string outputPath,
+                                              PhotoStoryRenderProfile profile, bool fill, string? toneFilter, bool lowResAiVideo)
     {
         ArgumentNullException.ThrowIfNull(videoPath);
         ArgumentNullException.ThrowIfNull(outputPath);
@@ -496,7 +527,7 @@ public static class PhotoStoryComposer
         var frames = MotionFilterCompiler.StillFrameCount(d, MotionFilterCompiler.StandardFps).ToString(Inv);
         var pre = "fps=" + MotionFilterCompiler.StandardFps.ToString(Inv) + ",setpts=PTS-STARTPTS";
         var graph = BuildFitChain(w, h, 1, fill, 0.5, 0.5, pre) + ",tpad=stop_mode=clone:stop_duration=" + d.ToString("0.##", Inv)
-                  + ToneSegment(toneFilter) + FinishSegment(cinematicGrade, profile) + ",format=" + MotionFilterCompiler.StandardPixFmt + "[psv]";
+                  + ToneSegment(toneFilter) + FinishSegment(cinematicGrade, profile, lowResAiVideo) + ",format=" + MotionFilterCompiler.StandardPixFmt + "[psv]";
         return ClipArgs(videoPath, graph, frames, profile, outputPath);
     }
 
@@ -700,6 +731,9 @@ public sealed class PhotoStoryService
     /// <summary>🛡 완성 파일 실측기(ffmpeg 경로 · 완성 파일). null = 기본 실행기일 때만 <see cref="PhotoStoryDeliveryGate.ProbeFileAsync"/>(주입 실행기는 요청/적용 대조만).</summary>
     public Func<string, string, CancellationToken, Task<PhotoStoryDeliveryProbe?>>? DeliveryProber { get; init; }
 
+    /// <summary>🎬 영상 카드 소스 규격 실측기(ffmpeg 경로 · 영상). null = 기본 실행기일 때만 <see cref="MediaProbeCache"/> 통합 프로브(주입 실행기는 해상도 불명 = cas 0.35).</summary>
+    public Func<string, string, CancellationToken, Task<StitchProbe?>>? VideoSourceProber { get; init; }
+
     /// <summary>사전 분석(색조 · 오디오 음량) 동시 실행 상한 — 프레임 1장 디코딩이라 가볍다.</summary>
     public const int MaxParallelAnalysis = 8;
 
@@ -778,6 +812,18 @@ public sealed class PhotoStoryService
         try { return await analyzer(ffmpeg, imagePath, workDir, ct).ConfigureAwait(false) ?? SubjectFocalPoint.Center; }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("PhotoStory.Focal", ex); return SubjectFocalPoint.Center; }   // 분석 실패 = 정중앙
+    }
+
+    private static async Task<bool> SafeLowResVideoAsync(Func<string, string, CancellationToken, Task<StitchProbe?>>? prober, PhotoStoryCard card, string ffmpeg, string media, CancellationToken ct)
+    {
+        if (prober is null) return false;
+        try
+        {
+            var p = await prober(ffmpeg, media, ct).ConfigureAwait(false);
+            return p is not null && PhotoStoryComposer.IsLowResAiVideoCard(card, p.Width, p.Height);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("PhotoStory.VideoProbe", ex); return false; }   // 실측 실패 = 기본 cas 0.35
     }
 
     private string? SafeResolve()
@@ -861,6 +907,8 @@ public sealed class PhotoStoryService
             for (var i = 0; i < n && !hasVideo; i++) hasVideo = cards[i].IsVideo;
             var audioProber = !project.KeepVideoAudio || !hasVideo ? null
                 : AudioLevelProber ?? (_defaultRunner ? static (ff, media, sec, c) => ClipAudioAnalyzer.AnalyzeFileAsync(ff, media, sec, c) : null);
+            var videoProber = !hasVideo ? null
+                : VideoSourceProber ?? (_defaultRunner ? static async (ff, media, c) => (await MediaProbeCache.Shared.GetAsync(ff, media, c).ConfigureAwait(false))?.Probe : null);
             var tones = new SceneToneStats?[n];
             var audible = new bool[n];
             if (toneAnalyzer is not null || audioProber is not null)
@@ -890,7 +938,10 @@ public sealed class PhotoStoryService
                         var media = Path.GetFullPath(cards[i].ImagePath);
                         string[]? args;
                         if (cards[i].IsVideo)
-                            args = PhotoStoryComposer.BuildVideoClipArgs(media, cards[i].DurationSec, w, h, project.CinematicGrade, clips[i], profile, project.FillFrame, toneFilters[i]);   // 🎬 스트림 정규화
+                        {
+                            var lowRes = !profile.FastPreview && await SafeLowResVideoAsync(videoProber, cards[i], ffmpeg, media, ct).ConfigureAwait(false);   // 🎬 ≤768×432 AI 영상 = cas 0.48
+                            args = PhotoStoryComposer.BuildVideoClipArgs(media, cards[i].DurationSec, w, h, project.CinematicGrade, clips[i], profile, project.FillFrame, toneFilters[i], lowRes);   // 🎬 스트림 정규화
+                        }
                         else
                         {
                             var focal = await SafeFocalAsync(focalAnalyzer, ffmpeg, media, workDir, ct).ConfigureAwait(false);   // 🎯 피사체 중심(실패 = 정중앙)

@@ -747,6 +747,85 @@ public sealed class PhotoStoryNextGenTests : IDisposable
     }
 
     [Fact]
+    public void LowResAiVideoCard_UsesTurboSharpen048_StillsAndHighResVideoKeep035()
+    {
+        var video = new PhotoStoryCard { ImagePath = @"C:\wan\turbo.mp4" };
+        var mov = new PhotoStoryCard { ImagePath = @"C:\wan\turbo.mov" };
+        var still = new PhotoStoryCard { ImagePath = @"C:\p\tiny.jpg" };
+        Assert.True(PhotoStoryComposer.IsLowResAiVideoCard(video, 768, 432));
+        Assert.True(PhotoStoryComposer.IsLowResAiVideoCard(video, 736, 416));                    // 추론 격자
+        Assert.True(PhotoStoryComposer.IsLowResAiVideoCard(video, 432, 768));                    // 세로형
+        Assert.Equal(mov.IsVideo, PhotoStoryComposer.IsLowResAiVideoCard(mov, 768, 432));        // IsVideo 기반 — 카드가 받는 영상 확장자(현재 mp4)가 늘면 자동 적용
+        Assert.False(PhotoStoryComposer.IsLowResAiVideoCard(video, 1280, 720));                  // 고해상도 영상 = 0.35
+        Assert.False(PhotoStoryComposer.IsLowResAiVideoCard(video, 0, 0));                       // 해상도 불명 = 0.35
+        Assert.False(PhotoStoryComposer.IsLowResAiVideoCard(still, 640, 360));                   // 🖼 스틸 사진은 해상도 무관 0.35
+
+        var lo = Graph(PhotoStoryComposer.BuildVideoClipArgs("lo.mp4", 3.0, 1920, 1080, cinematicGrade: true, "o.mp4", PhotoStoryRenderProfile.Master, fill: false, toneFilter: null, lowResAiVideo: true));
+        Assert.EndsWith("," + StoryboardStitchService.GradingFilter + ",gradfun=strength=1.2:radius=8,cas=strength=0.48,format=yuv420p[psv]", lo);
+        Assert.DoesNotContain("cas=strength=0.35", lo);
+        var loNoGrade = Graph(PhotoStoryComposer.BuildVideoClipArgs("lo.mp4", 3.0, 1920, 1080, false, "o.mp4", PhotoStoryRenderProfile.Master, false, null, lowResAiVideo: true));
+        Assert.EndsWith(",tpad=stop_mode=clone:stop_duration=3,gradfun=strength=1.2:radius=8,cas=strength=0.48,format=yuv420p[psv]", loNoGrade);
+        var hi = Graph(PhotoStoryComposer.BuildVideoClipArgs("hi.mp4", 3.0, 1920, 1080, false, "o.mp4", PhotoStoryRenderProfile.Master, false, null, lowResAiVideo: false));
+        Assert.EndsWith(",cas=strength=0.35,format=yuv420p[psv]", hi);
+        var pv = Graph(PhotoStoryComposer.BuildVideoClipArgs("lo.mp4", 3.0, 854, 480, false, "o.mp4", PhotoStoryRenderProfile.Preview, false, null, lowResAiVideo: true));
+        Assert.DoesNotContain("cas=", pv);                                                        // ⚡ 프리뷰는 종전대로 선명화 생략
+        Assert.Equal(PhotoStoryComposer.BuildFinishChain(true), PhotoStoryComposer.BuildFinishChain(true, PhotoStoryRenderProfile.Master, lowResAiVideo: false));
+    }
+
+    [Fact]
+    public async Task Render_LowResAiVideoCard_GetsCas048_HighResVideoAndStillsKeep035()
+    {
+        var project = new PhotoStoryProject { Title = "선예도", BrandOutro = false, TransitionSfx = false, SubjectFraming = false };
+        project.Cards.AddRange(Cards(4));
+        project.Cards[1].ImagePath = Media("ai_turbo.mp4");
+        project.Cards[2].ImagePath = Media("ai_full.mp4");
+        var probed = new List<string>();
+        Func<string, string, CancellationToken, Task<StitchProbe?>> prober = (_, media, _) =>
+        {
+            var name = Path.GetFileName(media);
+            lock (probed) probed.Add(name);
+            return Task.FromResult<StitchProbe?>(name.StartsWith("ai_turbo", StringComparison.Ordinal) ? new StitchProbe(768, 432, false, 16) : new StitchProbe(1920, 1080, false, 24));
+        };
+        var calls = new List<string[]>();
+        FFmpegVideoStitchService.FfmpegLoudnessProber loud = (_, _, _) => Task.FromResult<FFmpegVideoStitchService.LoudnessMeasurement?>(new(-20, -3, 5, -30, 0.2));
+        var r = await new PhotoStoryService(() => "ffmpeg", Recorder(calls), Stitcher(Recorder(calls), 1920, 1080, loud, new List<string>())) { VideoSourceProber = prober }
+            .RenderAsync(project, Path.Combine(_dir, "cas", "cas_full.mp4"), null, null);
+        Assert.True(r.Ok, r.Message);
+        Assert.Equal(new[] { "ai_full.mp4", "ai_turbo.mp4" }, probed.OrderBy(x => x, StringComparer.Ordinal).ToArray());   // 영상 카드만 실측(스틸 제외)
+        var clips = calls.Where(IsClip).OrderBy(a => a[^1], StringComparer.Ordinal).ToList();
+        Assert.Equal(4, clips.Count);
+        Assert.Contains("cas=strength=0.48", Graph(clips[1]));                                   // 🎬 ≤768×432 AI 영상 카드
+        Assert.DoesNotContain("cas=strength=0.35", Graph(clips[1]));
+        Assert.Contains("cas=strength=0.35", Graph(clips[2]));                                   // 1080p 영상 카드
+        Assert.Contains("cas=strength=0.35", Graph(clips[0]));                                   // 🖼 스틸
+        Assert.Contains("cas=strength=0.35", Graph(clips[3]));
+        Assert.DoesNotContain("cas=strength=0.48", Graph(clips[0]));
+    }
+
+    [Fact]
+    public void PromptflowJs_PhotoStoryUndoGuard_LetsTextInputsKeepNativeUndo()
+    {
+        var js = File.ReadAllText(Path.Combine(Root, "PromptFlowStudio", "wwwroot", "promptflow.js"));
+        var at = js.IndexOf("window.pfsPhotoStoryUndoGuard", StringComparison.Ordinal);
+        Assert.True(at > 0, "pfsPhotoStoryUndoGuard 미결선");
+        var start = js.LastIndexOf("(function () {", at, StringComparison.Ordinal);
+        var block = js[start..at];
+        foreach (var marker in new[]
+                 {
+                     "window.addEventListener('keydown'", "}, true);",                         // window 캡처 단계 = Blazor document 위임보다 먼저
+                     "tag === 'TEXTAREA'", "tag !== 'INPUT'", "el.isContentEditable",
+                     "checkbox: 1", "range: 1",                                                  // 슬라이더 · 체크박스는 카드 히스토리 유지
+                     "t.closest('[data-photo-story]')", "e.stopPropagation()",
+                     "k === 'z' || k === 'y'", "e.ctrlKey || e.metaKey", "e.altKey",
+                 })
+            Assert.Contains(marker, block);
+        Assert.DoesNotContain("preventDefault", block);                                          // 브라우저 텍스트 되돌리기(기본 동작)는 막지 않는다
+        var page = File.ReadAllText(Path.Combine(Root, "PromptFlowStudio", "Blazor", "Pages", "PhotoStory.razor"));
+        Assert.Contains("data-photo-story=\"1\"", page);                                         // 가드 범위 = 포토 스토리 루트
+        Assert.Contains("pfsPhotoStoryUndoGuard", page);
+    }
+
+    [Fact]
     public async Task Render_HybridVideoPlusStills_UsesFocalFraming_AndPreviewRunsSinglePassUltrafast()
     {
         var project = new PhotoStoryProject { Title = "하이브리드", BrandOutro = false, TransitionSfx = false };

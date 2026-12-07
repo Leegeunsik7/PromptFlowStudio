@@ -1403,3 +1403,30 @@
         } catch (e) { return -1; }
     };
 })();
+/* ↩ 포토 스토리 Undo/Redo 포커스 가드 — 글자 입력 칸(INPUT 텍스트형 · TEXTAREA · contenteditable)에 포커스가 있으면 Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z 를
+ *   Blazor(document 위임 리스너 → PhotoStory.OnKey 카드 히스토리)로 보내지 않는다 → 브라우저 자체 텍스트 되돌리기만 동작(preventDefault 하지 않음).
+ *   카드 그리드 · 배경 · 슬라이더 · 체크박스에 포커스가 있을 때는 종전대로 카드 히스토리 Undo/Redo. window 캡처 단계라 Blazor 위임보다 먼저 실행된다. */
+(function () {
+    'use strict';
+    const NON_TEXT = { checkbox: 1, radio: 1, range: 1, button: 1, submit: 1, reset: 1, color: 1, file: 1, image: 1 };
+    function isTextEntry(el) {
+        if (!el) return false;
+        if (el.isContentEditable) return true;
+        const tag = el.tagName;
+        if (tag === 'TEXTAREA') return true;
+        if (tag !== 'INPUT') return false;
+        return !NON_TEXT[(el.type || 'text').toLowerCase()];
+    }
+    function isHistoryKey(e) {
+        if (!(e.ctrlKey || e.metaKey) || e.altKey) return false;
+        const k = (e.key || '').toLowerCase();
+        return k === 'z' || k === 'y';
+    }
+    window.addEventListener('keydown', function (e) {
+        if (!isHistoryKey(e)) return;
+        const t = e.target;
+        if (!isTextEntry(t) || !t.closest || !t.closest('[data-photo-story]')) return;
+        e.stopPropagation();   // 카드 히스토리로 전파 차단 — 기본 동작(텍스트 되돌리기)은 그대로
+    }, true);
+    window.pfsPhotoStoryUndoGuard = { isTextEntry: isTextEntry, isHistoryKey: isHistoryKey };
+})();
