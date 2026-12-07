@@ -850,10 +850,13 @@ public sealed class StoryboardRenderPipelineE2eTests : IDisposable
         var cuts = new[] { new StitchCut(a, 5, "p1") { Caption = "첫 컷" }, new StitchCut(b, 5, "p2") { Caption = "둘째 컷" } };
         var r = await svc.StitchCutsAsync(cuts, Path.Combine(_dir, "ex_full.mp4"), null, null, null, burnSubtitles: true, watermarkCrop: true);
         Assert.True(r.Ok, r.Message);
-        var crop = calls.FindIndex(c => Array.IndexOf(c, StoryboardStitchService.WatermarkCropFilter) >= 0);
-        var burn = calls.FindIndex(c => c.Any(x => x.StartsWith("subtitles=", StringComparison.Ordinal)));
-        Assert.True(crop >= 0, "크롭 패스 없음");
-        Assert.True(burn > crop, "자막 번인은 크롭 뒤");
+        // ⚡ 단일 패스 마스터링: 크롭과 자막 번인이 한 `-vf` 체인(1회 인코딩)에 실린다 — 순서 불변식(자막은 크롭 '뒤')은 체인 안에서 지켜져야 한다
+        var fused = calls.SelectMany(c => c).Where(x => x.Contains("subtitles=", StringComparison.Ordinal)).ToList();
+        Assert.Single(fused);
+        var cropAt = fused[0].IndexOf(StoryboardStitchService.WatermarkCropFilter, StringComparison.Ordinal);
+        Assert.True(cropAt >= 0, "크롭 패스 없음");
+        Assert.True(fused[0].IndexOf("subtitles=", StringComparison.Ordinal) > cropAt, "자막 번인은 크롭 뒤");
+        Assert.Equal(1, calls.Count(c => c.Any(x => x.Contains(StoryboardStitchService.WatermarkCropFilter, StringComparison.Ordinal))));   // 전체 재인코딩 1회
         Assert.Contains("워터마크 크롭 105%", r.Message, StringComparison.Ordinal);
         Assert.False(File.Exists(Path.Combine(_dir, "ex_full.mp4") + FFmpegVideoStitchService.CropTempSuffix));
 

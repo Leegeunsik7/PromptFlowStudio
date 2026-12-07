@@ -202,6 +202,23 @@ public sealed class LocalEngineProductionTests : IDisposable
     }
 
     [Fact]
+    public void LowVramTurboToggle_PersistsToEnginesJson_AndRestores()
+    {
+        // engines.json 을 쓰는 토글 테스트는 이 클래스(직렬)에 모아 둔다 — 다른 클래스와 파일 경합 방지
+        var cfg = new EngineConfigService(new ConfigurationBuilder().Build());
+        var before = cfg.LowVramTurboEnabled;
+        try
+        {
+            Assert.True(cfg.SetLocalRenderToggle(EngineConfigService.ToggleLowVramTurbo, true));
+            Assert.True(cfg.LowVramTurboEnabled);
+            Assert.True(new EngineConfigService(new ConfigurationBuilder().Build()).LowVramTurboEnabled);
+            Assert.True(cfg.SetLocalRenderToggle(EngineConfigService.ToggleLowVramTurbo, false));
+            Assert.False(new EngineConfigService(new ConfigurationBuilder().Build()).LowVramTurboEnabled);
+        }
+        finally { cfg.SetLocalRenderToggle(EngineConfigService.ToggleLowVramTurbo, before); }
+    }
+
+    [Fact]
     public void AutoDetectLaunchScript_FirstExistingCandidate_ExceptionsIsolated()
     {
         Assert.Null(EngineConfigService.AutoDetectComfyLaunchScript(_ => false));

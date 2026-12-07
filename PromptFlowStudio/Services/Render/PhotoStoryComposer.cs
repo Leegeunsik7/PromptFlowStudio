@@ -786,11 +786,9 @@ public sealed class PhotoStoryService
         catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("PhotoStory.Resolve", ex); return null; }
     }
 
-    private static async Task<bool> DefaultRunAsync(string exe, IReadOnlyList<string> args, CancellationToken ct)
-    {
-        var r = await ProcessRunner.RunAsync(exe, args, ct: ct).ConfigureAwait(false);
-        return r.Ok && r.ExitCode == 0;
-    }
+    /// <summary>기본 실행기 — ⚡ <see cref="GpuEncodeRunner"/>(NVENC 감지 시 <c>h264_nvenc</c> 치환 → 실패하면 원본 libx264 인자로 재실행 · 꺼져 있으면 그대로 통과).</summary>
+    private static Task<bool> DefaultRunAsync(string exe, IReadOnlyList<string> args, CancellationToken ct)
+        => GpuEncodeRunner.Shared.RunAsync(exe, args, ct);
 
     /// <summary>프로젝트의 아웃트로 설정 — OFF 면 null. 기업명이 비면 제목을 쓴다(문구·로고 모두 없으면 합본 단계에서 자동 생략).</summary>
     public static BrandOutro? BuildBrandOutro(PhotoStoryProject project)

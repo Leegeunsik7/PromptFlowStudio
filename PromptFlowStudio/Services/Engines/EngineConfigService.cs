@@ -201,11 +201,11 @@ public sealed class EngineConfigService
     // ══════════════════════ 🎛️ 로컬 렌더 토글(환경변수 없이 UI 제어 · engines.json "LocalRender") ══════════════════════
     public const string ToggleWatermarkCrop = "WatermarkCrop", ToggleCinematicMastering = "CinematicMastering",
                         ToggleAutoQcRerender = "AutoQcRerender", ToggleComfyAutoLaunch = "ComfyAutoLaunch",
-                        ToggleBrandOutro = "EnableBrandOutro";
+                        ToggleBrandOutro = "EnableBrandOutro", ToggleLowVramTurbo = "LowVramTurbo";
     private const string LocalRenderKey = "LocalRender", LaunchScriptKey = "ComfyUiLaunchScriptPath";
     public const string BrandOutroLogoKey = "BrandOutroLogoPath", BrandOutroCompanyKey = "BrandOutroCompany", BrandOutroSloganKey = "BrandOutroSlogan";
 
-    private volatile bool _wmCrop = true, _mastering = true, _autoQc = true, _comfyAutoLaunch = true, _brandOutro;
+    private volatile bool _wmCrop = true, _mastering = true, _autoQc = true, _comfyAutoLaunch = true, _brandOutro, _lowVramTurbo;
     private volatile string _comfyLaunchScript = "";
     private volatile string _outroLogo = "", _outroCompany = "", _outroSlogan = "";
 
@@ -247,6 +247,10 @@ public sealed class EngineConfigService
     public bool AutoQcRerenderEnabled { get { EnsureLocalRender(); return _autoQc; } }
     /// <summary>🚀 ComfyUI 미실행 시 자동 시작(배치 파일 최소화 실행 + /system_stats 폴링) — 기본 ON.</summary>
     public bool ComfyAutoLaunchEnabled { get { EnsureLocalRender(); return _comfyAutoLaunch; } }
+    /// <summary>
+    /// ⚡ 초경량 터보 모드(8GB VRAM 최적화) — 해상도 상한 768×432 · 8-step · 65프레임 + GPU/고속 후처리(<see cref="PromptFlowStudio.Services.Wan.LowVramTurboProfile"/>) — 기본 OFF.
+    /// </summary>
+    public bool LowVramTurboEnabled { get { EnsureLocalRender(); return _lowVramTurbo; } }
 
     /// <summary>사용자가 지정한 ComfyUI 실행 배치 경로(빈 값 = 자동 탐색).</summary>
     public string ComfyUiLaunchScriptPathSetting { get { EnsureLocalRender(); return _comfyLaunchScript; } }
@@ -300,6 +304,7 @@ public sealed class EngineConfigService
             case ToggleAutoQcRerender: _autoQc = value; break;
             case ToggleComfyAutoLaunch: _comfyAutoLaunch = value; break;
             case ToggleBrandOutro: _brandOutro = value; break;
+            case ToggleLowVramTurbo: _lowVramTurbo = value; break;
             default: return false;
         }
         PersistLocalRender(key, JsonValue.Create(value));
@@ -355,6 +360,7 @@ public sealed class EngineConfigService
                     _comfyAutoLaunch = Bool(lr, ToggleComfyAutoLaunch, true);
                     _comfyLaunchScript = (Str(lr, LaunchScriptKey) ?? "").Trim();
                     _brandOutro = Bool(lr, ToggleBrandOutro, false);
+                    _lowVramTurbo = Bool(lr, ToggleLowVramTurbo, false);
                     _outroLogo = (Str(lr, BrandOutroLogoKey) ?? "").Trim();
                     _outroCompany = PromptFlowStudio.Services.Render.BrandOutro.CleanText(Str(lr, BrandOutroCompanyKey)) ?? "";
                     _outroSlogan = PromptFlowStudio.Services.Render.BrandOutro.CleanText(Str(lr, BrandOutroSloganKey)) ?? "";

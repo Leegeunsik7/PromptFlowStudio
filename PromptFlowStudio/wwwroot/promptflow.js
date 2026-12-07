@@ -1222,6 +1222,33 @@
     pf.ecoSuspend = suspend;   // 호스트(WinForms 최소화 훅) 직접 호출용
     pf.ecoResume = resume;
 })();
+/* 🪶 렌더 경량 모드(LowSpecResourceGuard) — 로컬 GPU 추론 구간 동안 재생 중이던 미리보기 <video> 를 멈춰 GPU 디코더·VRAM 을 ComfyUI 에 내준다.
+   구간이 끝나면 '우리가 멈춘 것'만 재개(사용자가 그 사이 직접 재생/정지한 영상은 건드리지 않음). 에코 절전과 표식이 달라 서로 간섭하지 않는다. */
+(function () {
+    'use strict';
+    const pf = window.promptflow = window.promptflow || {};
+    const MARK = 'pfsLitePaused';
+    let lite = false;
+    pf.renderLite = function (on) {
+        on = !!on;
+        if (on === lite) return lite;
+        lite = on;
+        const vids = document.querySelectorAll('video');
+        for (let i = 0; i < vids.length; i++) {
+            const v = vids[i];
+            try {
+                if (on) { if (!v.paused && !v.ended) { v.dataset[MARK] = '1'; v.pause(); } }
+                else if (v.dataset[MARK] === '1') {
+                    delete v.dataset[MARK];
+                    if (v.paused) { const p = v.play(); if (p && p.catch) p.catch(function () { }); }
+                }
+            } catch (e) { /* 개별 실패 격리 */ }
+        }
+        try { document.documentElement.classList.toggle('pfs-render-lite', on); } catch (e) { /* 무시 */ }
+        return lite;
+    };
+    pf.isRenderLite = function () { return lite; };
+})();
 /* 🎞️ 듀얼 버퍼 무깜빡임 크로스디졸브 — A/B <video> 2레이어 겹침. 대기 레이어에 새 소스 로드 → canplay/loadeddata → 재생 → 600ms 오파시티 교차 → 구 레이어 정지·해제.
    활성 레이어만 .ws-video 클래스 보유(기존 "video.ws-video" 셀렉터: 스크럽·심 검사·핸들 해제 호환). 컨테이너 자식은 JS 소유(Blazor 미렌더). */
 (function () {

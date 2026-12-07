@@ -144,6 +144,9 @@ public sealed class MainForm : Form
         {
             BrandOutroProvider = sp.GetService<PromptFlowStudio.Services.Engines.EngineConfigService>() is { } outroCfg ? () => outroCfg.BrandOutro : null,   // 🏁 선택형 브랜드 아웃트로(기본 OFF)
         });   // 멀티 컷 합본(concat 무손실) · 커머셜 로고/디스클레이머 번인 · ffmpeg 부재 시 가상 병합
+        services.AddSingleton(_ => PromptFlowStudio.Services.Render.GpuEncodeRunner.Shared);        // ⚡ h264_nvenc 자동 감지·치환 실행기(실패 시 libx264 재실행)
+        services.AddSingleton(_ => PromptFlowStudio.Services.Render.MediaProbeCache.Shared);        // 🗂 통합 ffprobe 캐시(컷당 3회 → 1회)
+        services.AddSingleton(_ => PromptFlowStudio.Services.LowSpec.LowSpecResourceGuard.Shared);  // 🪶 GPU 추론 구간 앱 경량화(우선순위 · 미리보기 · WebView2 메모리)
         services.AddSingleton(_ => new PromptFlowStudio.Services.Render.PhotoStoryService());   // 📸 포토 스토리 합성 엔진(사진 → 표준 클립 병렬 렌더 → 합본·마스터링 직결)
         services.AddSingleton(sp => new PromptFlowStudio.ViewModels.PhotoStoryViewModel(sp.GetRequiredService<PromptFlowStudio.Services.Render.PhotoStoryService>()));   // 📸 포토 스토리 카드 덱 상태(화면 재진입 유지)
         services.AddSingleton<PromptFlowStudio.Services.Configuration.AppSettingsManager>();   // [⚙️ 환경설정] user_settings.json 우선 → appsettings 번들 기본값(ComfyUI 주소 · 기본 렌더 모드)
@@ -1061,6 +1064,12 @@ public sealed class MainForm : Form
             catch (Exception ex) { Program.Log("VirtualHostMapping", ex); }
         };
 
+        // ⚡ 저사양 최적화 가동(앱 시작 1회): NVENC 인코더 감지 캐싱 + GPU 추론 구간 UI 경량화(미리보기 영상 정지 · WebView2 메모리 목표 Low)
+        PromptFlowStudio.Services.Render.GpuEncodeRunner.EnableForApp();
+        var lowSpec = PromptFlowStudio.Services.LowSpec.LowSpecResourceGuard.Shared;
+        lowSpec.Enabled = true;
+        _lowSpecHook = lowSpec.Register(() => ApplyRenderLite(true), () => ApplyRenderLite(false));
+
         view.RootComponents.Add<App>("#app");
         Controls.Add(view);
         _webView = view;
@@ -1069,6 +1078,34 @@ public sealed class MainForm : Form
     private readonly ServiceProvider? _services;
     private PromptFlowStudio.Services.Export.StockSuiteHotReloadWatchdog? _hotReloadWatchdog;   // 🩺 핫리로드 헬스 워치독
     private BlazorWebView? _webView;
+    private IDisposable? _lowSpecHook;
+
+    /// <summary>
+    /// 🪶 GPU 추론 구간 UI 경량화 — 재생 중 미리보기 <c>&lt;video&gt;</c> 정지(GPU 디코더·VRAM 반납) + WebView2 메모리 목표 Low. 구간이 끝나면 우리가 멈춘 것만 재개 · Normal 복귀.
+    /// 가드 콜백은 백그라운드 스레드에서 오므로 UI 스레드로 넘긴다. 예외 격리.
+    /// </summary>
+    private void ApplyRenderLite(bool on)
+    {
+        try
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            BeginInvoke(() =>
+            {
+                try
+                {
+                    var core = _webView?.WebView?.CoreWebView2;
+                    if (core is null) return;
+                    core.MemoryUsageTargetLevel = on ? CoreWebView2MemoryUsageTargetLevel.Low : CoreWebView2MemoryUsageTargetLevel.Normal;
+                    _ = core.ExecuteScriptAsync(on
+                        ? "window.promptflow&&window.promptflow.renderLite&&window.promptflow.renderLite(true)"
+                        : "window.promptflow&&window.promptflow.renderLite&&window.promptflow.renderLite(false)");
+                }
+                catch (Exception ex) { Program.Log("MainForm.RenderLite", ex); }
+            });
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException) { Program.Log("MainForm.RenderLite", ex); }
+    }
+
     private bool _ecoMinimized;
 
     /// <summary>🌱 HTS 스마트 에코 — 창 최소화 시 JS 에코 일시정지(GPU 디코더 0%), 복원 시 재개. WebView2 는 최소화만으로 hidden 을 보장하지 않아 호스트가 직접 통지.</summary>
@@ -1195,6 +1232,7 @@ public sealed class MainForm : Form
         if (disposing)
         {
             try { _hotReloadWatchdog?.Dispose(); } catch (Exception ex) { Program.Log("MainForm.HotReloadWatchdog", ex); }
+            try { _lowSpecHook?.Dispose(); } catch (Exception ex) { Program.Log("MainForm.LowSpecHook", ex); }
             try { _services?.Dispose(); } catch { /* 무시 */ }
         }
         base.Dispose(disposing);
