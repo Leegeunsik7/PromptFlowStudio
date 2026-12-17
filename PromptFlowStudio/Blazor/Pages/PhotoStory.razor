@@ -81,6 +81,15 @@
             </div>
         </div>
         <div class="pst-field">
+            <span class="pst-lab">시네마틱 모션 · 마감</span>
+            <div class="pst-row">
+                <label class="pst-check" title="오빗·패럴랙스·오버슈트·줌의 이동 폭과 가감속을 키워 상업 CF처럼 카메라가 밀고 들어갑니다(사진 컷)"><input type="checkbox" data-pst-dynamic="1" checked="@Vm.Project.DynamicMotion" disabled="@Vm.IsBusy" @onchange="e => { Vm.Project.DynamicMotion = e.Value is true; Vm.NotifyOptionsChanged(); }" /> 🎥 다이내믹 모션</label>
+                <label class="pst-check" title="사진 컷에 미세한 손떨림 드리프트와 줌 호흡을 더해 카메라가 살아 숨 쉬게 합니다"><input type="checkbox" data-pst-handheld="1" checked="@Vm.Project.HandheldDrift" disabled="@Vm.IsBusy" @onchange="e => { Vm.Project.HandheldDrift = e.Value is true; Vm.NotifyOptionsChanged(); }" /> 🤲 핸드헬드 호흡</label>
+                <label class="pst-check" title="미세 필름 그레인(색보정이 꺼져 있으면 은은한 비네팅도) — CPU 필터라 VRAM을 쓰지 않습니다"><input type="checkbox" data-pst-film="1" checked="@Vm.Project.FilmTexture" disabled="@Vm.IsBusy" @onchange="e => { Vm.Project.FilmTexture = e.Value is true; Vm.NotifyOptionsChanged(); }" /> 🎞 필름 질감</label>
+                <label class="pst-check" title="컷이 바뀌는 순간 0.4초 따뜻한 라이트 릭 플래시·블룸 전환"><input type="checkbox" data-pst-leak="1" checked="@Vm.Project.LightLeak" disabled="@Vm.IsBusy" @onchange="e => { Vm.Project.LightLeak = e.Value is true; Vm.NotifyOptionsChanged(); }" /> ✨ 라이트 릭 전환</label>
+            </div>
+        </div>
+        <div class="pst-field">
             <span class="pst-lab">색감 · 소리</span>
             <div class="pst-row">
                 <label class="pst-check" title="실내·야외·공장처럼 조명이 다른 컷이 이어질 때 화면이 튀지 않도록, 전체 컷의 기준 톤(밝기·색조)에 각 컷을 부드럽게 맞춥니다(과보정 방지 상한 적용)"><input type="checkbox" data-pst-harmonize="1" checked="@Vm.Project.AutoColorHarmonize" disabled="@Vm.IsBusy" @onchange="e => { Vm.Project.AutoColorHarmonize = e.Value is true; Vm.NotifyOptionsChanged(); }" /> 🎨 자동 색감 통일</label>

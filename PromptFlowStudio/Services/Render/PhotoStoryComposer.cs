@@ -33,6 +33,14 @@ public sealed class PhotoStoryProject
     public bool Vertical { get; set; }
     /// <summary>🎨 시네마틱 색보정(S-커브 + 비네팅). 밴딩 제거·적응형 선명화는 항상 적용.</summary>
     public bool CinematicGrade { get; set; } = true;
+    /// <summary>🎥 다이내믹 모션 — 줌/팬 가감속(easeInOutCubic)과 이동 폭을 키워 상업 CF처럼 카메라가 밀고 들어간다(정지 사진 컷).</summary>
+    public bool DynamicMotion { get; set; } = true;
+    /// <summary>🤲 핸드헬드 호흡 — 정지 사진 컷에 미세한 손떨림 드리프트 + 줌 호흡.</summary>
+    public bool HandheldDrift { get; set; } = true;
+    /// <summary>🎞 필름 질감 — 휘도 필름 그레인(+ 색보정이 꺼져 있으면 은은한 비네팅).</summary>
+    public bool FilmTexture { get; set; } = true;
+    /// <summary>✨ 라이트 릭 전환 — 컷 진입/이탈 0.4초 따뜻한 플래시·블룸.</summary>
+    public bool LightLeak { get; set; } = true;
     /// <summary>🎯 피사체 중심 자동 프레이밍 — 줌·패닝·크롭 고정점을 정중앙 대신 <see cref="ImageFocalPointAnalyzer"/> 분석 좌표로.</summary>
     public bool SubjectFraming { get; set; } = true;
     /// <summary>🖼 화면 채움 — 흐린 배경 맞춤 대신 화면을 가득 채우도록 크롭(피사체 중심 기준). 기본은 원본 비율 유지.</summary>
@@ -57,6 +65,21 @@ public sealed class PhotoStoryProject
 
 /// <summary>카드 모션 선택지 — 키 · 한글 표기.</summary>
 public sealed record PhotoStoryMotionOption(string Key, string Label);
+
+/// <summary>
+/// 🎬 순수 로컬 시네마틱 룩 — 🎥 다이내믹 모션 · 🤲 핸드헬드 호흡(정지 사진만) · 🎞 필름 질감 · ✨ 라이트 릭 전환(사진·영상 공통).
+/// 전부 CPU FFmpeg 필터(<c>zoompan</c>·<c>eq</c>·<c>vignette</c>·<c>noise</c>)라 8GB VRAM 에 부담이 없다. <c>default</c> = 종전 그래프.
+/// </summary>
+public readonly record struct PhotoStoryLook(bool DynamicMotion, bool Handheld, bool FilmTexture, bool LightLeak)
+{
+    public static PhotoStoryLook Classic => default;
+    public static PhotoStoryLook From(PhotoStoryProject project)
+    {
+        ArgumentNullException.ThrowIfNull(project);
+        return new(project.DynamicMotion, project.HandheldDrift, project.FilmTexture, project.LightLeak);
+    }
+    public StillMotionStyle MotionStyle => new(DynamicMotion, Handheld);
+}
 
 /// <summary>✨ 스토리 리듬 자동 배치 결과 — 카드별 모션·길이 · 휩 팬 전환이 걸리는 카드(진입 경계) · 효과음/아웃트로 권장값.</summary>
 public sealed record PhotoStoryRhythmPlan(string[] MotionKeys, double[] DurationsSec, int[] WhipCutIndices, bool TransitionSfx, bool BrandOutro);
@@ -478,6 +501,16 @@ public static class PhotoStoryComposer
     /// </summary>
     public static string[]? BuildStillClipArgs(string imagePath, string? motionKey, double durationSec, int width, int height, bool cinematicGrade, string outputPath,
                                                PhotoStoryRenderProfile profile, bool fill, SubjectFocalPoint focal, string? toneFilter)
+        => BuildStillClipArgs(imagePath, motionKey, durationSec, width, height, cinematicGrade, outputPath, profile, fill, focal, toneFilter, PhotoStoryLook.Classic);
+
+    /// <summary>
+    /// <see cref="BuildStillClipArgs(string, string?, double, int, int, bool, string, PhotoStoryRenderProfile, bool, SubjectFocalPoint, string?)"/> +
+    /// 🎬 시네마틱 룩(<paramref name="look"/>) — 모션은 <see cref="MotionFilterCompiler.CompileStill(string?, int, int, double, double, double, double, StillMotionStyle)"/>,
+    /// 오버레이(<see cref="MotionFilterCompiler.CompileCinematicOverlay"/>)는 마감 체인(선명화) 뒤에 건다 → 그레인이 선명화로 거칠어지지 않는다.
+    /// <see cref="PhotoStoryLook.Classic"/> = 종전 그래프와 문자열까지 동일.
+    /// </summary>
+    public static string[]? BuildStillClipArgs(string imagePath, string? motionKey, double durationSec, int width, int height, bool cinematicGrade, string outputPath,
+                                               PhotoStoryRenderProfile profile, bool fill, SubjectFocalPoint focal, string? toneFilter, PhotoStoryLook look)
     {
         ArgumentNullException.ThrowIfNull(imagePath);
         ArgumentNullException.ThrowIfNull(outputPath);
@@ -486,15 +519,20 @@ public static class PhotoStoryComposer
         int w = width & ~1, h = height & ~1;
         var tracked = focal.Confidence > 0 && focal.Aspect > 0;
         var (cx, cy) = tracked ? ImageFocalPointAnalyzer.MapToCanvas(focal, w, h, fill) : (0.5, 0.5);
-        var motion = MotionFilterCompiler.CompileStill(NormalizeMotionKey(motionKey), w, h, MotionFilterCompiler.StandardFps, d, cx, cy);
+        var motion = MotionFilterCompiler.CompileStill(NormalizeMotionKey(motionKey), w, h, MotionFilterCompiler.StandardFps, d, cx, cy, look.MotionStyle);
         if (motion is null) return null;
         var frames = MotionFilterCompiler.StillFrameCount(d, MotionFilterCompiler.StandardFps).ToString(Inv);
         var fit = BuildFitChain(w, h, profile.Supersample, fill, tracked ? focal.X : 0.5, tracked ? focal.Y : 0.5, null);
-        var graph = fit + "," + motion + ToneSegment(toneFilter) + FinishSegment(cinematicGrade, profile) + ",format=" + MotionFilterCompiler.StandardPixFmt + "[psv]";
+        var graph = fit + "," + motion + ToneSegment(toneFilter) + FinishSegment(cinematicGrade, profile) + OverlaySegment(look, cinematicGrade, d)
+                  + ",format=" + MotionFilterCompiler.StandardPixFmt + "[psv]";
         return ClipArgs(imagePath, graph, frames, profile, outputPath);
     }
 
     private static string ToneSegment(string? toneFilter) => string.IsNullOrWhiteSpace(toneFilter) ? "" : "," + toneFilter;
+
+    /// <summary>🎞 시네마틱 오버레이 체인 조각(앞 쉼표 포함) — 비네팅은 색보정이 꺼졌을 때만(색보정에 이미 포함). 없으면 빈 문자열.</summary>
+    public static string OverlaySegment(PhotoStoryLook look, bool cinematicGrade, double durationSec)
+        => MotionFilterCompiler.CompileCinematicOverlay(look.FilmTexture, addVignette: !cinematicGrade, look.LightLeak, durationSec) is { Length: > 0 } o ? "," + o : "";
 
     /// <summary>
     /// 🎬 AI 동영상 컷 1개 → 스틸 클립과 같은 표준 규격 무음 클립 인자(스트림 정규화).
@@ -518,6 +556,14 @@ public static class PhotoStoryComposer
     /// </summary>
     public static string[] BuildVideoClipArgs(string videoPath, double durationSec, int width, int height, bool cinematicGrade, string outputPath,
                                               PhotoStoryRenderProfile profile, bool fill, string? toneFilter, bool lowResAiVideo)
+        => BuildVideoClipArgs(videoPath, durationSec, width, height, cinematicGrade, outputPath, profile, fill, toneFilter, lowResAiVideo, PhotoStoryLook.Classic);
+
+    /// <summary>
+    /// <see cref="BuildVideoClipArgs(string, double, int, int, bool, string, PhotoStoryRenderProfile, bool, string?, bool)"/> + 🎞 필름 질감 · ✨ 라이트 릭(마감 체인 뒤).
+    /// 영상은 자체 움직임이 있으므로 다이내믹 모션·핸드헬드는 걸지 않는다. <see cref="PhotoStoryLook.Classic"/> = 종전 그래프.
+    /// </summary>
+    public static string[] BuildVideoClipArgs(string videoPath, double durationSec, int width, int height, bool cinematicGrade, string outputPath,
+                                              PhotoStoryRenderProfile profile, bool fill, string? toneFilter, bool lowResAiVideo, PhotoStoryLook look)
     {
         ArgumentNullException.ThrowIfNull(videoPath);
         ArgumentNullException.ThrowIfNull(outputPath);
@@ -527,7 +573,8 @@ public static class PhotoStoryComposer
         var frames = MotionFilterCompiler.StillFrameCount(d, MotionFilterCompiler.StandardFps).ToString(Inv);
         var pre = "fps=" + MotionFilterCompiler.StandardFps.ToString(Inv) + ",setpts=PTS-STARTPTS";
         var graph = BuildFitChain(w, h, 1, fill, 0.5, 0.5, pre) + ",tpad=stop_mode=clone:stop_duration=" + d.ToString("0.##", Inv)
-                  + ToneSegment(toneFilter) + FinishSegment(cinematicGrade, profile, lowResAiVideo) + ",format=" + MotionFilterCompiler.StandardPixFmt + "[psv]";
+                  + ToneSegment(toneFilter) + FinishSegment(cinematicGrade, profile, lowResAiVideo) + OverlaySegment(look, cinematicGrade, d)
+                  + ",format=" + MotionFilterCompiler.StandardPixFmt + "[psv]";
         return ClipArgs(videoPath, graph, frames, profile, outputPath);
     }
 
@@ -924,6 +971,7 @@ public sealed class PhotoStoryService
             for (var i = 0; i < n; i++) if (audible[i]) clipAudio.Add(new CutSourceAudio(i, Path.GetFullPath(cards[i].ImagePath)));
 
             // ① 사진별 클립 병렬 렌더 — state[0] = 다음 작업 번호 · state[1] = 첫 실패 번호(-1 = 없음) · state[2] = 완료 수 · state[3] = 피사체 추적 장수
+            var look = PhotoStoryLook.From(project);   // 🎬 순수 로컬 시네마틱 룩(CPU 필터만)
             var state = new[] { -1, -1, 0, 0 };
             progress?.Report(new PhotoStoryProgress("사진 클립 렌더", 0, n));
             async Task WorkerAsync()
@@ -940,14 +988,14 @@ public sealed class PhotoStoryService
                         if (cards[i].IsVideo)
                         {
                             var lowRes = !profile.FastPreview && await SafeLowResVideoAsync(videoProber, cards[i], ffmpeg, media, ct).ConfigureAwait(false);   // 🎬 ≤768×432 AI 영상 = cas 0.48
-                            args = PhotoStoryComposer.BuildVideoClipArgs(media, cards[i].DurationSec, w, h, project.CinematicGrade, clips[i], profile, project.FillFrame, toneFilters[i], lowRes);   // 🎬 스트림 정규화
+                            args = PhotoStoryComposer.BuildVideoClipArgs(media, cards[i].DurationSec, w, h, project.CinematicGrade, clips[i], profile, project.FillFrame, toneFilters[i], lowRes, look);   // 🎬 스트림 정규화 + 🎞 오버레이
                         }
                         else
                         {
                             var focal = await SafeFocalAsync(focalAnalyzer, ffmpeg, media, workDir, ct).ConfigureAwait(false);   // 🎯 피사체 중심(실패 = 정중앙)
                             if (focal.Confidence > 0 && focal.Aspect > 0 && !focal.IsCenter) Interlocked.Increment(ref state[3]);
                             args = PhotoStoryComposer.BuildStillClipArgs(media, PhotoStoryComposer.InCutMotionKey(cards, i),
-                                cards[i].DurationSec, w, h, project.CinematicGrade, clips[i], profile, project.FillFrame, focal, toneFilters[i]);
+                                cards[i].DurationSec, w, h, project.CinematicGrade, clips[i], profile, project.FillFrame, focal, toneFilters[i], look);   // 🎥 다이내믹 · 🤲 핸드헬드 · 🎞 오버레이
                         }
                         ok = args is not null && await _run(ffmpeg, args, ct).ConfigureAwait(false) && File.Exists(clips[i]) && new FileInfo(clips[i]).Length > 0;
                     }

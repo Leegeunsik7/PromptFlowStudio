@@ -862,7 +862,8 @@ public sealed class PhotoStoryNextGenTests : IDisposable
         Assert.DoesNotContain("wan22.mp4", focalAsked);
         var clips = calls.Where(IsClip).OrderBy(a => a[^1], StringComparer.Ordinal).ToList();
         Assert.Equal(4, clips.Count);
-        Assert.Contains("x='(iw-iw/zoom)*0.8':y='(ih-ih/zoom)*0.3'", Graph(clips[0]));                             // 16:9 사진 → 캔버스 좌표 그대로
+        Assert.Contains("x='clip((iw-iw/zoom)*0.8+iw*", Graph(clips[0]));                                         // 16:9 사진 → 캔버스 좌표 그대로(🤲 핸드헬드 흔들림 가산)
+        Assert.Contains("y='clip((ih-ih/zoom)*0.3+ih*", Graph(clips[0]));
         Assert.Contains("tpad=stop_mode=clone", Graph(clips[1]));                                                  // 🎬 영상 컷 = 정규화
         Assert.DoesNotContain("zoompan", Graph(clips[1]));
         Assert.All(clips, a => Assert.Equal("veryfast", a[Array.IndexOf(a, "-preset") + 1]));

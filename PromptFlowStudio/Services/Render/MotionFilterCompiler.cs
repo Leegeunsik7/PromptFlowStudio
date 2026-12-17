@@ -9,6 +9,13 @@ namespace PromptFlowStudio.Services.Render;
 /// <summary>모션 1프레임의 가상 카메라 상태 — 줌 배율(≥1) · 크롭 창 위치(여유 폭/높이 대비 0..1, 0.5 = 중앙) · 수평 블러 여부.</summary>
 public readonly record struct MotionSample(double Zoom, double XFrac, double YFrac, bool Blur);
 
+/// <summary>📸 정지 사진 모션 스타일 — 🎥 다이내믹(강한 가감속·큰 이동 폭) · 🤲 핸드헬드 카메라 호흡. 둘 다 false(<c>default</c>) = 종전 식.</summary>
+public readonly record struct StillMotionStyle(bool Dynamic, bool Handheld)
+{
+    public static StillMotionStyle Classic => default;
+    public static StillMotionStyle Cinematic => new(true, true);
+}
+
 /// <summary>
 /// [PromptFlowStudio #13] <see cref="CinematicMotionPresets"/> 이징 수식 → FFmpeg 필터 표현식 컴파일러(순수 BCL · 문자열 조립만).
 ///   ▸ 컷 단위 카메라 모션: <c>zoompan</c>(<c>d=1</c> — 입력 1프레임당 출력 1프레임, 진행도 = <c>on/프레임수</c>)의 <c>z/x/y</c> 식으로 변환.
@@ -138,9 +145,22 @@ public static class MotionFilterCompiler
         if (preset is null || width < 16 || height < 16 || !double.IsFinite(fps) || fps < 1 || fps > 240) return null;
         var w = width & ~1;
         var h = height & ~1;
-        double fx = NormalizeFocal(focalX), fy = NormalizeFocal(focalY);
-        string z, x = FocalOffsetExpr(true, fx), y = FocalOffsetExpr(false, fy);
-        string? tail = null;
+        if (!TryPresetExpr(preset, fps, NormalizeFocal(focalX), NormalizeFocal(focalY), out var z, out var x, out var y, out var tail)) return null;
+        var f = new StringBuilder(z.Length + x.Length + y.Length + 128);
+        if (w <= SupersampleMaxWidth) f.Append("scale=iw*2:ih*2:flags=bicubic,");
+        f.Append("zoompan=z='").Append(z).Append("':x='").Append(x).Append("':y='").Append(y).Append("':d=1:s=")
+         .Append(w.ToString(Inv)).Append('x').Append(h.ToString(Inv)).Append(":fps=").Append(Num(fps));
+        if (tail is not null) f.Append(tail);
+        f.Append(",setsar=1,format=yuv420p");
+        return f.ToString();
+    }
+
+    // 프리셋 5종의 zoompan z/x/y 식 + 꼬리 필터(휩 팬 블러). 진행도는 프리셋 기본 길이 기준.
+    private static bool TryPresetExpr(CinematicMotionPreset preset, double fps, double fx, double fy, out string z, out string x, out string y, out string? tail)
+    {
+        x = FocalOffsetExpr(true, fx);
+        y = FocalOffsetExpr(false, fy);
+        tail = null;
         switch (preset.Kind)
         {
             case CinematicMotionKind.Overshoot:
@@ -179,15 +199,10 @@ public static class MotionFilterCompiler
                 break;
             }
             default:
-                return null;
+                z = "1";
+                return false;
         }
-        var f = new StringBuilder(z.Length + x.Length + y.Length + 128);
-        if (w <= SupersampleMaxWidth) f.Append("scale=iw*2:ih*2:flags=bicubic,");
-        f.Append("zoompan=z='").Append(z).Append("':x='").Append(x).Append("':y='").Append(y).Append("':d=1:s=")
-         .Append(w.ToString(Inv)).Append('x').Append(h.ToString(Inv)).Append(":fps=").Append(Num(fps));
-        if (tail is not null) f.Append(tail);
-        f.Append(",setsar=1,format=yuv420p");
-        return f.ToString();
+        return true;
     }
 
     /// <summary>휩 팬 컷 전환(크로스페이드 합본용) — 0.3초 <c>xfade=slideleft</c>. <paramref name="offsetSec"/> = 앞 컷에서 전환이 시작되는 시각.</summary>
@@ -419,6 +434,160 @@ public static class MotionFilterCompiler
         if (preset.Kind is CinematicMotionKind.Overshoot or CinematicMotionKind.Stagger or CinematicMotionKind.WhipPan)
             f = f.Replace("zoompan=z='", "zoompan=z='" + Num(StillDriftZoom) + "*on/" + n + "+", StringComparison.Ordinal);
         return f;
+    }
+
+    // ───────────── 🎥 다이내믹 스틸 모션(상업 CF 톤 가감속) + 🤲 핸드헬드 카메라 호흡 ─────────────
+
+    /// <summary>다이내믹 줌 인/아웃 총 변화량(1.00 ↔ 1.20) · 오빗 줌/호흡 푸시 · 패럴랙스 시작/추가 줌 · 오버슈트 진입 줌 · 안착 뒤 푸시 인.</summary>
+    public const double DynamicZoomAmount = 0.20, DynamicOrbitZoom = 1.16, DynamicOrbitBreath = 0.05,
+                        DynamicParallaxBaseZoom = 1.12, DynamicParallaxExtraZoom = 0.10, DynamicOvershootAmplitude = 0.18, DynamicDriftZoom = 0.07;
+    /// <summary>핸드헬드 흔들림 진폭(캔버스 폭/높이 비율 · 두 사인 합의 1차 항) · 줌 호흡 진폭 · 줌 1 에서도 흔들 여유를 주는 기본 줌.</summary>
+    public const double HandheldAmpX = 0.0045, HandheldAmpY = 0.0035, HandheldBreathZoom = 0.006, HandheldHeadroomZoom = 0.03;
+    /// <summary>핸드헬드 주기(초) — 서로 소에 가까운 주기를 섞어 기계적인 반복이 보이지 않게 한다.</summary>
+    public const double HandheldPeriodX1 = 4.3, HandheldPeriodX2 = 2.9, HandheldPeriodY1 = 5.1, HandheldPeriodY2 = 3.3, HandheldBreathPeriod = 3.7;
+
+    /// <summary>C# 기준 구현 — 다이내믹 가감속(easeInOutCubic). 부드러운 줌의 easeInOutSine 보다 출발·안착이 느리고 가운데가 빨라 '밀어 붙이는' 카메라가 된다.</summary>
+    public static double DynamicEase(double p)
+    {
+        p = double.IsFinite(p) ? Math.Clamp(p, 0, 1) : 0;
+        return p < 0.5 ? 4 * p * p * p : 1 - Math.Pow(-2 * p + 2, 3) / 2;
+    }
+
+    /// <summary>
+    /// C# 기준 구현 — 컷 시작 후 <paramref name="tSec"/> 초의 핸드헬드 흔들림. DX/DY = 캔버스 폭/높이 대비 이동 비율, DZ = 줌 가산량(헤드룸 포함).
+    /// <see cref="CompileStill(string?, int, int, double, double, double, double, StillMotionStyle)"/> 의 핸드헬드 항과 1:1.
+    /// </summary>
+    public static (double DX, double DY, double DZ) HandheldOffset(double tSec)
+    {
+        var t = double.IsFinite(tSec) && tSec > 0 ? tSec : 0;
+        var dx = HandheldAmpX * (Math.Sin(2 * Math.PI * t / HandheldPeriodX1) + 0.5 * Math.Sin(2 * Math.PI * t / HandheldPeriodX2 + 1.3));
+        var dy = HandheldAmpY * (Math.Sin(2 * Math.PI * t / HandheldPeriodY1 + 0.7) + 0.5 * Math.Sin(2 * Math.PI * t / HandheldPeriodY2 + 2.1));
+        var dz = HandheldHeadroomZoom + HandheldBreathZoom * Math.Sin(2 * Math.PI * t / HandheldBreathPeriod);
+        return (dx, dy, dz);
+    }
+
+    /// <summary>
+    /// 📸 <see cref="CompileStill(string?, int, int, double, double, double, double)"/> + 🎥 다이내믹 모션 · 🤲 핸드헬드 호흡(<paramref name="style"/>).
+    ///   ▸ 다이내믹: 줌 인/아웃 0.20 · easeInOutCubic. 오빗(1.16 + 중반 호흡 푸시) · 패럴랙스(1.12 → 1.22 · 가로 전폭 팬)는 컷 전체에 걸쳐 가감속,
+    ///     오버슈트는 진입 줌 0.18 + 안착 뒤 푸시 인 0.07. 스태거·휩 팬은 종전 식.
+    ///   ▸ 핸드헬드: 줌 +0.03 헤드룸 위에 두 사인 합 미세 흔들림(가로 ±0.68% · 세로 ±0.53%) + 줌 호흡 ±0.006. 크롭 창은 <c>clip</c> 으로 화면 안에 묶는다.
+    /// 둘 다 꺼지면 종전 식과 문자열까지 동일. 키 불명 · 이상치는 null.
+    /// </summary>
+    public static string? CompileStill(string? motionKey, int width, int height, double fps, double durationSec, double focalX, double focalY, StillMotionStyle style)
+    {
+        if (!style.Dynamic && !style.Handheld) return CompileStill(motionKey, width, height, fps, durationSec, focalX, focalY);
+        if (width < 16 || height < 16 || !double.IsFinite(fps) || fps < 1 || fps > 240 || !double.IsFinite(durationSec) || durationSec <= 0) return null;
+        var frames = StillFrameCount(durationSec, fps);
+        var n = frames.ToString(Inv);
+        double fx = NormalizeFocal(focalX), fy = NormalizeFocal(focalY);
+        var p = "clip(on/" + Math.Max(1, frames - 1).ToString(Inv) + ",0,1)";   // 컷 전체 진행도
+        string z, x, y;
+        string? tail = null;
+        var zoomIn = string.Equals(motionKey, ZoomInKey, StringComparison.OrdinalIgnoreCase);
+        if (zoomIn || string.Equals(motionKey, ZoomOutKey, StringComparison.OrdinalIgnoreCase))
+        {
+            var e = style.Dynamic ? CubicInOutExpr(p) : "(1-cos(PI*" + p + "))/2";
+            var amt = Num(style.Dynamic ? DynamicZoomAmount : SmoothZoomAmount);
+            z = zoomIn ? "1+" + amt + "*(" + e + ")" : "1+" + amt + "*(1-(" + e + "))";
+            x = FocalOffsetExpr(true, fx);
+            y = FocalOffsetExpr(false, fy);
+        }
+        else
+        {
+            var preset = CinematicMotionPresets.FindByKey(motionKey);
+            if (preset is null) return null;
+            if (style.Dynamic && preset.Kind == CinematicMotionKind.Orbit)
+            {
+                var e = CubicInOutExpr(p);
+                var a = "2*PI*(" + e + ")";
+                z = Num(DynamicOrbitZoom) + "+" + Num(DynamicOrbitBreath) + "*sin(PI*(" + e + "))";
+                x = "(iw-iw/zoom)*(" + Num(fx) + "+" + Num(Math.Min(fx, 1 - fx)) + "*cos(" + a + "))";
+                y = "(ih-ih/zoom)*(" + Num(fy) + "+" + Num(Math.Min(fy, 1 - fy)) + "*sin(" + a + "))";
+            }
+            else if (style.Dynamic && preset.Kind == CinematicMotionKind.Parallax)
+            {
+                var e = CubicInOutExpr(p);
+                z = Num(DynamicParallaxBaseZoom) + "+" + Num(DynamicParallaxExtraZoom) + "*(" + e + ")";
+                x = "(iw-iw/zoom)*(" + e + ")";
+                y = FocalOffsetExpr(false, fy);
+            }
+            else if (style.Dynamic && preset.Kind == CinematicMotionKind.Overshoot)
+            {
+                z = Num(DynamicDriftZoom) + "*on/" + n + "+" + Num(OvershootRestZoom) + "+" + Num(DynamicOvershootAmplitude) + "*(1-("
+                  + EaseExpr(preset.Kind, Progress(preset.DefaultDurationSec, fps, 0)) + "))";
+                x = FocalOffsetExpr(true, fx);
+                y = FocalOffsetExpr(false, fy);
+            }
+            else
+            {
+                if (!TryPresetExpr(preset, fps, fx, fy, out z, out x, out y, out tail)) return null;
+                if (preset.Kind is CinematicMotionKind.Overshoot or CinematicMotionKind.Stagger or CinematicMotionKind.WhipPan)
+                    z = Num(StillDriftZoom) + "*on/" + n + "+" + z;
+            }
+        }
+        if (style.Handheld)
+        {
+            z = Num(HandheldHeadroomZoom) + "+" + Num(HandheldBreathZoom) + "*sin(2*PI*on/" + Num(HandheldBreathPeriod * fps) + ")+" + z;
+            x = "clip(" + x + "+iw*" + Num(HandheldAmpX) + "*(sin(2*PI*on/" + Num(HandheldPeriodX1 * fps) + ")+0.5*sin(2*PI*on/" + Num(HandheldPeriodX2 * fps) + "+1.3)),0,iw-iw/zoom)";
+            y = "clip(" + y + "+ih*" + Num(HandheldAmpY) + "*(sin(2*PI*on/" + Num(HandheldPeriodY1 * fps) + "+0.7)+0.5*sin(2*PI*on/" + Num(HandheldPeriodY2 * fps) + "+2.1)),0,ih-ih/zoom)";
+        }
+        var f = new StringBuilder(z.Length + x.Length + y.Length + 160);
+        f.Append("zoompan=z='").Append(z).Append("':x='").Append(x).Append("':y='").Append(y).Append("':d=").Append(n).Append(":s=")
+         .Append((width & ~1).ToString(Inv)).Append('x').Append((height & ~1).ToString(Inv)).Append(":fps=").Append(Num(fps));
+        if (tail is not null) f.Append(tail);
+        f.Append(",setsar=1,format=yuv420p");
+        return f.ToString();
+    }
+
+    private static string CubicInOutExpr(string p) => "if(lt(" + p + ",0.5),4*pow(" + p + ",3),1-pow(-2*" + p + "+2,3)/2)";
+
+    // ───────────── 🎞 시네마틱 마감 오버레이 — 비네팅 · 필름 그레인 · 컷 진입/이탈 라이트 릭 플래시(CPU 필터만 · VRAM 0) ─────────────
+
+    /// <summary>은은한 비네팅(색보정의 <c>PI/6</c> 보다 약함 — 색보정이 꺼졌을 때만 단독으로 건다) · 휘도 전용 시간축 필름 그레인.</summary>
+    public const string FilmVignetteFilter = "vignette=angle=PI/7", FilmGrainFilter = "noise=c0s=5:c0f=t+u";
+    /// <summary>라이트 릭 전환 총 길이(컷 경계 앞 0.2초 + 뒤 0.2초) · 컷 한쪽 구간.</summary>
+    public const double LightLeakSec = 0.4, LightLeakHalfSec = 0.2;
+    /// <summary>라이트 릭 피크 — 밝기 가산 · 채도 배율 증가 · 감마(R 올림 · G 약간 · B 내림 = 따뜻한 필름 번짐).</summary>
+    public const double LightLeakBrightness = 0.10, LightLeakSaturation = 0.12, LightLeakGammaR = 0.30, LightLeakGammaG = 0.10, LightLeakGammaB = 0.15;
+
+    /// <summary>
+    /// C# 기준 구현 — 컷 시작 후 <paramref name="tSec"/> 초의 라이트 릭 세기(0..1). 진입 0.2초·이탈 0.2초에 제곱 감쇠, 겹치면 1 로 상한.
+    /// 앞 컷 이탈 상승 + 뒤 컷 진입 감쇠가 이어져 컷 경계에 0.4초 따뜻한 플래시가 생긴다.
+    /// </summary>
+    public static double LightLeakEnvelope(double tSec, double durationSec)
+    {
+        if (!double.IsFinite(tSec) || !double.IsFinite(durationSec) || durationSec <= 0) return 0;
+        var a = Math.Max(0, 1 - tSec / LightLeakHalfSec);
+        var b = Math.Max(0, 1 - (durationSec - tSec) / LightLeakHalfSec);
+        return Math.Min(1, a * a + b * b);
+    }
+
+    /// <summary>
+    /// 🎞 클립 1개 시네마틱 오버레이 체인 — [라이트 릭 <c>eq</c>(프레임별 식)] → [비네팅] → [필름 그레인]. 모두 CPU 단일 패스 필터라 VRAM 부담이 없다.
+    /// <paramref name="addVignette"/> 는 색보정(이미 비네팅 포함)이 꺼졌을 때만 true 로 준다. 아무것도 없으면 빈 문자열.
+    /// </summary>
+    public static string CompileCinematicOverlay(bool filmTexture, bool addVignette, bool lightLeak, double durationSec)
+    {
+        var sb = new StringBuilder(320);
+        if (lightLeak && double.IsFinite(durationSec) && durationSec > 0)
+        {
+            var d = Num(durationSec);
+            var h = Num(LightLeakHalfSec);
+            var l = "min(1,pow(max(0,1-t/" + h + "),2)+pow(max(0,1-(" + d + "-t)/" + h + "),2))";
+            sb.Append("eq=brightness='").Append(Num(LightLeakBrightness)).Append('*').Append(l)
+              .Append("':saturation='1+").Append(Num(LightLeakSaturation)).Append('*').Append(l)
+              .Append("':gamma_r='1+").Append(Num(LightLeakGammaR)).Append('*').Append(l)
+              .Append("':gamma_g='1+").Append(Num(LightLeakGammaG)).Append('*').Append(l)
+              .Append("':gamma_b='1-").Append(Num(LightLeakGammaB)).Append('*').Append(l)
+              .Append("':eval=frame");
+        }
+        if (filmTexture)
+        {
+            if (addVignette) { if (sb.Length > 0) sb.Append(','); sb.Append(FilmVignetteFilter); }
+            if (sb.Length > 0) sb.Append(',');
+            sb.Append(FilmGrainFilter);
+        }
+        return sb.ToString();
     }
 
     /// <summary>컷 1개 모션 선렌더 인자 — 영상만 <c>libx264</c> 재인코딩, 오디오는 있으면 그대로 복사.</summary>

@@ -1,16 +1,15 @@
-# STATUS (2026-12-07) 🎬 첫 GPU 렌더 직전 마감 — Undo 포커스 가드 · 저해상도 AI 영상 카드 cas 0.48 · 사전 스모크
+# STATUS (2026-12-17) 🎬 순수 로컬 시네마틱 모션 엔진 — 다이내믹 스틸 모션 · 핸드헬드 호흡 · 필름 질감 · 라이트 릭 전환
 ## 기준
-- `master` 2837bd5 위 커밋 · `origin/master` + `origin/main` 동기화
+- `master` 804b3c3 위 커밋
 ## 변경
-- ↩ `promptflow.js` `pfsPhotoStoryUndoGuard`: `[data-photo-story]` 안 INPUT(텍스트형)·TEXTAREA·contenteditable 포커스 시 Ctrl+Z/Y/Shift+Z 를 window 캡처 단계에서 전파 차단(preventDefault 없음 → 브라우저 텍스트 되돌리기). 카드 그리드·배경·슬라이더·체크박스는 카드 히스토리 Undo/Redo 유지
-- 🔬 `PhotoStoryComposer.IsLowResAiVideoCard` + `BuildFinishChain(.., lowResAiVideo)` + `BuildVideoClipArgs(.., lowResAiVideo)`: 영상 카드 소스 ≤768×432(세로형 포함)면 클립 마감 `gradfun → cas 0.48`. 스틸·고해상도 영상·해상도 불명·⚡프리뷰는 종전대로
-- `PhotoStoryService.VideoSourceProber`(기본 = `MediaProbeCache` 통합 프로브, 영상 카드만 · 실패 = 0.35)
-- 🧪 `Verify_Before_First_Run.bat`: ① Release exe ② `comfy_wan_cli.py` + `--turbo`/`--encoder` ③ `h264_nvenc` 1초 720p 실인코딩 · 종료코드 = FAIL 수
+- 🎥 `MotionFilterCompiler.CompileStill(.., StillMotionStyle)`: 다이내믹 = 줌 0.20 easeInOutCubic · 오빗 1.16+호흡 0.05(컷 전체 가감속 회전) · 패럴랙스 1.12→1.22 · 오버슈트 진입 0.18 + 안착 푸시 0.07. 스태거·휩 팬 종전 식
+- 🤲 핸드헬드: 줌 헤드룸 +0.03 · 호흡 ±0.006(3.7초) · 두 사인 합 흔들림(가로 ±0.68% · 세로 ±0.53%) · `clip` 으로 크롭 창 고정. C# 기준 `DynamicEase` · `HandheldOffset`
+- 🎞 `CompileCinematicOverlay`: 라이트 릭 `eq`(eval=frame · 진입/이탈 0.2초 제곱 감쇠 = 경계 0.4초 웜 플래시) → 비네팅 `PI/7`(색보정 OFF 시만) → 휘도 그레인 `noise=c0s=5:c0f=t+u`. 마감(선명화) 뒤 · CPU 필터만(VRAM 0)
+- `PhotoStoryLook` + 프로젝트 토글 4종(`DynamicMotion`·`HandheldDrift`·`FilmTexture`·`LightLeak`, 기본 ON) · 사진/영상 클립 새 오버로드(`Classic` = 종전 그래프 문자열 동일) · UI "시네마틱 모션 · 마감" 행
 ## 검증
 - Release `-warnaserror` **0W/0E**
-- 필터 테스트(PhotoStory · ZeroTrust · Mastering · Turbo): **196/196** · (LowSpec · Stitch): **114/114** PASS
-- 신규 회귀 3건(`PhotoStoryNextGenTests`): `LowResAiVideoCard_UsesTurboSharpen048_StillsAndHighResVideoKeep035` · `Render_LowResAiVideoCard_GetsCas048_HighResVideoAndStillsKeep035` · `PromptflowJs_PhotoStoryUndoGuard_LetsTextInputsKeepNativeUndo`
-- 스모크 배치 실측: 3항목 OK · 0.93초 · exit 0
+- 전체 스위트(PFS_FFMPEG 실 ffmpeg): **2,370/2,370** PASS (11 m 8 s)
+- 신규 `PhotoStoryCinematicLookTests` 7건(실 ffmpeg: 진입/이탈 프레임 밝기 > 중간 +4 · 48프레임 보존 · 종전 대비 화면 변화)
+- 기존 2건 단언을 기본 ON 문자열로 갱신(`PhotoStoryTests` 20장 렌더 · `PhotoStoryNextGenTests` 하이브리드 포커스)
 ## 편차 / 미검증
-- 포토 스토리 영상 카드는 여전히 `.mp4`만 수용(`.mov`/`.mkv` 미지원 · 판정은 `IsVideo` 기반이라 확장 시 자동 적용)
-- 전체 스위트 미실행(직전 2,359/2,359 기준) · JS 가드 실브라우저 육안 확인 · MAUI 빌드 미실행
+- 라이트 릭은 컷 단위 eq 플래시(블룸 블러 없음) · 실영상 육안 확인 · MAUI 빌드 미실행
