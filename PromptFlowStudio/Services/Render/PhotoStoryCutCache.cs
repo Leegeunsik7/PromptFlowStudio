@@ -63,6 +63,36 @@ public static class PhotoStoryCutCache
 
     public static string EntryPath(string dir, string key) => Path.Combine(dir, key + Extension);
 
+    /// <summary>♻ 합본 렌더 세그먼트(휩 팬 묶음 · 모션 세그먼트) 캐시 접미사 — 같은 폴더 · 같은 상한(<see cref="Trim"/>)을 쓴다.</summary>
+    public const string SegmentExtension = ".ts";
+    /// <summary>세그먼트 키 스키마 표지 — 세그먼트 규격이 바뀌면 올려 일괄 무효화.</summary>
+    public const string SegmentKeySchema = "pfs-seg-v1";
+    /// <summary>🌫 대기 레이어 캐시 파일 패턴(<see cref="PhotoStoryAtmosphereLayers.LayerFileName"/>) — <see cref="Trim"/> 상한에 함께 든다.</summary>
+    public const string LayerPattern = "atmo_*.nut";
+
+    /// <summary>
+    /// 세그먼트 캐시 키(SHA-256 16진 64자) — 스키마 + 세그먼트 렌더 인자. 입력 경로 자리는 그 입력 클립의 컷 캐시 키(<paramref name="inputKeys"/> — 내용이 같으면 같은 키)로,
+    /// 출력 경로는 고정 표지로 바꾼다 → 작업 폴더 이름이 달라도 같은 컷 · 같은 인자면 같은 키. 입력 키가 하나라도 없으면 null(캐시 안 함).
+    /// </summary>
+    public static string? ComputeSegmentKey(IReadOnlyList<string> args, IReadOnlyList<string> inputs, IReadOnlyList<string?> inputKeys, string outputPath)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+        ArgumentNullException.ThrowIfNull(inputs);
+        ArgumentNullException.ThrowIfNull(inputKeys);
+        if (inputs.Count == 0 || inputs.Count != inputKeys.Count) return null;
+        for (var k = 0; k < inputKeys.Count; k++) if (string.IsNullOrEmpty(inputKeys[k])) return null;
+        var sb = new StringBuilder(2048);
+        sb.Append(SegmentKeySchema);
+        for (var i = 0; i < args.Count; i++)
+        {
+            var a = args[i];
+            var at = -1;
+            for (var k = 0; k < inputs.Count && at < 0; k++) if (string.Equals(a, inputs[k], StringComparison.Ordinal)) at = k;
+            sb.Append('\u001f').Append(at >= 0 ? "<in:" + inputKeys[at] + ">" : string.Equals(a, outputPath, StringComparison.Ordinal) ? "<out>" : a);
+        }
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString()))).ToLowerInvariant();
+    }
+
     /// <summary>🗂 프로브 메타 사이드카 접미사 — 캐시 클립의 통합 ffprobe JSON(해상도 · 길이 · 스트림 규격). 적중 시 ffprobe 생략용.</summary>
     public const string ProbeExtension = ".probe.json";
 
@@ -111,11 +141,14 @@ public static class PhotoStoryCutCache
     }
 
     /// <summary>적중 시 캐시 클립을 <paramref name="destination"/> 으로 복사하고 수정 시각을 갱신(LRU). 없음/빈 파일/IO 실패는 false.</summary>
-    public static bool TryRestore(string dir, string key, string destination)
+    public static bool TryRestore(string dir, string key, string destination) => TryRestore(dir, key, destination, Extension);
+
+    /// <summary><see cref="TryRestore(string, string, string)"/> + 항목 접미사(<see cref="Extension"/> 컷 · <see cref="SegmentExtension"/> 세그먼트).</summary>
+    public static bool TryRestore(string dir, string key, string destination, string extension)
     {
         try
         {
-            var src = new FileInfo(EntryPath(dir, key));
+            var src = new FileInfo(Path.Combine(dir, key + extension));
             if (!src.Exists || src.Length <= 0) return false;
             File.Copy(src.FullName, destination, overwrite: true);
             try { src.LastWriteTimeUtc = DateTime.UtcNow; } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
@@ -129,7 +162,10 @@ public static class PhotoStoryCutCache
     }
 
     /// <summary>방금 렌더한 클립을 캐시에 저장(임시 파일 → 원자적 교체). 실패는 false(렌더 결과에는 영향 없음).</summary>
-    public static bool Store(string dir, string key, string renderedClip)
+    public static bool Store(string dir, string key, string renderedClip) => Store(dir, key, renderedClip, Extension);
+
+    /// <summary><see cref="Store(string, string, string)"/> + 항목 접미사(<see cref="Extension"/> 컷 · <see cref="SegmentExtension"/> 세그먼트).</summary>
+    public static bool Store(string dir, string key, string renderedClip, string extension)
     {
         string? tmp = null;
         try
@@ -138,7 +174,7 @@ public static class PhotoStoryCutCache
             tmp = Path.Combine(dir, key + ".tmp-" + Guid.NewGuid().ToString("N")[..8]);
             File.Copy(renderedClip, tmp, overwrite: true);
             if (File.Exists(ProbePath(dir, key))) File.Delete(ProbePath(dir, key));   // 🗂 덮어쓰는 클립의 낡은 프로브 메타는 버린다(새 메타는 StoreProbe)
-            File.Move(tmp, EntryPath(dir, key), overwrite: true);
+            File.Move(tmp, Path.Combine(dir, key + extension), overwrite: true);
             tmp = null;
             return true;
         }
@@ -160,7 +196,8 @@ public static class PhotoStoryCutCache
         {
             var di = new DirectoryInfo(dir);
             if (!di.Exists) return 0;
-            var files = di.GetFiles("*" + Extension);
+            // 컷 클립 + 🗂 세그먼트 + 🌫 대기 레이어 — 한 상한 안에서 오래된 것부터(사이드카 · 임시 파일은 대상 아님)
+            FileInfo[] files = [.. di.GetFiles("*" + Extension), .. di.GetFiles("*" + SegmentExtension), .. di.GetFiles(LayerPattern)];
             long total = 0;
             for (var i = 0; i < files.Length; i++) total += files[i].Length;
             if (total <= maxBytes && files.Length <= maxFiles) return 0;

@@ -135,8 +135,17 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
     /// </summary>
     private static async Task<(PhotoStoryResult Result, double Seconds)> RenderAsync(string ff, PhotoStoryProject project, string output, GpuEncodeRunner gpu,
                                                                                      PhotoStoryRenderProfile profile, bool intermediate, StringBuilder? diag, bool lossless = false,
-                                                                                     StitchBgm? bgm = null, bool baseline = false, int cutLimit = 0, string? cacheDir = null, bool atmosphereLayers = true)
+                                                                                     StitchBgm? bgm = null, bool baseline = false, int cutLimit = 0, string? cacheDir = null, bool atmosphereLayers = true,
+                                                                                     Action<string, string, double, double>? span = null, Stopwatch? clock = null)
     {
+        // ⏱ 비-ffmpeg 단계 타임라인(프로브 · 라우드니스 · 분석 · 진행 보고) — span(단계, 이름, 시작초, 끝초). 없으면 그대로 통과.
+        async Task<T> Timed<T>(string stage, string name, Func<Task<T>> body)
+        {
+            if (span is null || clock is null) return await body();
+            var s = clock.Elapsed.TotalSeconds;
+            try { return await body(); }
+            finally { span(stage, name, s, clock.Elapsed.TotalSeconds); }
+        }
         FfmpegRunner run = async (exe, a0, c) =>
         {
             try { return await RunTraced(exe, a0, c); }
@@ -173,27 +182,27 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
         Func<BrandOutro?, FFmpegVideoStitchService> stitcher = outro => new FFmpegVideoStitchService(() => ff, run, async (f, v, c) =>
         {
             var sw = Stopwatch.StartNew();
-            var p = (await MediaProbeCache.Shared.GetAsync(f, v, c))?.Probe;
+            var p = await Timed("x:probe", Path.GetFileName(v), async () => (await MediaProbeCache.Shared.GetAsync(f, v, c))?.Probe);
             if (diag is not null) lock (diag) diag.Append("probe ").Append(Path.GetFileName(v)).Append(p is null ? " NULL " : " ok ").Append(sw.Elapsed.TotalSeconds.ToString("0.00", Inv)).Append("s\n");
             return p;
         })
         {
             BrandOutroProvider = () => outro,
             ParallelAudioMastering = !baseline,   // baseline = dceaeaa 동작(BGM 직렬 믹스)
-            DurationProber = static async (f, v, c) => (await MediaProbeCache.Shared.GetAsync(f, v, c))?.DurationSec,
-            StreamSpecProber = static async (f, v, c) => (await MediaProbeCache.Shared.GetAsync(f, v, c))?.Spec,
+            DurationProber = async (f, v, c) => await Timed("x:dur", Path.GetFileName(v), async () => (await MediaProbeCache.Shared.GetAsync(f, v, c))?.DurationSec),
+            StreamSpecProber = async (f, v, c) => await Timed("x:spec", Path.GetFileName(v), async () => (await MediaProbeCache.Shared.GetAsync(f, v, c))?.Spec),
             // 앱 기본 실행기와 같은 2패스 라운드니스 실측(주입 실행기는 실측기가 꺼져 1패스로 빠진다)
-            LoudnessProber = static async (f, measureArgs, c) =>
+            LoudnessProber = async (f, measureArgs, c) => await Timed("x:loud", Path.GetFileName(measureArgs[^1]), async () =>
             {
                 var r = await RunAsync(f, measureArgs);
                 return r.Code == 0 ? FFmpegVideoStitchService.ParseLoudnormJson(r.Err) : null;
-            },
+            }),
         };
         var service = new PhotoStoryService(() => ff, run, stitcher)
         {
-            FocalAnalyzer = static (f, img, dir, c) => ImageFocalPointAnalyzer.AnalyzeFileAsync(f, img, dir, c),
-            ToneAnalyzer = static (f, media, dir, c) => SceneColorHarmonizer.AnalyzeFileAsync(f, media, dir, c),
-            DeliveryProber = static (f, path, c) => PhotoStoryDeliveryGate.ProbeFileAsync(f, path, c),
+            FocalAnalyzer = (f, img, dir, c) => Timed("x:focal", Path.GetFileName(img), () => ImageFocalPointAnalyzer.AnalyzeFileAsync(f, img, dir, c)),
+            ToneAnalyzer = (f, media, dir, c) => Timed("x:tone", Path.GetFileName(media), () => SceneColorHarmonizer.AnalyzeFileAsync(f, media, dir, c)),
+            DeliveryProber = (f, path, c) => Timed("x:deliv", Path.GetFileName(path), () => PhotoStoryDeliveryGate.ProbeFileAsync(f, path, c)),
             PrewarmClipProbes = true,
             PrerenderAtmosphereLayers = atmosphereLayers,   // 앱 기본 실행기와 같은 경로(주입 실행기 기본값은 꺼짐)
             IntermediateCutEncoding = intermediate,
@@ -202,7 +211,9 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
             CutCacheDir = cacheDir,
         };
         var sw = Stopwatch.StartNew();
-        var res = await service.RenderWithProfileAsync(project, output, bgm, null, profile);
+        var progress = span is null || clock is null ? null
+            : new SyncProgress<PhotoStoryProgress>(p => { var t = clock.Elapsed.TotalSeconds; span("x:stage", p.Stage + " " + p.Done.ToString(Inv) + "/" + p.Total.ToString(Inv), t, t); });
+        var res = await service.RenderWithProfileAsync(project, output, bgm, null, profile, progress);
         sw.Stop();
         return (res, sw.Elapsed.TotalSeconds);
     }
@@ -560,9 +571,23 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
                 var run = await RunAsync(exe, a);
                 var e = clock.Elapsed.TotalSeconds;
                 if (tl is not null) lock (tl) tl.Add((StageOf(a[^1]), s, e, Path.GetFileName(a[^1]) + (a.Contains("h264_nvenc") ? " [nvenc]" : "")));
+                if (tl is not null && Environment.GetEnvironmentVariable("PFS_QG_DIAG") is { Length: > 0 } argDir)   // 🔬 단계별 인자 보관(필터 분해 실측 재현용)
+                {
+                    Directory.CreateDirectory(argDir);
+                    File.WriteAllText(Path.Combine(argDir, "args_" + Path.GetFileName(a[^1]) + ".json"), System.Text.Json.JsonSerializer.Serialize(a));
+                }
                 if (run.Code != 0) _output.WriteLine("FFMPEG FAIL " + v.Name + " " + Path.GetFileName(a[^1]) + ": " + run.Err);
                 return run.Code == 0;
-            }, true, ProbeViaCache);
+            }, true, async (f, vp, c) =>
+            {
+                var s = clock.Elapsed.TotalSeconds;
+                var d = await ProbeViaCache(f, vp, c);
+                if (tl is not null) lock (tl) tl.Add(("x:gpuprobe", s, clock.Elapsed.TotalSeconds, Path.GetFileName(vp)));
+                return d;
+            });
+
+        static Action<string, string, double, double>? SpanTo(List<(string Stage, double S, double E, string Out)>? tl)
+            => tl is null ? null : (stage, name, s, e) => { lock (tl) tl.Add((stage, s, e, name)); };
 
         for (var r = 0; r < rounds; r++)
             foreach (var v in variants)
@@ -571,7 +596,8 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
                 var clock = Stopwatch.StartNew();
                 var output = Path.Combine(_dir, "b5_" + v.Name + "_" + r.ToString(Inv) + ".mp4");
                 MediaProbeCache.Shared.Clear();   // 라운드마다 같은 조건(첫 렌더 = 프로브 캐시 없음)
-                var (res, sec) = await RenderAsync(ff, project, output, Traced(v, tl, clock), profile, intermediate: true, null, bgm: bgm, cutLimit: v.CutLimit, atmosphereLayers: !v.NoLayer);
+                var (res, sec) = await RenderAsync(ff, project, output, Traced(v, tl, clock), profile, intermediate: true, null, bgm: bgm, cutLimit: v.CutLimit, atmosphereLayers: !v.NoLayer,
+                                                   span: SpanTo(tl), clock: clock);
                 Assert.True(res.Ok, v.Name + ": " + res.Message);
                 foreach (var bad in new[] { "카메라 모션 생략", "자막 번인 생략", "마스터 필터 생략", "BGM 생략" })
                     Assert.DoesNotContain(bad, res.Message, StringComparison.Ordinal);   // 경로 저하 표식 = 앱과 다른 단계를 잰 실패한 측정
@@ -617,7 +643,8 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
                 var tl = r == 0 ? new List<(string Stage, double S, double E, string Out)>() : null;
                 var clock = Stopwatch.StartNew();
                 var output = Path.Combine(_dir, "b5_hit_" + r.ToString(Inv) + ".mp4");
-                var (res, sec) = await RenderAsync(ff, project, output, Traced(app, tl, clock), profile, intermediate: true, null, bgm: bgm, cacheDir: cacheDir);
+                var (res, sec) = await RenderAsync(ff, project, output, Traced(app, tl, clock), profile, intermediate: true, null, bgm: bgm, cacheDir: cacheDir,
+                                                   span: SpanTo(tl), clock: clock);
                 Assert.True(res.Ok, res.Message);
                 times["cachehit"].Add(sec);
                 if (tl is not null)
@@ -627,7 +654,8 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
                     report.Append("== cachehit total=").Append(sec.ToString("0.00", Inv)).Append("s cutRuns=").Append(cutRuns.ToString(Inv))
                           .Append(" frames=").Append((await CountFramesAsync(ff, output)).ToString(Inv)).Append(" msg=").Append(res.Message.Replace('\n', ' ')).Append('\n');
                     tl.Sort((x, y) => x.S.CompareTo(y.S));
-                    foreach (var t in tl) report.Append("   ").Append(t.Stage).Append(' ').Append(t.S.ToString("0.00", Inv)).Append("~").Append(t.E.ToString("0.00", Inv)).Append(' ').Append(t.Out).Append('\n');
+                    foreach (var t in tl) report.Append("   ").Append(t.Stage).Append(' ').Append(t.S.ToString("0.00", Inv)).Append("~").Append(t.E.ToString("0.00", Inv))
+                                                .Append(" (").Append((t.E - t.S).ToString("0.00", Inv)).Append("s) ").Append(t.Out).Append('\n');
                 }
                 File.Delete(output);
             }
@@ -641,6 +669,12 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
         }
         _output.WriteLine(report.ToString());
         if (Environment.GetEnvironmentVariable("PFS_QG_DIAG") is { Length: > 0 } dir) { Directory.CreateDirectory(dir); File.WriteAllText(Path.Combine(dir, "bench5_" + string.Join("_", names) + ".txt"), report.ToString()); }
+    }
+
+    /// <summary>동기 진행 보고(<see cref="Progress{T}"/> 는 동기화 컨텍스트로 미뤄 시각이 어긋난다).</summary>
+    private sealed class SyncProgress<T>(Action<T> report) : IProgress<T>
+    {
+        public void Report(T value) => report(value);
     }
 
     private static async Task<bool> DefaultRun(string exe, IReadOnlyList<string> args, CancellationToken ct) => (await RunAsync(exe, args)).Code == 0;
@@ -743,5 +777,42 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
         Assert.True(ssim >= MinSsim, "SSIM " + ssim.ToString("0.0000", Inv) + " < 절대 하한 " + MinSsim.ToString("0.000", Inv));
         Assert.True(ssim >= ssimBase - MaxSsimDropVsBaseline,
             "고속 경로 SSIM " + ssim.ToString("0.0000", Inv) + " 이 CPU 표준 기준선 " + ssimBase.ToString("0.0000", Inv) + " 보다 " + MaxSsimDropVsBaseline.ToString("0.000", Inv) + " 넘게 낮음");
+    }
+
+    /// <summary>
+    /// ♻ 6차 — 캐시 적중 재렌더(8컷 · 🌫 대기 레이어 영구 캐시 · 휩 팬 묶음 세그먼트 캐시)가 첫 렌더와 같은 납품본을 만든다:
+    /// 프레임 569 · PTS 균일 · 첫 렌더 대비 SSIM ≥ 0.999(같은 컷 · 같은 세그먼트 바이트 → 번인 입력 동일).
+    /// </summary>
+    [Fact]
+    public async Task RealFfmpeg_CacheHitRerender_ReusesLayerAndWhipSegment_FramesAndQualityUnchanged()
+    {
+        var ff = Ffmpeg();
+        if (ff is null || !File.Exists(Ffprobe(ff))) return;
+        var project = await MakeProjectAsync(ff, captions: true);
+        var profile = PhotoStoryRenderProfile.MasterFor(project);
+        var cacheDir = Path.Combine(_dir, "cutcache");
+
+        var first = Path.Combine(_dir, "hit_first.mp4");
+        var r1 = await RenderAsync(ff, project, first, AppGpu(ff, enabled: true), profile, intermediate: true, null, cacheDir: cacheDir);
+        Assert.True(r1.Result.Ok, r1.Result.Message);
+        Assert.DoesNotContain("합본 세그먼트", r1.Result.Message, StringComparison.Ordinal);
+        Assert.Single(Directory.GetFiles(cacheDir, PhotoStoryCutCache.LayerPattern));
+        Assert.NotEmpty(Directory.GetFiles(cacheDir, "*" + PhotoStoryCutCache.SegmentExtension));
+
+        var second = Path.Combine(_dir, "hit_second.mp4");
+        var r2 = await RenderAsync(ff, project, second, AppGpu(ff, enabled: true), profile, intermediate: true, null, cacheDir: cacheDir);
+        Assert.True(r2.Result.Ok, r2.Result.Message);
+        Assert.Contains("♻ 컷 캐시 8컷 재사용", r2.Result.Message, StringComparison.Ordinal);
+        Assert.Contains("♻ 합본 세그먼트 1개 재사용", r2.Result.Message, StringComparison.Ordinal);
+        Assert.Contains("🌫 대기 레이어 캐시 재사용", r2.Result.Message, StringComparison.Ordinal);
+
+        Assert.Equal(ExpectedFrames, await CountFramesAsync(ff, first));
+        Assert.Equal(ExpectedFrames, await CountFramesAsync(ff, second));
+        var (distinct, uniform) = await PtsIntegrityAsync(ff, second);
+        Assert.Equal(ExpectedFrames, distinct);
+        Assert.True(uniform, "캐시 적중 재렌더 PTS 간격 불균일");
+        var ssim = await SsimAsync(ff, second, first);
+        _output.WriteLine("cache-hit vs first ssim=" + ssim.ToString("0.0000", Inv) + " first=" + r1.Seconds.ToString("0.00", Inv) + "s hit=" + r2.Seconds.ToString("0.00", Inv) + "s");
+        Assert.True(ssim >= 0.999, "캐시 적중 재렌더 SSIM " + ssim.ToString("0.0000", Inv) + " < 0.999");
     }
 }

@@ -1359,7 +1359,7 @@ public sealed class PhotoStoryService
             // 🌫 대기 레이어 선렌더를 지금 시작 — 사전 분석(색감 · 피사체)과 겹쳐 컷 렌더가 시작될 때는 이미 준비돼 있다
             if (PrerenderAtmosphereLayers && PhotoStoryLook.From(project) is { Atmosphere: true } primeLook)
             {
-                atmosphere = new PhotoStoryAtmosphereLayers(ffmpeg, workDir, _run, ct);
+                atmosphere = new PhotoStoryAtmosphereLayers(ffmpeg, workDir, _run, ct, CutCacheDir);   // ♻ 컷 캐시가 켜져 있으면 레이어도 영구 보관(같은 조건 재렌더 = 생성 0초)
                 for (var i = 0; i < n; i++)
                     atmosphere.Prime(PhotoStoryComposer.OverlaySegment(primeLook, project.CinematicGrade, PhotoStoryComposer.ClampDuration(cards[i].DurationSec), w, h, profile));
             }
@@ -1398,6 +1398,7 @@ public sealed class PhotoStoryService
             // 🎞 컷이 납품본에 복사되지 않고 번인 패스에서 전부 재인코딩될 때만 그레인을 그 패스로 미룬다(자막 없음 = 컷 그대로 납품 → 컷에 그레인 유지)
             if (intermediateCuts && GrainAtBurnPass) look = look with { GrainAtMaster = true };
             var cutKeys = new string?[n];   // 🗂 프로브 메타를 보관할 캐시 키(새로 저장한 컷 · 메타 없던 적중 컷)
+            var contentKeys = new string?[n];   // ♻ 클립 내용 = 캐시 항목과 같은 바이트임이 확인된 컷의 키(적중 복원 · 저장 성공) → 합본 세그먼트 캐시 입력 키
             var state = new[] { 0, -1, 0, 0, 0, 0 };
             var cacheDir = CutCacheDir;
             progress?.Report(new PhotoStoryProgress("사진 클립 렌더", 0, n));
@@ -1441,6 +1442,7 @@ public sealed class PhotoStoryService
                         if (key is not null && PhotoStoryCutCache.TryRestore(cacheDir!, key, clips[i]))
                         {
                             ok = true;
+                            contentKeys[i] = key;
                             Interlocked.Increment(ref state[4]);
                             // 🗂 적중 = 같은 바이트 → 보관해 둔 프로브 메타로 캐시를 채워 합본 단계 ffprobe(해상도 · 길이 · 규격) 생략. 없음/손상 = 종전대로 실측.
                             if (PhotoStoryCutCache.TryReadProbe(cacheDir!, key) is { } pj && MediaProbeCache.Shared.Seed(clips[i], pj)) Interlocked.Increment(ref state[0]);
@@ -1450,7 +1452,7 @@ public sealed class PhotoStoryService
                         {
                             var runArgs = args is not null && atmosphere is not null ? await atmosphere.RewriteAsync(args).ConfigureAwait(false) : args;   // 🌫 키는 원본 인자 · 실행은 선렌더 레이어
                             ok = runArgs is not null && await _run(ffmpeg, runArgs, ct).ConfigureAwait(false) && File.Exists(clips[i]) && new FileInfo(clips[i]).Length > 0;
-                            if (ok && key is not null && PhotoStoryCutCache.Store(cacheDir!, key, clips[i])) cutKeys[i] = key;   // 저장 실패는 격리(렌더 결과 유지)
+                            if (ok && key is not null && PhotoStoryCutCache.Store(cacheDir!, key, clips[i])) cutKeys[i] = contentKeys[i] = key;   // 저장 실패는 격리(렌더 결과 유지)
                         }
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
@@ -1494,6 +1496,17 @@ public sealed class PhotoStoryService
             stitcher.BurnPreFilter = look.DeferredGrainFilter;    // 🎞 컷에서 뺀 그레인 → 자막 번인 패스(자막 아래)
             stitcher.KineticCaptions = project.KineticCaptions;   // 💬 모션 자막(페이드인 + 슬라이드업 · 균형 줄바꿈) — OFF = 종전 고정 자막
             if (clipAudio.Count > 0) stitcher.CutSourceAudio = clipAudio;   // 🎙 소리가 있는 영상 컷만 원본 오디오 베드로(4트랙 마스터)
+            if (cacheDir is not null)
+            {
+                // ♻ 휩 팬 묶음 · 모션 세그먼트도 (입력 컷 내용 키 + 인자)로 캐시 — 자막만 바꾼 재렌더에서 세그먼트 재인코딩 생략
+                var keyByClip = new Dictionary<string, string>(n, StringComparer.OrdinalIgnoreCase);
+                for (var i = 0; i < n; i++) if (contentKeys[i] is { } ck) keyByClip[Path.GetFullPath(clips[i])] = ck;
+                if (keyByClip.Count > 0)
+                {
+                    stitcher.SegmentCacheDir = cacheDir;
+                    stitcher.SegmentSourceKey = p => keyByClip.TryGetValue(p, out var k) ? k : null;
+                }
+            }
             if (profile.FastPreview)
             {
                 // ⚡ 방금 만든 클립은 규격을 이미 안다(표준 · 무음 · 프레임 수 고정) → 컷당 ffprobe 3회 생략. 본 렌더는 종전대로 전부 실측.
@@ -1517,6 +1530,8 @@ public sealed class PhotoStoryService
             if (harmonized > 0) tail += " · 🎨 색감 통일 " + harmonized.ToString(inv) + "컷";
             if (state[4] > 0) tail += " · ♻ 컷 캐시 " + state[4].ToString(inv) + "컷 재사용" + (state[0] > 0 ? "(🗂 프로브 생략 " + state[0].ToString(inv) + "컷)" : "");
             if (state[5] > 0) tail += " · 🧠 깊이 맵 2.5D " + state[5].ToString(inv) + "컷";
+            if (stitcher.SegmentCacheHits > 0) tail += " · ♻ 합본 세그먼트 " + stitcher.SegmentCacheHits.ToString(inv) + "개 재사용";
+            if (atmosphere is { Reused: > 0 }) tail += " · 🌫 대기 레이어 캐시 재사용";
             var (ow, oh) = profile.OutputSize(project.Vertical);
             if (profile.UpscaleMaster) tail += " · ⚡ 고속 렌더(" + w.ToString(inv) + "x" + h.ToString(inv) + " 연산 → " + ow.ToString(inv) + "x" + oh.ToString(inv) + " 업스케일 마감)";
             delivered = true;

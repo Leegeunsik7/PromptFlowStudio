@@ -52,6 +52,47 @@ public sealed partial class FFmpegVideoStitchService
     public FfmpegLoudnessProber? LoudnessProber { get; init; }
 
     /// <summary>
+    /// ♻ 하이브리드 렌더 세그먼트 캐시 폴더(휩 팬 묶음 · 모션 세그먼트) — null = 끔(기본). <see cref="SegmentSourceKey"/> 와 함께 설정해야 동작한다.
+    /// 자막 문구만 바꾼 재렌더처럼 입력 컷 · 인자가 같으면 세그먼트 재인코딩(실측 휩 팬 2컷 묶음 NVENC 1.18초)을 파일 복사로 대신한다(같은 바이트 → 프레임 · PTS 동일).
+    /// </summary>
+    public string? SegmentCacheDir { get; set; }
+
+    /// <summary>세그먼트 입력 클립(전체 경로) → 내용 키(컷 캐시 키 · 같은 내용 = 같은 키). null 반환 = 그 입력은 내용 보증 불가 → 그 세그먼트는 캐시하지 않는다.</summary>
+    public Func<string, string?>? SegmentSourceKey { get; set; }
+
+    private int _segmentCacheHits;
+
+    /// <summary>이번 인스턴스에서 캐시로 대신한 렌더 세그먼트 수.</summary>
+    public int SegmentCacheHits => Volatile.Read(ref _segmentCacheHits);
+
+    /// <summary>
+    /// 렌더 세그먼트 1개 실행 — ♻ 캐시 적중이면 ffmpeg 생략(복사), 아니면 렌더 후 보관(보관 실패는 격리). 캐시 꺼짐 · 입력 키 없음 = 종전 실행.
+    /// </summary>
+    private async Task<bool> RunSegmentCachedAsync(string ffmpeg, string[] args, IReadOnlyList<string> inputs, string output, CancellationToken ct)
+    {
+        string? key = null;
+        if (SegmentCacheDir is { Length: > 0 } && SegmentSourceKey is { } keyOf)
+        {
+            var keys = new string?[inputs.Count];
+            for (var k = 0; k < inputs.Count; k++)
+            {
+                try { keys[k] = keyOf(inputs[k]); }
+                catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("Stitch.SegmentKey", ex); keys[k] = null; }
+            }
+            key = PhotoStoryCutCache.ComputeSegmentKey(args, inputs, keys, output);
+        }
+        if (key is not null && PhotoStoryCutCache.TryRestore(SegmentCacheDir!, key, output, PhotoStoryCutCache.SegmentExtension))
+        {
+            Interlocked.Increment(ref _segmentCacheHits);
+            return true;
+        }
+        var ok = await _run(ffmpeg, args, ct).ConfigureAwait(false);
+        if (ok && key is not null && !ct.IsCancellationRequested && File.Exists(output) && new FileInfo(output).Length > 0)
+            PhotoStoryCutCache.Store(SegmentCacheDir!, key, output, PhotoStoryCutCache.SegmentExtension);
+        return ok;
+    }
+
+    /// <summary>
     /// ⚡ 초고속 프리뷰 모드 — 라우드니스 실측(2패스)을 건너뛰어 1패스 <c>loudnorm</c> 만 걸고, 하이브리드 세그먼트(모션 · 휩 팬 묶음 · 정규화)를
     /// <c>ultrafast</c> 로 인코딩한다(프리뷰 스틸 클립과 같은 인코더 설정 → 직통 복사 컷과 섞여도 스트림 파라미터가 같다). 기본 false = 본 렌더.
     /// </summary>
@@ -590,7 +631,7 @@ public sealed partial class FFmpegVideoStitchService
                     for (var k = 0; k < inputs.Length; k++) { inputs[k] = Path.GetFullPath(cuts[s + k].VideoPath); gd[k] = dur[s + k]; }
                     filters[0] = motionFilter;
                     temps.Add(tmp);
-                    var okGroup = await _run(ffmpeg, MotionFilterCompiler.BuildWhipPanGroupArgs(inputs, filters, gd, w, h, audio, tmp, FastPreview), ct).ConfigureAwait(false);
+                    var okGroup = await RunSegmentCachedAsync(ffmpeg, MotionFilterCompiler.BuildWhipPanGroupArgs(inputs, filters, gd, w, h, audio, tmp, FastPreview), inputs, tmp, ct).ConfigureAwait(false);
                     if (ct.IsCancellationRequested) return canceled;
                     if (!okGroup || !File.Exists(tmp) || new FileInfo(tmp).Length == 0) return default;
                     if (motionFilter is not null) motion++;
@@ -604,7 +645,7 @@ public sealed partial class FFmpegVideoStitchService
                 if (motionFilter is not null)
                 {
                     temps.Add(tmp);
-                    var okMotion = await _run(ffmpeg, MotionFilterCompiler.BuildStandardSegmentArgs(src, motionFilter, w, h, audio, tmp, FastPreview), ct).ConfigureAwait(false);
+                    var okMotion = await RunSegmentCachedAsync(ffmpeg, MotionFilterCompiler.BuildStandardSegmentArgs(src, motionFilter, w, h, audio, tmp, FastPreview), [src], tmp, ct).ConfigureAwait(false);
                     if (ct.IsCancellationRequested) return canceled;
                     if (okMotion && File.Exists(tmp) && new FileInfo(tmp).Length > 0) { motion++; rendered++; segments.Add(tmp); s++; continue; }
                     TryDelete(tmp);
