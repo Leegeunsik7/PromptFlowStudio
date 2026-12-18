@@ -254,18 +254,7 @@ public sealed class GpuEncodeRunner
     public async Task<bool> RunAsync(string ffmpegExe, IReadOnlyList<string> args, CancellationToken ct)
     {
         if (!_enabled) return await _inner(ffmpegExe, args, ct).ConfigureAwait(false);
-        string[]? gpu = null;
-        try
-        {
-            if (await _detector.DetectAsync(ct).ConfigureAwait(false) == GpuEncoderVendor.Nvenc) gpu = RewriteForNvenc(args);
-            // ⏱ 스마트 길이 라우팅 — 5초 미만 단편 컷·조각은 NVENC 세션 초기화가 손해라 CPU 초고속 경로 유지(합본·마스터링만 GPU)
-            if (gpu is not null && !ShouldUseNvenc(await EstimateOutputSecondsAsync(ffmpegExe, args, ct).ConfigureAwait(false)))
-            {
-                gpu = null;
-                Interlocked.Increment(ref _shortCpuRuns);
-            }
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException) { Program.Log("GpuEncode.Detect", ex); }
+        var gpu = await PlanGpuArgsAsync(ffmpegExe, args, countShort: true, ct).ConfigureAwait(false);
         // NVENC 동시 세션 한도 보호(상한 2) — 자리가 없으면 기다리지 않고 이 작업만 libx264 로 돌린다(병렬 클립 렌더 유지)
         if (gpu is null || !_sessions.Wait(0, CancellationToken.None)) return await _inner(ffmpegExe, args, ct).ConfigureAwait(false);
         bool gpuOk;
@@ -291,6 +280,36 @@ public sealed class GpuEncodeRunner
             }
         }
         return ok;
+    }
+
+    /// <summary>
+    /// ♻ 실행 계획 — <see cref="RunAsync"/> 가 이 인자로 처음 실행할 인자(NVENC 치환 · 스마트 길이 라우팅 반영). 치환하지 않으면 원본 그대로.
+    /// 세션 자리 부족 · GPU 실패 폴백(실행 시점 사정)은 반영하지 않는다 — 캐시 키용(실제 인코더 확인은 호출자 몫). 카운터는 올리지 않는다.
+    /// </summary>
+    public async Task<IReadOnlyList<string>> PlanAsync(string ffmpegExe, IReadOnlyList<string> args, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+        if (!_enabled) return args;
+        return (IReadOnlyList<string>?)await PlanGpuArgsAsync(ffmpegExe, args, countShort: false, ct).ConfigureAwait(false) ?? args;
+    }
+
+    /// <summary>NVENC 치환 인자(감지 · 길이 라우팅 통과 시) — 아니면 null. 감지 예외는 기록만(종전 동작: 그 시점까지 정해진 값 유지).</summary>
+    private async Task<string[]?> PlanGpuArgsAsync(string ffmpegExe, IReadOnlyList<string> args, bool countShort, CancellationToken ct)
+    {
+        if (!_enabled) return null;
+        string[]? gpu = null;
+        try
+        {
+            if (await _detector.DetectAsync(ct).ConfigureAwait(false) == GpuEncoderVendor.Nvenc) gpu = RewriteForNvenc(args);
+            // ⏱ 스마트 길이 라우팅 — 5초 미만 단편 컷·조각은 NVENC 세션 초기화가 손해라 CPU 초고속 경로 유지(합본·마스터링만 GPU)
+            if (gpu is not null && !ShouldUseNvenc(await EstimateOutputSecondsAsync(ffmpegExe, args, ct).ConfigureAwait(false)))
+            {
+                gpu = null;
+                if (countShort) Interlocked.Increment(ref _shortCpuRuns);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException) { Program.Log("GpuEncode.Detect", ex); }
+        return gpu;
     }
 
     private static async Task<bool> DefaultRunAsync(string exe, IReadOnlyList<string> args, CancellationToken ct)

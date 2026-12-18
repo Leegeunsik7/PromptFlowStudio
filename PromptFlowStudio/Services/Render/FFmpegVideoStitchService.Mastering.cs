@@ -71,6 +71,7 @@ public sealed partial class FFmpegVideoStitchService
     private async Task<bool> RunSegmentCachedAsync(string ffmpeg, string[] args, IReadOnlyList<string> inputs, string output, CancellationToken ct)
     {
         string? key = null;
+        var plannedNvenc = false;
         if (SegmentCacheDir is { Length: > 0 } && SegmentSourceKey is { } keyOf)
         {
             var keys = new string?[inputs.Count];
@@ -79,7 +80,15 @@ public sealed partial class FFmpegVideoStitchService
                 try { keys[k] = keyOf(inputs[k]); }
                 catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("Stitch.SegmentKey", ex); keys[k] = null; }
             }
-            key = PhotoStoryCutCache.ComputeSegmentKey(args, inputs, keys, output);
+            // 🎛 키 = 실제 실행될 인코더 인자(NVENC 치환 · 길이 라우팅 반영) — 인코더(NVENC/x264) · 그 설정이 바뀌면 다른 키
+            IReadOnlyList<string> planned = args;
+            if (EffectiveSegmentEncodePlanner is { } plan)
+            {
+                try { planned = await plan(ffmpeg, args, ct).ConfigureAwait(false); }
+                catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException) { Program.Log("Stitch.SegmentPlan", ex); planned = args; }
+            }
+            plannedNvenc = PhotoStoryCutCache.UsesNvenc(planned);
+            key = PhotoStoryCutCache.ComputeSegmentKey(planned, inputs, keys, output);
         }
         if (key is not null && PhotoStoryCutCache.TryRestore(SegmentCacheDir!, key, output, PhotoStoryCutCache.SegmentExtension))
         {
@@ -87,10 +96,29 @@ public sealed partial class FFmpegVideoStitchService
             return true;
         }
         var ok = await _run(ffmpeg, args, ct).ConfigureAwait(false);
+        // 보관은 실제 인코더가 계획과 같을 때만(세션 자리 부족 · GPU 실패 → libx264 폴백 결과를 NVENC 키로 넣지 않는다)
         if (ok && key is not null && !ct.IsCancellationRequested && File.Exists(output) && new FileInfo(output).Length > 0)
-            PhotoStoryCutCache.Store(SegmentCacheDir!, key, output, PhotoStoryCutCache.SegmentExtension);
+        {
+            if (PhotoStoryCutCache.IsX264Bitstream(output) is { } x264 && x264 != plannedNvenc)
+                PhotoStoryCutCache.Store(SegmentCacheDir!, key, output, PhotoStoryCutCache.SegmentExtension);
+            else Interlocked.Increment(ref _segmentCacheSkips);
+        }
         return ok;
     }
+
+    private int _segmentCacheSkips;
+
+    /// <summary>실제 인코더가 키의 계획과 달라(폴백 · 판별 불가) 보관하지 않은 세그먼트 수.</summary>
+    public int SegmentCacheEncoderSkips => Volatile.Read(ref _segmentCacheSkips);
+
+    /// <summary>
+    /// ♻ 세그먼트 캐시 키용 인코더 계획(ffmpeg · 인자 → 실제 실행될 인자). null = 기본 실행기면 <see cref="GpuEncodeRunner.Shared"/> 의
+    /// <see cref="GpuEncodeRunner.PlanAsync"/>, 주입 실행기면 인자 그대로(치환하는 주입 실행기는 보관 시 비트스트림 인코더 확인에서 걸러진다).
+    /// </summary>
+    public Func<string, IReadOnlyList<string>, CancellationToken, Task<IReadOnlyList<string>>>? SegmentEncodePlanner { get; set; }
+
+    private Func<string, IReadOnlyList<string>, CancellationToken, Task<IReadOnlyList<string>>>? EffectiveSegmentEncodePlanner
+        => SegmentEncodePlanner ?? (_defaultRunner ? GpuEncodeRunner.Shared.PlanAsync : null);
 
     /// <summary>
     /// ⚡ 초고속 프리뷰 모드 — 라우드니스 실측(2패스)을 건너뛰어 1패스 <c>loudnorm</c> 만 걸고, 하이브리드 세그먼트(모션 · 휩 팬 묶음 · 정규화)를

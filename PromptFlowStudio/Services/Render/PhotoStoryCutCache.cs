@@ -65,8 +65,58 @@ public static class PhotoStoryCutCache
 
     /// <summary>♻ 합본 렌더 세그먼트(휩 팬 묶음 · 모션 세그먼트) 캐시 접미사 — 같은 폴더 · 같은 상한(<see cref="Trim"/>)을 쓴다.</summary>
     public const string SegmentExtension = ".ts";
-    /// <summary>세그먼트 키 스키마 표지 — 세그먼트 규격이 바뀌면 올려 일괄 무효화.</summary>
-    public const string SegmentKeySchema = "pfs-seg-v1";
+    /// <summary>
+    /// 세그먼트 키 스키마 표지 — 세그먼트 규격이 바뀌면 올려 일괄 무효화.
+    /// v2 = 키 인자가 실행 계획 인자(<see cref="GpuEncodeRunner.PlanAsync"/> — NVENC 치환 · 그 설정 포함)라 인코더별로 갈린다(v1 = 인코더 구분 없음 → 폐기).
+    /// </summary>
+    public const string SegmentKeySchema = "pfs-seg-v2";
+
+    /// <summary>인자의 비디오 인코더가 <c>h264_nvenc</c> 인지(<c>-c:v</c> · <c>-codec:v</c> · <c>-vcodec</c> · <c>-c:v:0</c>).</summary>
+    public static bool UsesNvenc(IReadOnlyList<string> args)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+        for (var i = 0; i + 1 < args.Count; i++)
+            if (args[i] is "-c:v" or "-codec:v" or "-vcodec" or "-c:v:0" && string.Equals(args[i + 1], GpuEncodeRunner.NvencEncoder, StringComparison.Ordinal)) return true;
+        return false;
+    }
+
+    /// <summary>판별 창 — libx264 는 첫 IDR 앞 SEI(user data unregistered)에 <c>x264 - core</c> 표식을 남긴다.</summary>
+    public const int EncoderSniffBytes = 256 * 1024;
+
+    // MPEG-TS 는 188바이트마다 4바이트 헤더가 끼어 한 표식이 잘릴 수 있다 → SEI 문자열의 서로 떨어진 표식 여러 개 중 하나라도 있으면 libx264
+    private static ReadOnlySpan<byte> X264Marker => "x264 - core"u8;
+    private static ReadOnlySpan<byte> X264Marker2 => "Copyleft"u8;
+    private static ReadOnlySpan<byte> X264Marker3 => "videolan.org"u8;
+    private static ReadOnlySpan<byte> X264Marker4 => "options: cabac"u8;
+    private static ReadOnlySpan<byte> X264Marker5 => "rc_lookahead"u8;
+
+    /// <summary>
+    /// 세그먼트 파일이 libx264 비트스트림인지 — 앞 <see cref="EncoderSniffBytes"/> 안의 x264 SEI 표식 유무(true = libx264 · false = 표식 없음 = 다른 인코더).
+    /// 읽기 실패 · 빈 파일 = null(판별 불가 → 호출자는 보관하지 않는다).
+    /// </summary>
+    public static bool? IsX264Bitstream(string path)
+    {
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.SequentialScan);
+            var buf = new byte[(int)Math.Min(EncoderSniffBytes, fs.Length)];
+            if (buf.Length == 0) return null;
+            var n = 0;
+            while (n < buf.Length)
+            {
+                var r = fs.Read(buf, n, buf.Length - n);
+                if (r <= 0) break;
+                n += r;
+            }
+            var s = buf.AsSpan(0, n);
+            return s.IndexOf(X264Marker) >= 0 || s.IndexOf(X264Marker2) >= 0 || s.IndexOf(X264Marker3) >= 0 || s.IndexOf(X264Marker4) >= 0 || s.IndexOf(X264Marker5) >= 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            Program.Log("PhotoStory.CutCache.Sniff", ex);
+            return null;
+        }
+    }
     /// <summary>🌫 대기 레이어 캐시 파일 패턴(<see cref="PhotoStoryAtmosphereLayers.LayerFileName"/>) — <see cref="Trim"/> 상한에 함께 든다.</summary>
     public const string LayerPattern = "atmo_*.nut";
 
@@ -91,6 +141,67 @@ public static class PhotoStoryCutCache
             sb.Append('\u001f').Append(at >= 0 ? "<in:" + inputKeys[at] + ">" : string.Equals(a, outputPath, StringComparison.Ordinal) ? "<out>" : a);
         }
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString()))).ToLowerInvariant();
+    }
+
+    /// <summary>🔎 사전 분석(피사체 · 색조) 영구 메모 스키마 — 분석 알고리즘이 바뀌면 올려 일괄 무효화.</summary>
+    public const string AnalysisSchema = "pfs-ana-v1";
+    /// <summary>사전 분석 메모 파일 패턴 — <see cref="Trim"/> 상한에 함께 든다.</summary>
+    public const string AnalysisPattern = "ana_*.json";
+
+    private static readonly System.Text.Json.JsonSerializerOptions AnalysisJson = new() { NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.AllowNamedFloatingPointLiterals };
+
+    /// <summary>사전 분석 메모 경로 — <c>ana_&lt;종류&gt;_&lt;SHA-256(스키마 + 종류 + 소스 지문) 앞 32자&gt;.json</c>.</summary>
+    public static string AnalysisPath(string dir, string kind, string sourceFingerprint)
+    {
+        var h = SHA256.HashData(Encoding.UTF8.GetBytes(AnalysisSchema + "\u001e" + kind + "\u001e" + sourceFingerprint));
+        return Path.Combine(dir, "ana_" + kind + "_" + Convert.ToHexString(h, 0, 16).ToLowerInvariant() + ".json");
+    }
+
+    /// <summary>
+    /// 사전 분석 메모 읽기(소스 지문 = 경로 + 크기 + 수정 시각 → 파일이 바뀌면 다른 경로 = 자동 무효화). 없음 · 손상 = false(분석을 다시 돌린다). 적중 시 수정 시각 갱신(LRU).
+    /// </summary>
+    public static bool TryReadAnalysis<T>(string dir, string kind, string sourceFingerprint, out T value) where T : struct
+    {
+        value = default;
+        try
+        {
+            var path = AnalysisPath(dir, kind, sourceFingerprint);
+            if (!File.Exists(path)) return false;
+            value = System.Text.Json.JsonSerializer.Deserialize<T>(File.ReadAllBytes(path), AnalysisJson);
+            try { File.SetLastWriteTimeUtc(path, DateTime.UtcNow); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Text.Json.JsonException)
+        {
+            Program.Log("PhotoStory.CutCache.ReadAnalysis", ex);
+            value = default;
+            return false;
+        }
+    }
+
+    /// <summary>사전 분석 메모 보관(임시 파일 → 원자적 교체). 실패는 false(분석 결과 · 렌더 영향 없음).</summary>
+    public static bool StoreAnalysis<T>(string dir, string kind, string sourceFingerprint, T value) where T : struct
+    {
+        string? tmp = null;
+        try
+        {
+            Directory.CreateDirectory(dir);
+            var path = AnalysisPath(dir, kind, sourceFingerprint);
+            tmp = path + ".tmp-" + Guid.NewGuid().ToString("N")[..8];
+            File.WriteAllBytes(tmp, System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(value, AnalysisJson));
+            File.Move(tmp, path, overwrite: true);
+            tmp = null;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            Program.Log("PhotoStory.CutCache.StoreAnalysis", ex);
+            return false;
+        }
+        finally
+        {
+            if (tmp is not null) { try { File.Delete(tmp); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } }
+        }
     }
 
     /// <summary>🗂 프로브 메타 사이드카 접미사 — 캐시 클립의 통합 ffprobe JSON(해상도 · 길이 · 스트림 규격). 적중 시 ffprobe 생략용.</summary>
@@ -196,8 +307,8 @@ public static class PhotoStoryCutCache
         {
             var di = new DirectoryInfo(dir);
             if (!di.Exists) return 0;
-            // 컷 클립 + 🗂 세그먼트 + 🌫 대기 레이어 — 한 상한 안에서 오래된 것부터(사이드카 · 임시 파일은 대상 아님)
-            FileInfo[] files = [.. di.GetFiles("*" + Extension), .. di.GetFiles("*" + SegmentExtension), .. di.GetFiles(LayerPattern)];
+            // 컷 클립 + 🗂 세그먼트 + 🌫 대기 레이어 + 🔎 사전 분석 메모 — 한 상한 안에서 오래된 것부터(프로브 사이드카 · 임시 파일은 대상 아님)
+            FileInfo[] files = [.. di.GetFiles("*" + Extension), .. di.GetFiles("*" + SegmentExtension), .. di.GetFiles(LayerPattern), .. di.GetFiles(AnalysisPattern)];
             long total = 0;
             for (var i = 0; i < files.Length; i++) total += files[i].Length;
             if (total <= maxBytes && files.Length <= maxFiles) return 0;

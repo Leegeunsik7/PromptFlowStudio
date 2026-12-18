@@ -687,6 +687,9 @@ public static class PhotoStoryComposer
     /// 🔬 스틸 사진 컷 업스케일 마감 선예도 — 720p 연산 → 1080p lanczos 업스케일로 무뎌진 가는 윤곽(로고 · 건축물 외곽선 · 격자)을 1080p 직접 연산 수준으로 되돌린다.
     /// 실측(가는 격자 + 소형 글자 + 대각 윤곽 · 72프레임 · 무손실): 1080p 직접 연산 윤곽 지표(전경 소벨 평균) 72.38 대비 cas 0.35 = 70.86 · 0.45 = 71.69 · <b>0.50 = 72.18</b> · 0.55 = 72.81(과선명)
     /// · SSIM 0.8243 → 0.8250 · 렌더 시간 동일. spline36(zimg) 은 같은 강도에서 윤곽이 더 무르고 빌드에 따라 zscale 이 없어 미채택.
+    /// 🔬 7차 실측(미채택): 업스케일 꼬리 단일 스레드 CPU 1.84초 = lanczos 0.23(13%) + 1080p cas ≈1.6(87%) — 병목은 스케일러가 아니라 cas.
+    /// 스케일러 교체(bicubic · bilinear · spline · lanczos2 · zscale spline16)는 꼬리 −7%~+9%(잡음 수준)에 윤곽 −1~14%.
+    /// <c>planes=1</c>(휘도만)은 꼬리 −32% · 휘도 비트 동일이지만 E2E(종전 무손실 기준본 대비) PSNR 44.70 → 44.31dB 로 기준 미달.
     /// </summary>
     public const string StillUpscaleSharpenFilter = "cas=strength=0.50";
 
@@ -1239,13 +1242,15 @@ public sealed class PhotoStoryService
     /// <summary>♻ 캐시가 켜져 있으면 피사체 분석을 소스 지문으로 메모(파일이 바뀌면 지문이 달라져 다시 분석).</summary>
     private Func<string, string, string, CancellationToken, Task<SubjectFocalPoint?>>? MemoFocal(Func<string, string, string, CancellationToken, Task<SubjectFocalPoint?>>? analyzer)
     {
-        if (analyzer is null || CutCacheDir is null) return analyzer;
+        if (analyzer is null || CutCacheDir is not { } cacheDir) return analyzer;
         return async (ff, media, dir, c) =>
         {
             var fp = PhotoStoryCutCache.SourceFingerprint(media);
             if (fp is not null && _focalMemo.TryGetValue(fp, out var hit)) return hit;
+            // 🔎 영구 메모(컷 캐시 폴더) — 앱 재시작 뒤 캐시 적중 재렌더도 분석 ffmpeg 생략
+            if (fp is not null && PhotoStoryCutCache.TryReadAnalysis<SubjectFocalPoint>(cacheDir, "focal", fp, out var disk)) { Remember(_focalMemo, fp, disk); return disk; }
             var r = await analyzer(ff, media, dir, c).ConfigureAwait(false);
-            if (r is { } v && fp is not null) Remember(_focalMemo, fp, v);
+            if (r is { } v && fp is not null) { Remember(_focalMemo, fp, v); PhotoStoryCutCache.StoreAnalysis(cacheDir, "focal", fp, v); }
             return r;
         };
     }
@@ -1253,13 +1258,14 @@ public sealed class PhotoStoryService
     /// <summary>♻ 캐시가 켜져 있으면 색조 분석을 소스 지문으로 메모.</summary>
     private Func<string, string, string, CancellationToken, Task<SceneToneStats?>>? MemoTone(Func<string, string, string, CancellationToken, Task<SceneToneStats?>>? analyzer)
     {
-        if (analyzer is null || CutCacheDir is null) return analyzer;
+        if (analyzer is null || CutCacheDir is not { } cacheDir) return analyzer;
         return async (ff, media, dir, c) =>
         {
             var fp = PhotoStoryCutCache.SourceFingerprint(media);
             if (fp is not null && _toneMemo.TryGetValue(fp, out var hit)) return hit;
+            if (fp is not null && PhotoStoryCutCache.TryReadAnalysis<SceneToneStats>(cacheDir, "tone", fp, out var disk)) { Remember(_toneMemo, fp, disk); return disk; }
             var r = await analyzer(ff, media, dir, c).ConfigureAwait(false);
-            if (r is { } v && fp is not null) Remember(_toneMemo, fp, v);
+            if (r is { } v && fp is not null) { Remember(_toneMemo, fp, v); PhotoStoryCutCache.StoreAnalysis(cacheDir, "tone", fp, v); }
             return r;
         };
     }

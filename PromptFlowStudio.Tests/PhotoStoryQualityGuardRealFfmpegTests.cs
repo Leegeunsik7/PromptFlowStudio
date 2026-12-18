@@ -188,6 +188,7 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
         })
         {
             BrandOutroProvider = () => outro,
+            SegmentEncodePlanner = (e, a, c) => gpu.PlanAsync(e, lossless ? Lossless(a) : a, c),   // 앱 기본 실행기와 같은 인코더별 세그먼트 캐시 키
             ParallelAudioMastering = !baseline,   // baseline = dceaeaa 동작(BGM 직렬 믹스)
             DurationProber = async (f, v, c) => await Timed("x:dur", Path.GetFileName(v), async () => (await MediaProbeCache.Shared.GetAsync(f, v, c))?.DurationSec),
             StreamSpecProber = async (f, v, c) => await Timed("x:spec", Path.GetFileName(v), async () => (await MediaProbeCache.Shared.GetAsync(f, v, c))?.Spec),
@@ -563,8 +564,12 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
         foreach (var v in variants) times[v.Name] = new List<double>();
         var refs = new Dictionary<string, string>(StringComparer.Ordinal);
 
+        // 🔥 인코더 감지 1회 선행(앱은 시작 때 EnableForApp 로 미리 감지) — 렌더마다 새 감지기면 ffmpeg 이 늦게 시작되는 캐시 적중 재렌더에서
+        //    감지(-encoders + 1프레임 NVENC 검증 ≈1.5초)가 측정에 그대로 든다(앱에 없는 비용)
+        var detector = new HardwareAccelDetector(() => ff);
+        if (Environment.GetEnvironmentVariable("PFS_QG_COLDDETECT") is not { Length: > 0 }) await detector.DetectAsync();
         GpuEncodeRunner Traced(V5 v, List<(string Stage, double S, double E, string Out)>? tl, Stopwatch clock)
-            => new(new HardwareAccelDetector(() => ff), async (exe, args, c) =>
+            => new(Environment.GetEnvironmentVariable("PFS_QG_COLDDETECT") is { Length: > 0 } ? new HardwareAccelDetector(() => ff) : detector, async (exe, args, c) =>
             {
                 var a = RewriteV5(args, v);
                 var s = clock.Elapsed.TotalSeconds;
@@ -616,7 +621,8 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
                     reference = Path.Combine(_dir, "b5ref_" + refs.Count.ToString(Inv) + ".mp4");
                     var refV = new V5("ref", Noise: v.Noise);
                     var refRun = new GpuEncodeRunner(new HardwareAccelDetector(() => ff), async (exe, args, c) =>
-                        (await RunAsync(exe, RewriteV5(Rewrite(args, "lanczos", null, grainAtBurn: true, stripGrain: false), refV))).Code == 0, false, ProbeViaCache);
+                        // 기준본 = eda728c 체인(스틸 cas 0.50 전 평면) 고정 — 스틸 선예도 변형을 시험하면 그 화질 차이까지 SSIM/PSNR 에 든다
+                        (await RunAsync(exe, RewriteV5(Rewrite(args, "lanczos", "0.50", grainAtBurn: true, stripGrain: false), refV))).Code == 0, false, ProbeViaCache);
                     Assert.True((await RenderAsync(ff, project, reference, refRun, profile with { Preset = "ultrafast", Crf = 0 }, intermediate: false, null, lossless: true, bgm: bgm)).Result.Ok);
                     refs[noise] = reference;
                 }
