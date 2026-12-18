@@ -15,6 +15,6 @@
 - curves+비네팅: YUV↔RGB 왕복은 1회(eq→colorbalance 진입 · vignette→gradfun 복귀)뿐 · colorbalance/curves 가 RGB 전용이라 필수 · 변환 비용 ≤0.27s/컷 — 다음 병목은 colorbalance 자체(≈1.3s/컷)
 ## 검증
 - Release `-warnaserror` **0W/0E** · 포토 스토리 · 합본 · GPU 관련 352/352 PASS(실 ffmpeg · 신규 7차 10건 · 화질 가드 · 569 프레임 포함)
-- 전체 xUnit: (실행 중)
+- 전체 xUnit **2,464/2,464 PASS**(실 ffmpeg · 16분)
 ## 미검증
 - MAUI 빌드 미실행(BCL 만 사용)
