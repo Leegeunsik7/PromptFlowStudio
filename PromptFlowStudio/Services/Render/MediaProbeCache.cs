@@ -153,7 +153,7 @@ public sealed class MediaProbeCache
             if (cached is not null) { Interlocked.Increment(ref _hits); return cached; }
         }
 
-        if (_map.Count >= _capacity) _map.Clear();
+        if (_map.Count >= _capacity) Clear();
         Interlocked.Increment(ref _misses);
         // 측정 자체는 호출자 취소와 분리(다른 대기자가 같은 결과를 공유) — 대기만 취소된다
         var entry = new Entry(length, ticks, ProbeCoreAsync(ResolveFfprobe(ffmpegExe), full));
@@ -169,20 +169,66 @@ public sealed class MediaProbeCache
     private async Task<MediaProbeInfo?> ProbeCoreAsync(string ffprobe, string full)
     {
         using var to = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        try { return Parse(await _run(ffprobe, full, to.Token).ConfigureAwait(false)); }
+        try
+        {
+            var json = await _run(ffprobe, full, to.Token).ConfigureAwait(false);
+            var info = Parse(json);
+            if (info is not null) _raw[full] = json!;
+            return info;
+        }
         catch (OperationCanceledException) { return null; }
+    }
+
+    /// <summary>성공한 프로브의 원본 JSON(경로별) — ♻ 컷 캐시가 클립 옆에 함께 보관해 적중 시 ffprobe 없이 <see cref="Seed"/> 로 되살린다.</summary>
+    private readonly ConcurrentDictionary<string, string> _raw = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 지문(크기 · 수정 시각)이 지금 파일과 같은 성공 프로브의 원본 JSON. 측정 전 · 실패 · 파일이 바뀐 뒤면 null.
+    /// </summary>
+    public string? RawJsonFor(string? videoPath)
+    {
+        if (string.IsNullOrWhiteSpace(videoPath)) return null;
+        try
+        {
+            var full = Path.GetFullPath(videoPath);
+            var fi = new FileInfo(full);
+            if (!fi.Exists || !_map.TryGetValue(full, out var e) || e.Length != fi.Length || e.WriteTicks != fi.LastWriteTimeUtc.Ticks
+                || !e.Task.IsCompletedSuccessfully || e.Task.Result is null) return null;
+            return _raw.TryGetValue(full, out var json) ? json : null;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException or IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    /// <summary>
+    /// 이미 아는 프로브 JSON(같은 바이트의 파일을 잰 결과)으로 캐시 항목을 채운다 — 이후 <see cref="GetAsync"/> 는 ffprobe 0회.
+    /// 파싱 실패 · 파일 없음은 false(아무것도 바꾸지 않음 → 종전대로 실측).
+    /// </summary>
+    public bool Seed(string? videoPath, string? json)
+    {
+        if (string.IsNullOrWhiteSpace(videoPath) || Parse(json) is not { } info) return false;
+        try
+        {
+            var full = Path.GetFullPath(videoPath);
+            var fi = new FileInfo(full);
+            if (!fi.Exists) return false;
+            if (_map.Count >= _capacity) Clear();
+            _map[full] = new Entry(fi.Length, fi.LastWriteTimeUtc.Ticks, Task.FromResult<MediaProbeInfo?>(info));
+            _raw[full] = json!;
+            return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException or IOException or UnauthorizedAccessException) { return false; }
     }
 
     /// <summary>파일 1개의 캐시 항목 제거(제자리 덮어쓰기 직후 등).</summary>
     public void Invalidate(string? videoPath)
     {
         if (string.IsNullOrWhiteSpace(videoPath)) return;
-        try { _map.TryRemove(Path.GetFullPath(videoPath), out _); }
+        try { var full = Path.GetFullPath(videoPath); _map.TryRemove(full, out _); _raw.TryRemove(full, out _); }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { }
     }
 
     /// <summary>전체 비우기.</summary>
-    public void Clear() => _map.Clear();
+    public void Clear() { _map.Clear(); _raw.Clear(); }
 
     private static async Task<string?> DefaultRunAsync(string ffprobe, string video, CancellationToken ct)
     {

@@ -61,7 +61,8 @@ public sealed class PhotoStoryMasteryTests : IDisposable
         };
 
     private static bool IsBed(string[] a) => a[^1].EndsWith(FFmpegVideoStitchService.ClipBedSuffix, StringComparison.Ordinal);
-    private static bool IsMix(string[] a) => a[^1].EndsWith(FFmpegVideoStitchService.BgmTempSuffix, StringComparison.Ordinal);
+    // BGM 믹스 = 종전 직렬(영상 복사 믹스) 또는 ⚡ 병렬 오디오 단독 마스터
+    private static bool IsMix(string[] a) => a[^1].EndsWith(FFmpegVideoStitchService.BgmTempSuffix, StringComparison.Ordinal) || a[^1].EndsWith(FFmpegVideoStitchService.BgmAudioTempSuffix, StringComparison.Ordinal);
     private static bool IsClip(string[] a) => Path.GetFileName(a[^1]).StartsWith("photo_", StringComparison.Ordinal);
 
     // ───────────── 1-A. 🎬 영상 카드 썸네일 ─────────────

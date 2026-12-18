@@ -63,6 +63,53 @@ public static class PhotoStoryCutCache
 
     public static string EntryPath(string dir, string key) => Path.Combine(dir, key + Extension);
 
+    /// <summary>🗂 프로브 메타 사이드카 접미사 — 캐시 클립의 통합 ffprobe JSON(해상도 · 길이 · 스트림 규격). 적중 시 ffprobe 생략용.</summary>
+    public const string ProbeExtension = ".probe.json";
+
+    public static string ProbePath(string dir, string key) => Path.Combine(dir, key + ProbeExtension);
+
+    /// <summary>
+    /// 캐시 클립의 프로브 JSON 보관(임시 파일 → 원자적 교체). 클립이 없으면 저장하지 않는다. 실패는 false(캐시 · 렌더 결과 영향 없음).
+    /// </summary>
+    public static bool StoreProbe(string dir, string key, string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return false;
+        string? tmp = null;
+        try
+        {
+            if (!File.Exists(EntryPath(dir, key))) return false;
+            tmp = Path.Combine(dir, key + ".ptmp-" + Guid.NewGuid().ToString("N")[..8]);
+            File.WriteAllText(tmp, json, Encoding.UTF8);
+            File.Move(tmp, ProbePath(dir, key), overwrite: true);
+            tmp = null;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            Program.Log("PhotoStory.CutCache.StoreProbe", ex);
+            return false;
+        }
+        finally
+        {
+            if (tmp is not null) { try { File.Delete(tmp); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } }
+        }
+    }
+
+    /// <summary>적중한 캐시 클립의 프로브 JSON(없음 · 읽기 실패 = null → 종전대로 ffprobe 실측).</summary>
+    public static string? TryReadProbe(string dir, string key)
+    {
+        try
+        {
+            var p = ProbePath(dir, key);
+            return File.Exists(p) ? File.ReadAllText(p, Encoding.UTF8) : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            Program.Log("PhotoStory.CutCache.ReadProbe", ex);
+            return null;
+        }
+    }
+
     /// <summary>적중 시 캐시 클립을 <paramref name="destination"/> 으로 복사하고 수정 시각을 갱신(LRU). 없음/빈 파일/IO 실패는 false.</summary>
     public static bool TryRestore(string dir, string key, string destination)
     {
@@ -90,6 +137,7 @@ public static class PhotoStoryCutCache
             Directory.CreateDirectory(dir);
             tmp = Path.Combine(dir, key + ".tmp-" + Guid.NewGuid().ToString("N")[..8]);
             File.Copy(renderedClip, tmp, overwrite: true);
+            if (File.Exists(ProbePath(dir, key))) File.Delete(ProbePath(dir, key));   // 🗂 덮어쓰는 클립의 낡은 프로브 메타는 버린다(새 메타는 StoreProbe)
             File.Move(tmp, EntryPath(dir, key), overwrite: true);
             tmp = null;
             return true;
@@ -125,6 +173,8 @@ public static class PhotoStoryCutCache
                 {
                     var len = files[i].Length;
                     files[i].Delete();
+                    try { File.Delete(Path.ChangeExtension(files[i].FullName, null) + ProbeExtension); }   // 🗂 프로브 사이드카도 함께(없으면 무시)
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
                     total -= len;
                     count--;
                     removed++;

@@ -78,11 +78,30 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
         return r.Code == 0 && int.TryParse(line, NumberStyles.Integer, Inv, out var n) ? n : -1;
     }
 
+    /// <summary>사진 전경(4:3 사진이 놓인 화면 중앙 · 흐린 배경 제외) 크롭.</summary>
+    private const string CenterCrop = "crop=1200:900:360:90,";
+
+    /// <summary>
+    /// 윤곽 선명도 지표 — 중앙 전경 크롭의 소벨(Y) 평균 밝기(프레임 평균). 높을수록 윤곽이 또렷하다(같은 장면끼리만 비교). 실패는 NaN.
+    /// </summary>
+    private static async Task<double> EdgeMeanAsync(string ff, string path)
+    {
+        var r = await RunAsync(ff, ["-hide_banner", "-nostats", "-i", path, "-vf", CenterCrop + "format=gray,sobel,signalstats,metadata=print:key=lavfi.signalstats.YAVG", "-f", "null", "-"]);
+        double sum = 0;
+        var n = 0;
+        foreach (var line in r.Err.Split('\n'))
+        {
+            var i = line.IndexOf("YAVG=", StringComparison.Ordinal);
+            if (i >= 0 && double.TryParse(line[(i + 5)..].Trim(), NumberStyles.Float, Inv, out var v)) { sum += v; n++; }
+        }
+        return n == 0 ? double.NaN : sum / n;
+    }
+
     /// <summary>전체 평균 SSIM(Y·U·V 가중 All) — 프레임 순서 정렬(<c>setpts=PTS-STARTPTS</c>) · 실패는 NaN.</summary>
-    private static async Task<double> SsimAsync(string ff, string distorted, string reference)
+    private static async Task<double> SsimAsync(string ff, string distorted, string reference, string crop = "")
     {
         var r = await RunAsync(ff, ["-hide_banner", "-nostats", "-i", distorted, "-i", reference, "-lavfi",
-                                    "[0:v]setpts=PTS-STARTPTS[a];[1:v]setpts=PTS-STARTPTS[b];[a][b]ssim", "-f", "null", "-"]);
+                                    "[0:v]" + crop + "setpts=PTS-STARTPTS[a];[1:v]" + crop + "setpts=PTS-STARTPTS[b];[a][b]ssim", "-f", "null", "-"]);
         var i = r.Err.LastIndexOf("All:", StringComparison.Ordinal);
         if (r.Code != 0 || i < 0) return double.NaN;
         var s = r.Err[(i + 4)..].TrimStart();
@@ -115,7 +134,8 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
     /// <paramref name="diag"/> 가 있으면 매 ffmpeg 호출의 인자 · 출력 프레임 수를 기록.
     /// </summary>
     private static async Task<(PhotoStoryResult Result, double Seconds)> RenderAsync(string ff, PhotoStoryProject project, string output, GpuEncodeRunner gpu,
-                                                                                     PhotoStoryRenderProfile profile, bool intermediate, StringBuilder? diag, bool lossless = false)
+                                                                                     PhotoStoryRenderProfile profile, bool intermediate, StringBuilder? diag, bool lossless = false,
+                                                                                     StitchBgm? bgm = null, bool baseline = false)
     {
         FfmpegRunner run = async (exe, a0, c) =>
         {
@@ -159,8 +179,15 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
         })
         {
             BrandOutroProvider = () => outro,
+            ParallelAudioMastering = !baseline,   // baseline = dceaeaa 동작(BGM 직렬 믹스)
             DurationProber = static async (f, v, c) => (await MediaProbeCache.Shared.GetAsync(f, v, c))?.DurationSec,
             StreamSpecProber = static async (f, v, c) => (await MediaProbeCache.Shared.GetAsync(f, v, c))?.Spec,
+            // 앱 기본 실행기와 같은 2패스 라운드니스 실측(주입 실행기는 실측기가 꺼져 1패스로 빠진다)
+            LoudnessProber = static async (f, measureArgs, c) =>
+            {
+                var r = await RunAsync(f, measureArgs);
+                return r.Code == 0 ? FFmpegVideoStitchService.ParseLoudnormJson(r.Err) : null;
+            },
         };
         var service = new PhotoStoryService(() => ff, run, stitcher)
         {
@@ -169,9 +196,10 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
             DeliveryProber = static (f, path, c) => PhotoStoryDeliveryGate.ProbeFileAsync(f, path, c),
             PrewarmClipProbes = true,
             IntermediateCutEncoding = intermediate,
+            GrainAtBurnPass = !baseline,   // baseline = dceaeaa 동작(그레인은 컷에)
         };
         var sw = Stopwatch.StartNew();
-        var res = await service.RenderWithProfileAsync(project, output, null, null, profile);
+        var res = await service.RenderWithProfileAsync(project, output, bgm, null, profile);
         sw.Stop();
         return (res, sw.Elapsed.TotalSeconds);
     }
@@ -302,6 +330,149 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
         if (Environment.GetEnvironmentVariable("PFS_QG_DIAG") is { Length: > 0 } dir) { Directory.CreateDirectory(dir); File.WriteAllText(Path.Combine(dir, "bench.txt"), report.ToString()); }
     }
 
+    private const string Grain = MotionFilterCompiler.FilmGrainFilter;
+
+    /// <summary>실행 경계 인자 치환 — 스틸 컷 업스케일 마감의 스케일러 · cas 강도 · 그레인 위치(컷 → 번인 패스). 컷 출력 크기 합계도 집계.</summary>
+    private static List<string> Rewrite(IReadOnlyList<string> args, string scaler, string? cas, bool grainAtBurn, bool stripGrain)
+    {
+        var a = new List<string>(args);
+        var isCut = a.Count > 0 && Path.GetFileName(a[^1]).StartsWith("photo_", StringComparison.Ordinal);
+        for (var i = 0; i + 1 < a.Count; i++)
+        {
+            if (a[i] == "-filter_complex" && isCut)
+            {
+                var g = a[i + 1];
+                if (scaler == "spline36") g = g.Replace(",scale=1920:1080:flags=lanczos,cas=", ",zscale=w=1920:h=1080:filter=spline36,cas=", StringComparison.Ordinal);   // swscale 에는 spline36 없음 → zimg
+                else if (scaler != "lanczos") g = g.Replace(":flags=lanczos,cas=", ":flags=" + scaler + ",cas=", StringComparison.Ordinal);
+                if (cas is not null)
+                    g = g.Replace(",cas=strength=0.35,", ",cas=strength=" + cas + ",", StringComparison.Ordinal)
+                         .Replace("," + PhotoStoryComposer.StillUpscaleSharpenFilter + ",", ",cas=strength=" + cas + ",", StringComparison.Ordinal);
+                if (grainAtBurn || stripGrain) g = g.Replace("," + Grain, "", StringComparison.Ordinal);
+                a[i + 1] = g;
+            }
+            else if (a[i] == "-vf" && grainAtBurn && !stripGrain && a[^1].EndsWith(".sub.mp4", StringComparison.OrdinalIgnoreCase))
+                a[i + 1] = Grain + "," + a[i + 1];
+        }
+        return a;
+    }
+
+    private GpuEncodeRunner RewritingGpu(string ff, bool nvenc, string scaler, string? cas, bool grainAtBurn, bool stripGrain, long[]? cutBytes)
+        => new(new HardwareAccelDetector(() => ff), async (exe, args, c) =>
+        {
+            var a = Rewrite(args, scaler, cas, grainAtBurn, stripGrain);
+            var run = await RunAsync(exe, a);
+            var ok = run.Code == 0;
+            if (!ok) _output.WriteLine("FFMPEG FAIL " + Path.GetFileName(a[^1]) + ": " + run.Err);
+            if (ok && cutBytes is not null && Path.GetFileName(a[^1]).StartsWith("photo_", StringComparison.Ordinal) && File.Exists(a[^1]))
+                Interlocked.Add(ref cutBytes[0], new FileInfo(a[^1]).Length);
+            return ok;
+        }, nvenc, ProbeViaCache);
+
+    /// <summary>
+    /// 🔬 opt-in 선예도 충실도 벤치(<c>PFS_QG_BENCH4F</c>=1) — 그레인을 뺀 전 단계 무손실 렌더로, 1080p 직접 연산(본 렌더) 기준본 대비
+    /// 고속 렌더(720p 연산 → 1080p 업스케일)의 스케일러 × 스틸 cas 강도별 SSIM/PSNR. 값이 높을수록 1080p 직접 연산의 디테일(윤곽·문자)에 가깝다.
+    /// </summary>
+    [Fact]
+    public async Task Bench4_UpscaleFidelity_ScalerAndCas()
+    {
+        var ff = Ffmpeg();
+        if (ff is null || !File.Exists(Ffprobe(ff)) || Environment.GetEnvironmentVariable("PFS_QG_BENCH4F") is not { Length: > 0 }) return;
+        var project = await MakeProjectAsync(ff, captions: false);
+        project.FastCutRender = false;
+        var native = Path.Combine(_dir, "f_native.mp4");
+        var diag = new StringBuilder();
+        var nat = (await RenderAsync(ff, project, native, RewritingGpu(ff, false, "lanczos", null, false, true, null),
+                                     PhotoStoryRenderProfile.Master with { Preset = "ultrafast", Crf = 0 }, intermediate: false, diag, lossless: true)).Result;
+        Diag("bench4f_native", diag);
+        Assert.True(nat.Ok, nat.Message);
+        var nativeEdge = await EdgeMeanAsync(ff, native);
+        project.FastCutRender = true;
+        var report = new StringBuilder();
+        foreach (var scaler in new[] { "lanczos", "spline36", "spline" })
+            foreach (var cas in new[] { "0.35", "0.45", "0.50", "0.55" })
+            {
+                var o = Path.Combine(_dir, "f_" + scaler + "_" + cas + ".mp4");
+                var (res, _) = await RenderAsync(ff, project, o, RewritingGpu(ff, false, scaler, cas, false, true, null),
+                                                 PhotoStoryRenderProfile.Fast with { Preset = "ultrafast", Crf = 0 }, intermediate: false, null, lossless: true);
+                if (!res.Ok) { report.Append(scaler).Append(" cas=").Append(cas).Append(" FAIL ").Append(res.Message).Append('\n'); continue; }
+                report.Append(scaler).Append(" cas=").Append(cas).Append(" ssim=").Append((await SsimAsync(ff, o, native)).ToString("0.0000", Inv))
+                      .Append(" psnr=").Append((await PsnrAsync(ff, o, native)).ToString("0.00", Inv))
+                      .Append(" centerSsim=").Append((await SsimAsync(ff, o, native, CenterCrop)).ToString("0.0000", Inv))
+                      .Append(" edge=").Append((await EdgeMeanAsync(ff, o)).ToString("0.000", Inv)).Append(" nativeEdge=").Append(nativeEdge.ToString("0.000", Inv)).Append('\n');
+                File.Delete(o);
+            }
+        _output.WriteLine(report.ToString());
+        if (Environment.GetEnvironmentVariable("PFS_QG_DIAG") is { Length: > 0 } dir) { Directory.CreateDirectory(dir); File.WriteAllText(Path.Combine(dir, "bench4f.txt"), report.ToString()); }
+    }
+
+    /// <summary>
+    /// ⏱ opt-in 4차 변형 벤치(<c>PFS_QG_BENCH4</c>=라운드 · <c>PFS_QG_CAS</c>=스틸 cas · <c>PFS_QG_BGM</c>=1 이면 BGM 믹스 포함) — 자막 8컷 NVENC 최종 렌더를
+    /// app(앱 기본 그대로) · cas · cas+spline36 · cas+그레인 번인 패스 이동 변형으로 교차 측정. 각 변형은 같은 치환을 건 전 단계 무손실 기준본과 비교(부호화 손실만).
+    /// </summary>
+    [Fact]
+    public async Task Bench4_Variants_TimeSsimPsnrCutSize()
+    {
+        var ff = Ffmpeg();
+        if (ff is null || !File.Exists(Ffprobe(ff)) || !int.TryParse(Environment.GetEnvironmentVariable("PFS_QG_BENCH4"), NumberStyles.Integer, Inv, out var rounds)) return;
+        rounds = Math.Clamp(rounds, 1, 7);
+        var cas = Environment.GetEnvironmentVariable("PFS_QG_CAS") is { Length: > 0 } cv ? cv : "0.50";
+        var only = Environment.GetEnvironmentVariable("PFS_QG_ONLY");
+        var project = await MakeProjectAsync(ff, captions: true);
+        var profile = PhotoStoryRenderProfile.MasterFor(project);
+        StitchBgm? bgm = null;
+        if (Environment.GetEnvironmentVariable("PFS_QG_BGM") is { Length: > 0 })
+        {
+            var wav = Path.Combine(_dir, "bgm.wav");
+            var mk = await RunAsync(ff, ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "aevalsrc='0.3*sin(2*PI*220*t)*(0.6+0.4*sin(2*PI*2*t))|0.3*sin(2*PI*277*t)':s=44100:d=40",
+                                         "-c:a", "pcm_s16le", wav]);
+            Assert.True(mk.Code == 0, mk.Err);
+            bgm = new StitchBgm(wav);
+        }
+        // base = dceaeaa 동작(스틸 cas 0.35 · 그레인 컷 · BGM 직렬) · app = 현재 앱 기본(스틸 cas 0.50 · 그레인 번인 패스 · BGM 병렬)
+        var variants = new (string Name, string Scaler, string? Cas, bool GrainAtBurn, bool Baseline)[]
+        {
+            ("base", "lanczos", "0.35", false, true), ("app", "lanczos", null, false, false), ("cas" + cas + "_spline36", "spline36", cas, false, false),
+        };
+        var times = new Dictionary<string, List<double>>(StringComparer.Ordinal);
+        var report = new StringBuilder();
+        foreach (var v in variants) times[v.Name] = new List<double>();
+        for (var r = 0; r < rounds; r++)
+            foreach (var v in variants)
+            {
+                if (only is { Length: > 0 } && Array.IndexOf(only.Split(','), v.Name) < 0) continue;
+                var bytes = new long[1];
+                var output = Path.Combine(_dir, "b4_" + v.Name + "_" + r.ToString(Inv) + ".mp4");
+                var (res, sec) = await RenderAsync(ff, project, output, RewritingGpu(ff, true, v.Scaler, v.Cas, v.GrainAtBurn, false, bytes), profile, intermediate: true, null, bgm: bgm, baseline: v.Baseline);
+                Assert.True(res.Ok, v.Name + ": " + res.Message);
+                times[v.Name].Add(sec);
+                if (r == 0)
+                {
+                    var reference = Path.Combine(_dir, "b4ref_" + v.Name + ".mp4");
+                    // 그레인(시간축 난수 노이즈)은 위치가 다르면 실현값이 달라 SSIM 이 노이즈 불일치를 잰다 → 기준본도 비교 대상과 같은 위치(앱 = 번인 패스)
+                    Assert.True((await RenderAsync(ff, project, reference, RewritingGpu(ff, false, v.Scaler, v.Cas, v.GrainAtBurn || !v.Baseline, false, null),
+                                                   profile with { Preset = "ultrafast", Crf = 0 }, intermediate: false, null, lossless: true, baseline: v.Baseline)).Result.Ok);
+                    var (distinct, uniform) = await PtsIntegrityAsync(ff, output);
+                    report.Append(v.Name).Append(" frames=").Append((await CountFramesAsync(ff, output)).ToString(Inv)).Append(" pts=").Append(distinct.ToString(Inv)).Append(uniform ? "/uniform" : "/GAP")
+                          .Append(" ssim=").Append((await SsimAsync(ff, output, reference)).ToString("0.0000", Inv))
+                          .Append(" psnr=").Append((await PsnrAsync(ff, output, reference)).ToString("0.00", Inv))
+                          .Append(" cuts=").Append((bytes[0] / 1024).ToString(Inv)).Append("KB out=").Append((new FileInfo(output).Length / 1024).ToString(Inv)).Append("KB")
+                          .Append(" bgm=").Append(res.Message.Contains("BGM 믹싱", StringComparison.Ordinal)).Append('\n');
+                    File.Delete(reference);
+                }
+                else File.Delete(output);
+            }
+        foreach (var v in variants)
+        {
+            var t = times[v.Name];
+            if (t.Count == 0) continue;
+            t.Sort();
+            report.Append(v.Name).Append(" median=").Append(t[t.Count / 2].ToString("0.00", Inv)).Append("s runs=")
+                  .Append(string.Join(",", t.ConvertAll(x => x.ToString("0.00", Inv)))).Append('\n');
+        }
+        _output.WriteLine(report.ToString());
+        if (Environment.GetEnvironmentVariable("PFS_QG_DIAG") is { Length: > 0 } dir) { Directory.CreateDirectory(dir); File.WriteAllText(Path.Combine(dir, "bench4_" + (bgm is null ? "nobgm" : "bgm") + ".txt"), report.ToString()); }
+    }
+
     private static async Task<bool> DefaultRun(string exe, IReadOnlyList<string> args, CancellationToken ct) => (await RunAsync(exe, args)).Code == 0;
 
     private static Task<double?> ProbeViaCache(string f, string v, CancellationToken c)
@@ -372,9 +543,12 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
         var profile = PhotoStoryRenderProfile.MasterFor(project);
 
         // 기준본 — 전 단계 무손실(컷 · 휩 팬 묶음 · 번인 libx264 crf 0) · 중간 컷 경량화 끔 · NVENC 끔. 고속 경로가 깎은 화질만 드러난다.
+        // 🎞 그레인은 앱 고속 경로와 같은 자리(자막 번인 패스)에 건다 — 시간축 난수 노이즈는 위치가 다르면 실현값이 달라 SSIM 이 노이즈 불일치를 재게 된다
+        //    (실측: 컷 그레인 기준본 대비 0.9667 · 같은 위치 기준본 대비 0.9701).
         var reference = Path.Combine(_dir, "ref.mp4");
         var diagRef = Environment.GetEnvironmentVariable("PFS_QG_DIAG") is { Length: > 0 } ? new StringBuilder() : null;
-        var refRes = await RenderAsync(ff, project, reference, AppGpu(ff, enabled: false), profile with { Preset = "ultrafast", Crf = 0 }, intermediate: false, diagRef, lossless: true);
+        var refRes = await RenderAsync(ff, project, reference, RewritingGpu(ff, false, "lanczos", null, grainAtBurn: true, stripGrain: false, null),
+                                       profile with { Preset = "ultrafast", Crf = 0 }, intermediate: false, diagRef, lossless: true);
         Diag("ssim_ref", diagRef);
         Assert.True(refRes.Result.Ok, refRes.Result.Message);
 
@@ -386,7 +560,7 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
 
         // 화질 기준선 — 속도 최적화 이전 CPU 표준 경로(veryfast crf17 컷 · libx264 crf18 번인 · NVENC 끔)
         var baseline = Path.Combine(_dir, "baseline.mp4");
-        var baseRes = await RenderAsync(ff, project, baseline, AppGpu(ff, enabled: false), profile, intermediate: false, null);
+        var baseRes = await RenderAsync(ff, project, baseline, RewritingGpu(ff, false, "lanczos", null, grainAtBurn: true, stripGrain: false, null), profile, intermediate: false, null);
         Assert.True(baseRes.Result.Ok, baseRes.Result.Message);
 
         int fFast = await CountFramesAsync(ff, fast), fRef = await CountFramesAsync(ff, reference), fBase = await CountFramesAsync(ff, baseline);

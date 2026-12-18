@@ -106,7 +106,7 @@ public sealed class PhotoStoryFastRenderTests : IDisposable
         Assert.Contains(":s=1280x720:", g);                                                     // zoompan 연산 해상도
         Assert.DoesNotContain("3840:2160", g);
         Assert.Contains(StoryboardStitchService.GradingFilter + "," + FFmpegVideoStitchService.DebandFilter + ",eq=brightness=", g);   // 밴딩 제거는 720p(색보정 뒤)
-        Assert.EndsWith(",scale=1920:1080:flags=lanczos,cas=strength=0.35," + MotionFilterCompiler.FilmGrainFilter + ",format=yuv420p[psv]", g);
+        Assert.EndsWith(",scale=1920:1080:flags=lanczos,cas=strength=0.50," + MotionFilterCompiler.FilmGrainFilter + ",format=yuv420p[psv]", g);   // 🔬 스틸 = cas 0.50
         Assert.Equal(1, CountOf(g, "cas="));                                                    // 선명화는 업스케일 뒤 1회
         Assert.Equal(1, CountOf(g, "noise="));                                                  // 그레인은 업스케일 뒤 1회
         // 블룸 · 대기 레이어는 최종 출력(1080p) 기준 크기 → 연산 해상도(720p)로 합성(먼지 밀도 · 블룸 반경 = 본 렌더와 동일)
@@ -117,10 +117,10 @@ public sealed class PhotoStoryFastRenderTests : IDisposable
 
         // 🏢 미세 그레인 · 필름 질감 OFF
         var subtle = look with { SubtleGrain = true };
-        Assert.EndsWith(",cas=strength=0.35," + MotionFilterCompiler.FilmGrainSubtleFilter + ",format=yuv420p[psv]",
+        Assert.EndsWith(",cas=strength=0.50," + MotionFilterCompiler.FilmGrainSubtleFilter + ",format=yuv420p[psv]",
             Graph(PhotoStoryComposer.BuildStillClipArgs("p.jpg", "zoom_in", 3.0, w, h, true, "o.mp4", PhotoStoryRenderProfile.Fast, false, SubjectFocalPoint.Center, null, subtle)!));
         var noFilm = look with { FilmTexture = false };
-        Assert.EndsWith(",scale=1920:1080:flags=lanczos,cas=strength=0.35,format=yuv420p[psv]",
+        Assert.EndsWith(",scale=1920:1080:flags=lanczos,cas=strength=0.50,format=yuv420p[psv]",
             Graph(PhotoStoryComposer.BuildStillClipArgs("p.jpg", "zoom_in", 3.0, w, h, true, "o.mp4", PhotoStoryRenderProfile.Fast, false, SubjectFocalPoint.Center, null, noFilm)!));
         // 세로형 = 720x1280 연산 → 1080x1920 마감
         var (vw, vh) = PhotoStoryRenderProfile.Fast.Size(true);

@@ -848,10 +848,16 @@ public sealed partial class FFmpegVideoStitchService
         var outro = !r.IsVirtual && r.OutputPath is not null ? SafeBrandOutro() : null;
         var bgmMixed = false;
         string? bgmSkip = null;
+        Task<(string? AudioPath, bool Mastered)>? bgmAudioTask = null;
         if (bgm is not null && !r.IsVirtual && r.OutputPath is not null)
         {
             bgmSkip = StitchBgm.Validate(bgm.Path);
-            if (bgmSkip is null && outro is null)
+            // ⚡ 무음 합본 + 자막 번인 예정 → BGM 오디오 마스터를 번인과 동시에(번인 뒤 무손실 먹스). 오디오 유무 불명 · 다른 트랙이 섞이면 종전 직렬.
+            if (bgmSkip is null && outro is null && ParallelAudioMastering && sfxPlan is null && clipBed is null && !muxed && burnSubtitles && !burned
+                && SafeResolve() is { } pf && (await SafeProbeAsync(pf, r.OutputPath, ct).ConfigureAwait(false)) is { HasAudio: false })
+                bgmAudioTask = RenderBgmAudioAsync(r.OutputPath, bgm, TotalDurationOf(cuts), duck, ct);
+            if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
+            if (bgmSkip is null && outro is null && bgmAudioTask is null)
             {
                 if (sfxPlan is not null) bgmMixed = sfxMixed = await MixMasterWithSfxAsync(r.OutputPath, bgm, sfxPlan, TotalDurationOf(cuts), muxed, duck, ct, clipBed).ConfigureAwait(false);
                 if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
@@ -900,6 +906,24 @@ public sealed partial class FFmpegVideoStitchService
                 if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
                 if (!burned) burnSkip = "ffmpeg 자막 번인 실패";
             }
+        }
+        // 🎞 번인 패스로 미룬 선행 필터(그레인)가 번인 없이 끝났으면 그 필터만 1회 재인코딩(질감 유실 방지 · 실패 = 원본 유지)
+        if (!burned && !string.IsNullOrWhiteSpace(BurnPreFilter) && !r.IsVirtual && r.OutputPath is not null)
+        {
+            await ApplyVideoFilterAsync(r.OutputPath, BurnPreFilter, ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
+        }
+        // ⚡ 번인과 동시에 만든 BGM 오디오 → 무손실 먹스. 실패하면 종전 직렬 믹스(덕킹 · 리미터 · 레거시 폴백 전부 포함)로 한 번 더.
+        if (bgmAudioTask is not null && r.OutputPath is not null)
+        {
+            var (audio, mastered) = await bgmAudioTask.ConfigureAwait(false);
+            if (ct.IsCancellationRequested) { if (audio is not null) TryDelete(audio); return r with { Ok = false, Message = "취소됨" }; }
+            bgmMixed = audio is not null && await MuxBgmAudioAsync(r.OutputPath, audio, TotalDurationOf(cuts), ct).ConfigureAwait(false);
+            _lastBgmMastered = bgmMixed && mastered;
+            if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
+            if (!bgmMixed) bgmMixed = await MixBgmAsync(r.OutputPath, bgm!, TotalDurationOf(cuts), muxed, duck, ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
+            bgmSkip = bgmMixed ? null : "ffmpeg BGM 믹싱 실패";
         }
         // 🏁 선택형 브랜드 엔딩 아웃트로(1.5초 다크 네이비 카드) — 자막 번인 '이후' 마지막 컷 뒤에 덧붙임. 실패는 원본 유지.
         var appended = false;
@@ -1165,7 +1189,7 @@ public sealed partial class FFmpegVideoStitchService
             string? font;
             try { font = (SubtitleFontResolver ?? (static () => PromptFlowStudio.Services.Media.FontResolver.FindKoreanFont(bold: false)))(); }
             catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("Stitch.SubtitleFont", ex); font = null; }
-            var ran = await _run(ffmpeg, BuildSubtitleBurnArgs(Path.GetFullPath(videoPath), Path.GetFullPath(srtPath), font, tmp, FastPreview, NeedsFontsDir(font)), ct).ConfigureAwait(false);
+            var ran = await _run(ffmpeg, WithBurnPreFilter(BuildSubtitleBurnArgs(Path.GetFullPath(videoPath), Path.GetFullPath(srtPath), font, tmp, FastPreview, NeedsFontsDir(font)), BurnPreFilter), ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested || !ran || !File.Exists(tmp) || new FileInfo(tmp).Length == 0) return false;
             File.Move(tmp, videoPath, overwrite: true);
             return true;
@@ -1210,7 +1234,7 @@ public sealed partial class FFmpegVideoStitchService
             string? font;
             try { font = (SubtitleFontResolver ?? (static () => PromptFlowStudio.Services.Media.FontResolver.FindKoreanFont(bold: false)))(); }
             catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("Stitch.SubtitleFont", ex); font = null; }
-            var ran = await _run(ffmpeg, BuildMasterBurnArgs(Path.GetFullPath(videoPath), masterFilter, Path.GetFullPath(srtPath), font, tmp, FastPreview, NeedsFontsDir(font)), ct).ConfigureAwait(false);
+            var ran = await _run(ffmpeg, WithBurnPreFilter(BuildMasterBurnArgs(Path.GetFullPath(videoPath), masterFilter, Path.GetFullPath(srtPath), font, tmp, FastPreview, NeedsFontsDir(font)), BurnPreFilter), ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested || !ran || !File.Exists(tmp) || new FileInfo(tmp).Length == 0) return false;
             File.Move(tmp, videoPath, overwrite: true);
             return true;
@@ -1411,6 +1435,93 @@ public sealed partial class FFmpegVideoStitchService
             return false;
         }
         finally { TryDelete(tmp); }   // 🧯 실패/취소 시 부분 .bgm.mp4 잔존 방지
+    }
+
+    /// <summary>
+    /// ⚡ BGM 오디오 병렬 마스터(기본 ON) — 합본이 무음이고(효과음 · 원본 오디오 베드 · 나레이션 · 아웃트로 없음) 자막 번인이 걸릴 때,
+    /// BGM 믹스(덕킹 · 리미터 · 2패스 −14 LUFS 실측)를 오디오 단독 파일로 번인 인코딩과 '동시에' 만들고 번인 뒤 무손실 먹스(<c>-c copy</c>)로 합친다.
+    /// 종전: 라우드니스 실측 → 믹스(영상 복사) → 번인이 직렬. 실패 시 종전 직렬 믹스로 폴백. false = 종전.
+    /// </summary>
+    public bool ParallelAudioMastering { get; init; } = true;
+
+    /// <summary>병렬 BGM 오디오 단독 임시 산출물 접미사(세션 폴더).</summary>
+    public const string BgmAudioTempSuffix = ".bgma.m4a";
+    /// <summary>병렬 BGM 오디오 먹스 임시 산출물 접미사(합본 옆, 성공 시 원본 자리로 이동).</summary>
+    public const string BgmMuxTempSuffix = ".bgmx.mp4";
+
+    /// <summary>
+    /// 무음 합본용 BGM 오디오 단독 마스터 인자 — <see cref="BuildBgmMixArgs(string, string, double, int, bool, string, bool, IReadOnlyList{AudioDuckWindow}?, bool, string?)"/>
+    /// (무음 · 덕킹 · 마스터 리미터)와 같은 필터 그래프에서 입력 0(영상)만 무음 lavfi 자리표시로 바꾸고 영상 출력을 뺀다(<c>-vn</c>) → 합본 파일을 읽지 않아 번인과 동시에 돌 수 있다.
+    /// </summary>
+    public static string[] BuildBgmAudioOnlyArgs(string bgmPath, double videoDurationSec, int volumePct, IReadOnlyList<AudioDuckWindow>? duckWindows, string outputPath)
+    {
+        const string placeholder = "\u0000video";
+        var mix = BuildBgmMixArgs(placeholder, bgmPath, videoDurationSec, volumePct, videoHasAudio: false, outputPath, legacyAmix: false, duckWindows, masterLimiter: true, clipAudioPath: null);
+        var a = new List<string>(mix.Length + 4);
+        for (var i = 0; i < mix.Length; i++)
+        {
+            if (mix[i] == "-i" && i + 1 < mix.Length && mix[i + 1] == placeholder) { a.AddRange(["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo"]); i++; }
+            else if (mix[i] == "-map" && i + 1 < mix.Length && mix[i + 1] == "0:v:0") i++;
+            else if (mix[i] == "-c:v" && i + 1 < mix.Length) { a.Add("-vn"); i++; }
+            else a.Add(mix[i]);
+        }
+        return a.ToArray();
+    }
+
+    /// <summary>영상(입력 0의 영상) + 마스터 오디오(입력 1) 무손실 먹스 인자 — <c>-c copy</c> · <c>-t {길이}</c>.</summary>
+    public static string[] BuildAudioMuxArgs(string videoPath, string audioPath, double durationSec, string outputPath)
+    {
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        var d = durationSec > 0 && double.IsFinite(durationSec) ? durationSec : MultiDurationPlanner.ShotSeconds;
+        return ["-y", "-hide_banner", "-loglevel", "error", "-i", videoPath, "-i", audioPath, "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
+                "-t", d.ToString("0.###", inv), "-movflags", "+faststart", outputPath];
+    }
+
+    /// <summary>
+    /// ⚡ 병렬 BGM 오디오 단독 마스터 — 실측(2패스) 포함 오디오 파일 생성. 실패 · 취소 = (null, false)(임시 파일 정리) → 호출자가 종전 직렬 믹스로 폴백.
+    /// </summary>
+    private async Task<(string? AudioPath, bool Mastered)> RenderBgmAudioAsync(string videoPath, StitchBgm bgm, double durationSec, IReadOnlyList<AudioDuckWindow>? duck, CancellationToken ct)
+    {
+        var ffmpeg = SafeResolve();
+        if (ffmpeg is null) return (null, false);
+        var outp = SessionTemp(videoPath + BgmAudioTempSuffix);
+        var ok = false;
+        try
+        {
+            var args = await WithMeasuredLoudnessAsync(ffmpeg, BuildBgmAudioOnlyArgs(Path.GetFullPath(bgm.Path), durationSec, bgm.VolumePct, duck, outp), ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested) return (null, false);
+            ok = await _run(ffmpeg, args, ct).ConfigureAwait(false) && File.Exists(outp) && new FileInfo(outp).Length > 0;
+            return ok ? (outp, true) : (null, false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return (null, false); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            Program.Log("Stitch.BgmAudioParallel", ex);
+            return (null, false);
+        }
+        finally { if (!ok) TryDelete(outp); }
+    }
+
+    /// <summary>병렬로 만든 BGM 오디오를 합본에 무손실 먹스 → 합본 자리 교체. 실패 · 취소 = false(원본 유지).</summary>
+    private async Task<bool> MuxBgmAudioAsync(string videoPath, string audioPath, double durationSec, CancellationToken ct)
+    {
+        var ffmpeg = SafeResolve();
+        if (ffmpeg is null) return false;
+        var tmp = SessionTemp(videoPath + BgmMuxTempSuffix);
+        try
+        {
+            var ran = await _run(ffmpeg, BuildAudioMuxArgs(Path.GetFullPath(videoPath), audioPath, durationSec, tmp), ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested || !ran || !File.Exists(tmp) || new FileInfo(tmp).Length == 0) return false;
+            File.Move(tmp, videoPath, overwrite: true);
+            return true;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return false; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Program.Log("Stitch.BgmAudioMux", ex);
+            return false;
+        }
+        finally { TryDelete(tmp); TryDelete(audioPath); }
     }
 
     /// <summary><c>amix normalize</c> 옵션 최소 FFmpeg 버전.</summary>

@@ -172,7 +172,10 @@ public sealed class MasteringLoudnessEqSandboxTests : IDisposable
         var r = await Service(Record(calls)).StitchCutsAsync(cuts, Path.Combine(_dir, "eq_full.mp4"), null, new SubtitleGeneratorService(), new StitchBgm(bgm, 40), burnSubtitles: true);
 
         Assert.True(r.Ok && r.BgmMixed, r.Message);
-        var mix = Assert.Single(calls, a => a[^1].EndsWith(FFmpegVideoStitchService.BgmTempSuffix, StringComparison.Ordinal));
+        // 무음 합본 + 자막 번인 → ⚡ BGM 오디오 단독 마스터가 번인과 병렬(같은 그래프) 후 무손실 먹스
+        var mix = Assert.Single(calls, a => a[^1].EndsWith(FFmpegVideoStitchService.BgmAudioTempSuffix, StringComparison.Ordinal));
+        Assert.Single(calls, a => a[^1].EndsWith(FFmpegVideoStitchService.BgmMuxTempSuffix, StringComparison.Ordinal));
+        Assert.DoesNotContain(calls, a => a[^1].EndsWith(FFmpegVideoStitchService.BgmTempSuffix, StringComparison.Ordinal));
         Assert.Contains("equalizer=f=2200:t=q:w=1.2:g=-6:enable='between(t,0,3)+between(t,6,8)'", Graph(mix));   // 자막 있는 컷 1·3 구간만
         Assert.EndsWith(FFmpegVideoStitchService.MasterOutputChain + "[aout]", Graph(mix));
         Assert.Contains("BGM 덕킹 −8dB + 리미터", r.Message);

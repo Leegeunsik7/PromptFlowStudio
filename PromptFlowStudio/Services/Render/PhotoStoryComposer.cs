@@ -95,6 +95,15 @@ public readonly record struct PhotoStoryLook(bool DynamicMotion, bool Handheld, 
     public bool Bloom { get; init; }
     /// <summary>🎞 미세 필름 그레인(필름 질감이 켜져 있을 때만 의미).</summary>
     public bool SubtleGrain { get; init; }
+    /// <summary>
+    /// 🎞 그레인을 컷이 아니라 최종 자막 번인 패스(합본 전체 1회 재인코딩)에서 건다 — 컷 그래프에서는 그레인만 빠지고(비네팅 등 유지) 합본 단계가 번인 직전에 같은 필터를 건다.
+    /// 시간축 노이즈가 중간 컷(ultrafast)에 들어가면 컷 크기 · 합본/디코드 비용이 커진다(실측 8컷: 컷 합계 163MB → 68MB · 전체 −15%). 기본 false = 종전.
+    /// </summary>
+    public bool GrainAtMaster { get; init; }
+    /// <summary>컷 그래프에 그레인을 넣는지 — 필름 질감 ON 이고 마스터 패스로 미루지 않았을 때.</summary>
+    public bool GrainInCut => FilmTexture && !GrainAtMaster;
+    /// <summary>번인 패스로 미룬 그레인 필터(미루지 않았거나 질감 OFF = null).</summary>
+    public string? DeferredGrainFilter => FilmTexture && GrainAtMaster ? (SubtleGrain ? MotionFilterCompiler.FilmGrainSubtleFilter : MotionFilterCompiler.FilmGrainFilter) : null;
     public static PhotoStoryLook Classic => default;
     public static PhotoStoryLook From(PhotoStoryProject project)
     {
@@ -665,19 +674,33 @@ public static class PhotoStoryComposer
     }
 
     /// <summary>
-    /// ⚡ 고속 렌더 업스케일 마감 — <c>scale=출력:lanczos</c> → <see cref="FFmpegVideoStitchService.AdaptiveSharpenFilter"/>(cas 0.35) → 필름 그레인(질감 ON 일 때).
+    /// ⚡ 고속 렌더 업스케일 마감 — <c>scale=출력:lanczos</c> → 영상 카드 <see cref="FFmpegVideoStitchService.AdaptiveSharpenFilter"/>(cas 0.35) → 필름 그레인(질감 ON 일 때).
     /// 컷 그래프 맨 끝(720p 연산 · 밴딩 제거 이후)에 붙어 컷 병렬 렌더 안에서 1080p 로 마감한다.
     /// 실측(8컷×3초 · 자막 · NVENC): 같은 체인을 합본 전체 단일 마스터 패스로 돌리면 cas 가 한 프로세스에 직렬화돼 번인 패스가 4.8초 → 11.6초로 늘었다
     /// → 컷 끝에서 병렬로 처리하면 같은 필터 · 같은 순서로 그 비용이 사라진다. 업스케일 프로파일이 아니면 빈 문자열.
     /// <paramref name="width"/>·<paramref name="height"/> = 연산(컷 그래프) 해상도 — 세로형이면 출력도 세로.
     /// </summary>
     public static string BuildUpscaleTail(PhotoStoryRenderProfile profile, int width, int height, PhotoStoryLook look)
+        => BuildUpscaleTail(profile, width, height, look, stillPhoto: false);
+
+    /// <summary>
+    /// 🔬 스틸 사진 컷 업스케일 마감 선예도 — 720p 연산 → 1080p lanczos 업스케일로 무뎌진 가는 윤곽(로고 · 건축물 외곽선 · 격자)을 1080p 직접 연산 수준으로 되돌린다.
+    /// 실측(가는 격자 + 소형 글자 + 대각 윤곽 · 72프레임 · 무손실): 1080p 직접 연산 윤곽 지표(전경 소벨 평균) 72.38 대비 cas 0.35 = 70.86 · 0.45 = 71.69 · <b>0.50 = 72.18</b> · 0.55 = 72.81(과선명)
+    /// · SSIM 0.8243 → 0.8250 · 렌더 시간 동일. spline36(zimg) 은 같은 강도에서 윤곽이 더 무르고 빌드에 따라 zscale 이 없어 미채택.
+    /// </summary>
+    public const string StillUpscaleSharpenFilter = "cas=strength=0.50";
+
+    /// <summary>
+    /// <see cref="BuildUpscaleTail(PhotoStoryRenderProfile, int, int, PhotoStoryLook)"/> + 🖼 스틸 사진 컷(<paramref name="stillPhoto"/>)이면
+    /// <see cref="StillUpscaleSharpenFilter"/>(cas 0.50), 영상 카드는 종전 <see cref="FFmpegVideoStitchService.AdaptiveSharpenFilter"/>(cas 0.35).
+    /// </summary>
+    public static string BuildUpscaleTail(PhotoStoryRenderProfile profile, int width, int height, PhotoStoryLook look, bool stillPhoto)
     {
         ArgumentNullException.ThrowIfNull(profile);
         if (!profile.UpscaleMaster) return "";
         var (w, h) = profile.OutputSize(vertical: height > width);
-        var f = ",scale=" + w.ToString(Inv) + ":" + h.ToString(Inv) + ":flags=lanczos," + FFmpegVideoStitchService.AdaptiveSharpenFilter;
-        return look.FilmTexture ? f + "," + (look.SubtleGrain ? MotionFilterCompiler.FilmGrainSubtleFilter : MotionFilterCompiler.FilmGrainFilter) : f;
+        var f = ",scale=" + w.ToString(Inv) + ":" + h.ToString(Inv) + ":flags=lanczos," + (stillPhoto ? StillUpscaleSharpenFilter : FFmpegVideoStitchService.AdaptiveSharpenFilter);
+        return look.GrainInCut ? f + "," + (look.SubtleGrain ? MotionFilterCompiler.FilmGrainSubtleFilter : MotionFilterCompiler.FilmGrainFilter) : f;
     }
 
     /// <summary>
@@ -773,7 +796,7 @@ public static class PhotoStoryComposer
         var frames = MotionFilterCompiler.StillFrameCount(d, MotionFilterCompiler.StandardFps).ToString(Inv);
         var fit = BuildFitChain(w, h, profile.Supersample, fill, tracked ? focal.X : 0.5, tracked ? focal.Y : 0.5, null);
         var graph = fit + "," + motion + ToneSegment(toneFilter) + FinishSegment(cinematicGrade, profile) + OverlaySegment(look, cinematicGrade, d, w, h, profile)
-                  + BuildUpscaleTail(profile, w, h, look) + ",format=" + MotionFilterCompiler.StandardPixFmt + "[psv]";
+                  + BuildUpscaleTail(profile, w, h, look, stillPhoto: true) + ",format=" + MotionFilterCompiler.StandardPixFmt + "[psv]";
         return ClipArgs(imagePath, graph, frames, profile, outputPath);
     }
 
@@ -785,7 +808,8 @@ public static class PhotoStoryComposer
 
     /// <summary><see cref="OverlaySegment(PhotoStoryLook, bool, double)"/> + 출력 해상도(🌫 대기 · 🌟 블룸 레이어 크기). 두 토글이 꺼져 있으면 종전 조각과 동일.</summary>
     public static string OverlaySegment(PhotoStoryLook look, bool cinematicGrade, double durationSec, int width, int height)
-        => MotionFilterCompiler.CompileCinematicOverlay(look.FilmTexture, addVignette: !cinematicGrade, look.LightLeak, durationSec, width, height, look.Atmosphere, look.Bloom, look.SubtleGrain) is { Length: > 0 } o ? "," + o : "";
+        => MotionFilterCompiler.CompileCinematicOverlay(look.FilmTexture, addVignette: !cinematicGrade, look.LightLeak, durationSec, width, height, look.Atmosphere, look.Bloom, look.SubtleGrain,
+                                                        grain: !look.GrainAtMaster, 0, 0) is { Length: > 0 } o ? "," + o : "";
 
     /// <summary>
     /// <see cref="OverlaySegment(PhotoStoryLook, bool, double, int, int)"/> + 렌더 프로파일. ⚡ 고속 렌더(<see cref="PhotoStoryRenderProfile.UpscaleMaster"/>)면
@@ -1086,6 +1110,12 @@ public sealed class PhotoStoryService
     /// </summary>
     public bool IntermediateCutEncoding { get; init; } = true;
 
+    /// <summary>
+    /// 🎞 그레인 번인 패스 이동(기본 ON) — <see cref="IntermediateCutEncoding"/> 이 걸린 합본(자막 번인)에서만 필름 그레인을 컷 대신 자막 번인 패스(자막 아래)에 건다.
+    /// 실측(8컷 · 자막 · NVENC · 3회 교차): 컷 합계 163MB → 68MB · 전체 13.85초 → 11.81초 · SSIM 0.9705 → 0.9701 · PSNR 44.67 → 44.70. false = 종전(컷에 그레인).
+    /// </summary>
+    public bool GrainAtBurnPass { get; init; } = true;
+
     /// <summary>🎯 사진 피사체 중심 분석기(ffmpeg 경로 · 사진 · 작업 폴더). null = 기본 실행기일 때만 <see cref="ImageFocalPointAnalyzer.AnalyzeFileAsync"/>(주입 실행기는 분석 생략 = 정중앙).</summary>
     public Func<string, string, string, CancellationToken, Task<SubjectFocalPoint?>>? FocalAnalyzer { get; init; }
 
@@ -1327,12 +1357,16 @@ public sealed class PhotoStoryService
             var clipAudio = new List<CutSourceAudio>();
             for (var i = 0; i < n; i++) if (audible[i]) clipAudio.Add(new CutSourceAudio(i, Path.GetFullPath(cards[i].ImagePath)));
 
-            // ① 컷별 클립 제한 병렬 렌더(SemaphoreSlim) — state[0] = 미사용 · state[1] = 첫 실패 번호(-1 = 없음) · state[2] = 완료 수 · state[3] = 피사체 추적 장수 · state[4] = ♻ 캐시 적중 수
+            // ① 컷별 클립 제한 병렬 렌더(SemaphoreSlim) — state[0] = 🗂 프로브 메타 재사용 컷 수 · state[1] = 첫 실패 번호(-1 = 없음) · state[2] = 완료 수 · state[3] = 피사체 추적 장수 · state[4] = ♻ 캐시 적중 수
             //    · state[5] = 🧠 깊이 맵 마스크 컷 수
             var look = PhotoStoryLook.From(project);   // 🎬 순수 로컬 시네마틱 룩(CPU 필터만)
             // ⚡ 자막 번인 = 합본 전체가 1회 재인코딩 → 중간 컷은 속도 우선 인코딩(자막 없으면 컷이 납품본에 그대로 복사되므로 종전 값)
-            var cutProfile = IntermediateCutEncoding && PhotoStoryComposer.HasAnyCaption(cards) ? profile.AsIntermediate() : profile;
-            var state = new[] { -1, -1, 0, 0, 0, 0 };
+            var intermediateCuts = IntermediateCutEncoding && PhotoStoryComposer.HasAnyCaption(cards);
+            var cutProfile = intermediateCuts ? profile.AsIntermediate() : profile;
+            // 🎞 컷이 납품본에 복사되지 않고 번인 패스에서 전부 재인코딩될 때만 그레인을 그 패스로 미룬다(자막 없음 = 컷 그대로 납품 → 컷에 그레인 유지)
+            if (intermediateCuts && GrainAtBurnPass) look = look with { GrainAtMaster = true };
+            var cutKeys = new string?[n];   // 🗂 프로브 메타를 보관할 캐시 키(새로 저장한 컷 · 메타 없던 적중 컷)
+            var state = new[] { 0, -1, 0, 0, 0, 0 };
             var cacheDir = CutCacheDir;
             progress?.Report(new PhotoStoryProgress("사진 클립 렌더", 0, n));
             var limit = CutRenderConcurrency(profile.FastPreview);
@@ -1376,11 +1410,14 @@ public sealed class PhotoStoryService
                         {
                             ok = true;
                             Interlocked.Increment(ref state[4]);
+                            // 🗂 적중 = 같은 바이트 → 보관해 둔 프로브 메타로 캐시를 채워 합본 단계 ffprobe(해상도 · 길이 · 규격) 생략. 없음/손상 = 종전대로 실측.
+                            if (PhotoStoryCutCache.TryReadProbe(cacheDir!, key) is { } pj && MediaProbeCache.Shared.Seed(clips[i], pj)) Interlocked.Increment(ref state[0]);
+                            else cutKeys[i] = key;   // 메타가 없던 적중 컷 → 이번 실측 결과를 보관
                         }
                         else
                         {
                             ok = args is not null && await _run(ffmpeg, args, ct).ConfigureAwait(false) && File.Exists(clips[i]) && new FileInfo(clips[i]).Length > 0;
-                            if (ok && key is not null) PhotoStoryCutCache.Store(cacheDir!, key, clips[i]);   // 저장 실패는 격리(렌더 결과 유지)
+                            if (ok && key is not null && PhotoStoryCutCache.Store(cacheDir!, key, clips[i])) cutKeys[i] = key;   // 저장 실패는 격리(렌더 결과 유지)
                         }
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
@@ -1403,6 +1440,10 @@ public sealed class PhotoStoryService
                 try { await pw.ConfigureAwait(false); }
                 catch (Exception ex) when (ex is not OutOfMemoryException) { }   // 프로브 실패·취소 = 합본 단계가 종전대로 다시 잰다
             }
+            // 🗂 이번에 잰 컷 프로브 JSON 을 캐시 클립 옆에 보관 → 다음 적중 때 ffprobe 생략(측정 전 · 실패 = 건너뜀)
+            if (cacheDir is not null)
+                for (var i = 0; i < n; i++)
+                    if (cutKeys[i] is { } ck && MediaProbeCache.Shared.RawJsonFor(clips[i]) is { } json) PhotoStoryCutCache.StoreProbe(cacheDir, ck, json);
             if (cacheDir is not null && state[4] < n) PhotoStoryCutCache.Trim(cacheDir);   // 새로 저장한 컷이 있을 때만 상한 정리
             if (ct.IsCancellationRequested) return Fail("취소됨");
             if (state[1] >= 0)
@@ -1417,6 +1458,7 @@ public sealed class PhotoStoryService
             var stitcher = _stitcherFactory(BuildBrandOutro(project));
             stitcher.FastPreview = profile.FastPreview;   // ⚡ 프리뷰 = 1패스 loudnorm · ultrafast 세그먼트/자막 번인
             stitcher.StillSequenceSource = true;          // 🖼 스틸 시퀀스 — 터보 선예도(cas 0.48) 대상 아님(기본 0.35 유지)
+            stitcher.BurnPreFilter = look.DeferredGrainFilter;    // 🎞 컷에서 뺀 그레인 → 자막 번인 패스(자막 아래)
             stitcher.KineticCaptions = project.KineticCaptions;   // 💬 모션 자막(페이드인 + 슬라이드업 · 균형 줄바꿈) — OFF = 종전 고정 자막
             if (clipAudio.Count > 0) stitcher.CutSourceAudio = clipAudio;   // 🎙 소리가 있는 영상 컷만 원본 오디오 베드로(4트랙 마스터)
             if (profile.FastPreview)
@@ -1440,7 +1482,7 @@ public sealed class PhotoStoryService
             if (videos > 0) tail += " · 🎬 AI 영상 " + videos.ToString(inv) + "컷 + 스틸 " + (n - videos).ToString(inv) + "컷 하이브리드";
             if (state[3] > 0) tail += " · 🎯 피사체 프레이밍 " + state[3].ToString(inv) + "장";
             if (harmonized > 0) tail += " · 🎨 색감 통일 " + harmonized.ToString(inv) + "컷";
-            if (state[4] > 0) tail += " · ♻ 컷 캐시 " + state[4].ToString(inv) + "컷 재사용";
+            if (state[4] > 0) tail += " · ♻ 컷 캐시 " + state[4].ToString(inv) + "컷 재사용" + (state[0] > 0 ? "(🗂 프로브 생략 " + state[0].ToString(inv) + "컷)" : "");
             if (state[5] > 0) tail += " · 🧠 깊이 맵 2.5D " + state[5].ToString(inv) + "컷";
             var (ow, oh) = profile.OutputSize(project.Vertical);
             if (profile.UpscaleMaster) tail += " · ⚡ 고속 렌더(" + w.ToString(inv) + "x" + h.ToString(inv) + " 연산 → " + ow.ToString(inv) + "x" + oh.ToString(inv) + " 업스케일 마감)";

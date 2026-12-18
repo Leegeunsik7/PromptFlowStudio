@@ -420,7 +420,8 @@ public sealed class PhotoStoryTests : IDisposable
         Assert.Contains("+1+0.2*(1-(if(lt(", Graph(stills[19]));                            // 엔딩 줌아웃
         Assert.All(stills, a => Assert.Contains("z='0.03+0.006*sin(", Graph(a)));            // 🤲 핸드헬드 기본 ON
         Assert.All(stills, a => Assert.Contains(":eval=frame,format=yuv420p,split=2[pbm][pbg];", Graph(a)));   // ✨ 라이트 릭 + 🌟 블룸 기본 ON
-        Assert.All(stills, a => Assert.Contains(":shortest=1,noise=c0s=5:c0f=t+u,format=yuv420p[psv]", Graph(a)));   // 🌫 대기 → 🎞 그레인 기본 ON
+        Assert.All(stills, a => Assert.Contains(":shortest=1,format=yuv420p[psv]", Graph(a)));   // 🌫 대기 → (🎞 그레인은 자막 번인 패스로)
+        Assert.All(stills, a => Assert.DoesNotContain("noise=", Graph(a)));
         Assert.Contains("split=2[pdb][pdf];", Graph(stills[2]));                            // 🧊 오빗 = 2.5D 이중 레이어 기본 ON
         Assert.All(stills, a => Assert.EndsWith("[psv]", Graph(a)));
 
@@ -430,7 +431,7 @@ public sealed class PhotoStoryTests : IDisposable
         var mix = Assert.Single(stitch, a => a.Contains("-filter_complex") && Graph(a).Contains("[sfx]", StringComparison.Ordinal));
         Assert.Equal(4, CountOf(Graph(mix), "adelay="));
         Assert.EndsWith(FFmpegVideoStitchService.MasterOutputChain + "[aout]", Graph(mix));
-        Assert.Single(stitch, a => a.Contains("-vf") && a[Array.IndexOf(a, "-vf") + 1].StartsWith("subtitles=", StringComparison.Ordinal));
+        Assert.Single(stitch, a => a.Contains("-vf") && a[Array.IndexOf(a, "-vf") + 1].StartsWith(MotionFilterCompiler.FilmGrainFilter + ",subtitles=", StringComparison.Ordinal));   // 🎞 그레인 → 자막 아래
         Assert.Contains("휩 팬 전환 4곳", r.Message);
         Assert.Contains("전환 효과음 4곳", r.Message);
         Assert.Contains("자막 번인", r.Message);

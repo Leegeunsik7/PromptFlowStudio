@@ -850,7 +850,7 @@ public sealed class PhotoStoryNextGenTests : IDisposable
             .RenderAsync(project, Path.Combine(_dir, "m", "h_full.mp4"), bgm, null);
         Assert.Equal(4, masterProbes.Count(p => p == "duration"));                                                 // 본 렌더는 컷을 전부 실측
         Assert.Equal(4, masterProbes.Count(p => p == "probe"));
-        var burn = Assert.Single(calls, a => a.Contains("-vf") && a[Array.IndexOf(a, "-vf") + 1].StartsWith("subtitles=", StringComparison.Ordinal));
+        var burn = Assert.Single(calls, a => a.Contains("-vf") && a[Array.IndexOf(a, "-vf") + 1].StartsWith(MotionFilterCompiler.FilmGrainFilter + ",subtitles=", StringComparison.Ordinal));   // 🎞 그레인 → 번인 패스
         Assert.Equal(("veryfast", "18"), (burn[Array.IndexOf(burn, "-preset") + 1], burn[Array.IndexOf(burn, "-crf") + 1]));
 
         Assert.True(master.Ok, master.Message);
@@ -880,7 +880,7 @@ public sealed class PhotoStoryNextGenTests : IDisposable
         var preview = await new PhotoStoryService(() => "ffmpeg", Recorder(pcalls), Stitcher(Recorder(pcalls), 854, 480, loud, previewProbes)) { FocalAnalyzer = focal }
             .RenderWithProfileAsync(project, Path.Combine(_dir, "p", "h_preview.mp4"), bgm, null, PhotoStoryRenderProfile.Preview);
         Assert.Empty(previewProbes);                                                                               // ⚡ 직접 만든 표준 클립 → 컷별 ffprobe(길이·해상도·규격) 생략
-        var pburn = Assert.Single(pcalls, a => a.Contains("-vf") && a[Array.IndexOf(a, "-vf") + 1].StartsWith("subtitles=", StringComparison.Ordinal));
+        var pburn = Assert.Single(pcalls, a => a.Contains("-vf") && a[Array.IndexOf(a, "-vf") + 1].StartsWith(MotionFilterCompiler.FilmGrainFilter + ",subtitles=", StringComparison.Ordinal));
         Assert.Equal(("ultrafast", "28"), (pburn[Array.IndexOf(pburn, "-preset") + 1], pburn[Array.IndexOf(pburn, "-crf") + 1]));
         Assert.Contains("직통 복사 2컷", preview.Message);                                                         // 휩 팬 묶음 밖 2컷은 재인코딩 없이 합본
 

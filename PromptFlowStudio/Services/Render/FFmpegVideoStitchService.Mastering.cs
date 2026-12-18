@@ -200,6 +200,32 @@ public sealed partial class FFmpegVideoStitchService
     public bool StillSequenceSource { get; set; }
 
     /// <summary>
+    /// 🎞 자막 번인 패스 선행 필터(예: 컷에서 미룬 필름 그레인) — 번인 인코딩의 <c>-vf</c> 맨 앞(자막 아래)에 붙는다. 자막 번인이 끝내 일어나지 않으면
+    /// 합본에 이 필터만 1회 재인코딩으로 건다(질감 유실 방지 · 실패는 원본 유지). 기본 null = 종전 인자와 문자열까지 동일.
+    /// </summary>
+    public string? BurnPreFilter { get; set; }
+
+    /// <summary>
+    /// <paramref name="args"/> 의 <c>-vf</c> 에서 <c>subtitles=</c> 바로 앞(마스터 필터가 있으면 그 뒤 — 선명화가 그레인을 거칠게 만들지 않게)에
+    /// <paramref name="preFilter"/> 를 끼운 사본. <c>subtitles=</c> 가 없으면 맨 앞. null/빈 값 = 원본 그대로.
+    /// </summary>
+    public static string[] WithBurnPreFilter(string[] args, string? preFilter)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+        if (string.IsNullOrWhiteSpace(preFilter)) return args;
+        var a = (string[])args.Clone();
+        for (var i = 0; i + 1 < a.Length; i++)
+        {
+            if (a[i] != "-vf") continue;
+            var vf = a[i + 1];
+            var at = vf.StartsWith("subtitles=", StringComparison.Ordinal) ? 0 : vf.IndexOf(",subtitles=", StringComparison.Ordinal) + 1;
+            a[i + 1] = at <= 0 ? preFilter + "," + vf : vf[..at] + preFilter + "," + vf[at..];
+            break;
+        }
+        return a;
+    }
+
+    /// <summary>
     /// 🎬 마스터 비디오 필터 체인(소스 종류 인지) — <see cref="TurboQualityChain"/>(cas 0.48)은 <b>AI 비디오 터보 컷</b>(<paramref name="turboSource"/>)의 1080p 업스케일 경로에서만.
     /// <paramref name="stillSequence"/>(포토 스토리 스틸 시퀀스)는 해상도·업스케일과 무관하게 항상 기본 <see cref="AdaptiveQualityChain"/>(cas 0.35).
     /// </summary>
