@@ -257,11 +257,20 @@ public sealed class PhotoStoryFastRenderTests : IDisposable
     }
 
     [Fact]
-    public void Concurrency_CutLimitStaysFour_NvencSessionsCappedAtTwo()
+    public void Concurrency_CutLimitEightWithMemoryCap_NvencSessionsCappedAtTwo()
     {
-        // 실측(16스레드 · 8컷): 상한 4 가 6·8 보다 빠름(720p 연산 4.54s / 4.75s / 4.99s) → 컷 병렬 상한 유지
-        Assert.Equal(4, PhotoStoryService.MaxParallelStills);
-        Assert.Equal(Math.Clamp(Environment.ProcessorCount / 2, 2, 4), PhotoStoryService.CutRenderConcurrency(fastPreview: false));
+        // 종전 실측(16스레드 · 8컷 · 대기 geq 컷마다 재계산): 상한 4 가 6·8 보다 빠름(4.54s / 4.75s / 4.99s).
+        // 5차: 대기 레이어 선렌더로 컷 CPU −35~40% → 상한 8 이 빠름(전체 11.50s → 10.91s) · 저메모리 PC 는 2GB 당 1 로 제한
+        Assert.Equal(8, PhotoStoryService.MaxParallelStills);
+        Assert.Equal(PhotoStoryService.CutRenderConcurrency(false, Environment.ProcessorCount, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes),
+                     PhotoStoryService.CutRenderConcurrency(fastPreview: false));
+        Assert.Equal(8, PhotoStoryService.CutRenderConcurrency(false, 16, 48L << 30));
+        Assert.Equal(8, PhotoStoryService.CutRenderConcurrency(false, 16, 16L << 30));
+        Assert.Equal(4, PhotoStoryService.CutRenderConcurrency(false, 16, 8L << 30));
+        Assert.Equal(2, PhotoStoryService.CutRenderConcurrency(false, 16, 2L << 30));
+        Assert.Equal(4, PhotoStoryService.CutRenderConcurrency(false, 8, 0));        // 메모리 불명 = 코어 기준만
+        Assert.Equal(2, PhotoStoryService.CutRenderConcurrency(false, 2, 64L << 30));
+        Assert.Equal(8, PhotoStoryService.CutRenderConcurrency(true, 32, 2L << 30));  // ⚡ 프리뷰(480p)는 메모리 상한 없음(종전)
         Assert.Equal(2, GpuEncodeRunner.MaxConcurrentGpuEncodes);
         Assert.True(GpuEncodeRunner.ShortClipThresholdSec > PhotoStoryComposer.MaxCutSec);       // 포토 스토리 컷(≤4.5초)은 항상 CPU — NVENC 세션은 합본·번인 패스만
     }

@@ -345,7 +345,8 @@ public sealed class PhotoStoryDepthAtmosphereCacheTests : IDisposable
     public async Task Render_CutsRunInBoundedParallel_NeverAboveSemaphoreLimit()
     {
         var limit = PhotoStoryService.CutRenderConcurrency(fastPreview: false);
-        Assert.Equal(Math.Clamp(Environment.ProcessorCount / 2, 2, 4), limit);
+        Assert.InRange(limit, 2, PhotoStoryService.MaxParallelStills);
+        Assert.True(limit <= Math.Max(2, Environment.ProcessorCount / 2));
         Assert.InRange(PhotoStoryService.CutRenderConcurrency(fastPreview: true), 2, PhotoStoryService.MaxParallelPreviewStills);
 
         var live = 0;

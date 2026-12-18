@@ -135,7 +135,7 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
     /// </summary>
     private static async Task<(PhotoStoryResult Result, double Seconds)> RenderAsync(string ff, PhotoStoryProject project, string output, GpuEncodeRunner gpu,
                                                                                      PhotoStoryRenderProfile profile, bool intermediate, StringBuilder? diag, bool lossless = false,
-                                                                                     StitchBgm? bgm = null, bool baseline = false)
+                                                                                     StitchBgm? bgm = null, bool baseline = false, int cutLimit = 0, string? cacheDir = null, bool atmosphereLayers = true)
     {
         FfmpegRunner run = async (exe, a0, c) =>
         {
@@ -195,8 +195,11 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
             ToneAnalyzer = static (f, media, dir, c) => SceneColorHarmonizer.AnalyzeFileAsync(f, media, dir, c),
             DeliveryProber = static (f, path, c) => PhotoStoryDeliveryGate.ProbeFileAsync(f, path, c),
             PrewarmClipProbes = true,
+            PrerenderAtmosphereLayers = atmosphereLayers,   // 앱 기본 실행기와 같은 경로(주입 실행기 기본값은 꺼짐)
             IntermediateCutEncoding = intermediate,
             GrainAtBurnPass = !baseline,   // baseline = dceaeaa 동작(그레인은 컷에)
+            CutRenderLimit = cutLimit,
+            CutCacheDir = cacheDir,
         };
         var sw = Stopwatch.StartNew();
         var res = await service.RenderWithProfileAsync(project, output, bgm, null, profile);
@@ -471,6 +474,173 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
         }
         _output.WriteLine(report.ToString());
         if (Environment.GetEnvironmentVariable("PFS_QG_DIAG") is { Length: > 0 } dir) { Directory.CreateDirectory(dir); File.WriteAllText(Path.Combine(dir, "bench4_" + (bgm is null ? "nobgm" : "bgm") + ".txt"), report.ToString()); }
+    }
+
+    /// <summary>5차 벤치 변형 — 실행 경계 인자 치환(번인 필터 스레드 · 그레인 문자열 · 컷 프리셋/스레드) + 컷 동시 렌더 상한.</summary>
+    private sealed record V5(string Name, int BurnFilterThreads = 0, string? Noise = null, string? CutPreset = null, int CutThreads = 0, int CutFilterThreads = 0, int CutLimit = 0, int BurnThreads = 0, bool NoLayer = false);
+
+    private static readonly V5[] V5Catalog =
+    {
+        // old = 68d1504 동작(대기 geq 컷마다 · 컷 상한 4) · app = 현재 앱 기본(대기 레이어 선렌더 · 컷 상한 = CutRenderConcurrency)
+        new("app"), new("old", NoLayer: true, CutLimit: 4), new("old_par8", NoLayer: true, CutLimit: 8), new("par4", CutLimit: 4),
+        new("bft2", BurnFilterThreads: 2), new("bft4", BurnFilterThreads: 4), new("bft8", BurnFilterThreads: 8),
+        new("bth4", BurnThreads: 4),
+        new("noise_t", Noise: "noise=c0s=5:c0f=t"), new("noise_tp", Noise: "noise=c0s=5:c0f=t+u+p"),
+        new("cut_sf", CutPreset: "superfast"),
+        new("cut_th2", CutThreads: 2), new("cut_th4", CutThreads: 4), new("cut_th6", CutThreads: 6),
+        new("cut_ft2", CutFilterThreads: 2), new("cut_ft4", CutFilterThreads: 4),
+        new("par3", CutLimit: 3), new("par6", CutLimit: 6), new("par8", CutLimit: 8),
+        new("par8_th2", CutThreads: 2, CutLimit: 8), new("par8_ft2", CutFilterThreads: 2, CutLimit: 8),
+        new("par8_th2_ft2", CutThreads: 2, CutFilterThreads: 2, CutLimit: 8),
+    };
+
+    private static string StageOf(string output)
+    {
+        var f = Path.GetFileName(output);
+        return f.StartsWith("photo_", StringComparison.Ordinal) ? "cut"
+             : f.EndsWith(FFmpegVideoStitchService.SubtitleTempSuffix, StringComparison.OrdinalIgnoreCase) ? "burn"
+             : f.EndsWith(".ts", StringComparison.OrdinalIgnoreCase) ? "seg"
+             : f.EndsWith(".wav", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".m4a", StringComparison.OrdinalIgnoreCase) ? "audio"
+             : f.EndsWith(".nut", StringComparison.OrdinalIgnoreCase) ? "layer"
+             : f == "-" ? "probe" : "other:" + f;
+    }
+
+    private static List<string> RewriteV5(IReadOnlyList<string> args, V5 v)
+    {
+        var a = new List<string>(args);
+        var stage = StageOf(a[^1]);
+        for (var i = 0; i + 1 < a.Count; i++)
+        {
+            if (v.Noise is not null && a[i] is "-vf" or "-filter_complex") a[i + 1] = a[i + 1].Replace(Grain, v.Noise, StringComparison.Ordinal);
+            if (stage == "cut" && v.CutPreset is not null && a[i] == "-preset" && a[i + 1] == PhotoStoryRenderProfile.IntermediatePreset) a[i + 1] = v.CutPreset;
+        }
+        if (stage == "cut" && v.CutThreads > 0) a.Insert(a.Count - 1, "-threads");
+        if (stage == "cut" && v.CutThreads > 0) a.Insert(a.Count - 1, v.CutThreads.ToString(Inv));
+        if (stage == "cut" && v.CutFilterThreads > 0) { a.Insert(0, v.CutFilterThreads.ToString(Inv)); a.Insert(0, "-filter_complex_threads"); }
+        if (stage == "burn" && v.BurnFilterThreads > 0) { a.Insert(0, v.BurnFilterThreads.ToString(Inv)); a.Insert(0, "-filter_threads"); }
+        if (stage == "burn" && v.BurnThreads > 0) { a.Insert(a.Count - 1, "-threads"); a.Insert(a.Count - 1, v.BurnThreads.ToString(Inv)); }
+        return a;
+    }
+
+    /// <summary>
+    /// ⏱ opt-in 5차 벤치(<c>PFS_QG_BENCH5</c>=라운드 · <c>PFS_QG_V5</c>=변형 이름 쉼표 목록 · 없으면 app 만 · <c>PFS_QG_BGM</c>=1 BGM 포함) —
+    /// 자막 8컷 NVENC 앱 경로를 변형별 교차 측정. 첫 라운드는 단계별 타임라인(시작~끝 초)과, 같은 그레인을 쓴 전 단계 무손실 기준본 대비 SSIM/PSNR · 프레임 · PTS 를 남긴다.
+    /// <c>PFS_QG_CACHE</c>=1 이면 app 변형으로 ♻ 컷 캐시 적중 재렌더(자막 문구만 변경 · 8컷 적중 + 프로브 JSON)를 같은 라운드 수만큼 잰다.
+    /// </summary>
+    [Fact]
+    public async Task Bench5_BurnAndCutTuning_TimelineSsimPsnr()
+    {
+        var ff = Ffmpeg();
+        if (ff is null || !File.Exists(Ffprobe(ff)) || !int.TryParse(Environment.GetEnvironmentVariable("PFS_QG_BENCH5"), NumberStyles.Integer, Inv, out var rounds)) return;
+        rounds = Math.Clamp(rounds, 1, 9);
+        var names = (Environment.GetEnvironmentVariable("PFS_QG_V5") is { Length: > 0 } sel ? sel : "app").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var variants = new List<V5>();
+        foreach (var n in names) variants.Add(Array.Find(V5Catalog, x => x.Name == n) ?? throw new ArgumentException("unknown variant " + n));
+        var project = await MakeProjectAsync(ff, captions: true);
+        var profile = PhotoStoryRenderProfile.MasterFor(project);
+        StitchBgm? bgm = null;
+        if (Environment.GetEnvironmentVariable("PFS_QG_BGM") is { Length: > 0 })
+        {
+            var wav = Path.Combine(_dir, "bgm.wav");
+            var mk = await RunAsync(ff, ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "aevalsrc='0.3*sin(2*PI*220*t)*(0.6+0.4*sin(2*PI*2*t))|0.3*sin(2*PI*277*t)':s=44100:d=40",
+                                         "-c:a", "pcm_s16le", wav]);
+            Assert.True(mk.Code == 0, mk.Err);
+            bgm = new StitchBgm(wav);
+        }
+        var report = new StringBuilder();
+        var times = new Dictionary<string, List<double>>(StringComparer.Ordinal);
+        foreach (var v in variants) times[v.Name] = new List<double>();
+        var refs = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        GpuEncodeRunner Traced(V5 v, List<(string Stage, double S, double E, string Out)>? tl, Stopwatch clock)
+            => new(new HardwareAccelDetector(() => ff), async (exe, args, c) =>
+            {
+                var a = RewriteV5(args, v);
+                var s = clock.Elapsed.TotalSeconds;
+                var run = await RunAsync(exe, a);
+                var e = clock.Elapsed.TotalSeconds;
+                if (tl is not null) lock (tl) tl.Add((StageOf(a[^1]), s, e, Path.GetFileName(a[^1]) + (a.Contains("h264_nvenc") ? " [nvenc]" : "")));
+                if (run.Code != 0) _output.WriteLine("FFMPEG FAIL " + v.Name + " " + Path.GetFileName(a[^1]) + ": " + run.Err);
+                return run.Code == 0;
+            }, true, ProbeViaCache);
+
+        for (var r = 0; r < rounds; r++)
+            foreach (var v in variants)
+            {
+                var tl = r == 0 ? new List<(string Stage, double S, double E, string Out)>() : null;
+                var clock = Stopwatch.StartNew();
+                var output = Path.Combine(_dir, "b5_" + v.Name + "_" + r.ToString(Inv) + ".mp4");
+                MediaProbeCache.Shared.Clear();   // 라운드마다 같은 조건(첫 렌더 = 프로브 캐시 없음)
+                var (res, sec) = await RenderAsync(ff, project, output, Traced(v, tl, clock), profile, intermediate: true, null, bgm: bgm, cutLimit: v.CutLimit, atmosphereLayers: !v.NoLayer);
+                Assert.True(res.Ok, v.Name + ": " + res.Message);
+                foreach (var bad in new[] { "카메라 모션 생략", "자막 번인 생략", "마스터 필터 생략", "BGM 생략" })
+                    Assert.DoesNotContain(bad, res.Message, StringComparison.Ordinal);   // 경로 저하 표식 = 앱과 다른 단계를 잰 실패한 측정
+                times[v.Name].Add(sec);
+                if (tl is null) { File.Delete(output); continue; }
+                tl.Sort((x, y) => x.S.CompareTo(y.S));
+                double cutS = double.MaxValue, cutE = 0;
+                foreach (var t in tl) if (t.Stage == "cut") { cutS = Math.Min(cutS, t.S); cutE = Math.Max(cutE, t.E); }
+                report.Append("== ").Append(v.Name).Append(" total=").Append(sec.ToString("0.00", Inv)).Append("s cuts=").Append(cutS.ToString("0.00", Inv)).Append("~").Append(cutE.ToString("0.00", Inv)).Append('\n');
+                foreach (var t in tl)
+                    report.Append("   ").Append(t.Stage).Append(' ').Append(t.S.ToString("0.00", Inv)).Append("~").Append(t.E.ToString("0.00", Inv))
+                                                .Append(" (").Append((t.E - t.S).ToString("0.00", Inv)).Append("s) ").Append(t.Out).Append('\n');
+                var noise = v.Noise ?? Grain;
+                if (!refs.TryGetValue(noise, out var reference))
+                {
+                    reference = Path.Combine(_dir, "b5ref_" + refs.Count.ToString(Inv) + ".mp4");
+                    var refV = new V5("ref", Noise: v.Noise);
+                    var refRun = new GpuEncodeRunner(new HardwareAccelDetector(() => ff), async (exe, args, c) =>
+                        (await RunAsync(exe, RewriteV5(Rewrite(args, "lanczos", null, grainAtBurn: true, stripGrain: false), refV))).Code == 0, false, ProbeViaCache);
+                    Assert.True((await RenderAsync(ff, project, reference, refRun, profile with { Preset = "ultrafast", Crf = 0 }, intermediate: false, null, lossless: true, bgm: bgm)).Result.Ok);
+                    refs[noise] = reference;
+                }
+                var (distinct, uniform) = await PtsIntegrityAsync(ff, output);
+                report.Append("   frames=").Append((await CountFramesAsync(ff, output)).ToString(Inv)).Append(" pts=").Append(distinct.ToString(Inv)).Append(uniform ? "/uniform" : "/GAP")
+                      .Append(" ssim=").Append((await SsimAsync(ff, output, reference)).ToString("0.0000", Inv))
+                      .Append(" psnr=").Append((await PsnrAsync(ff, output, reference)).ToString("0.00", Inv))
+                      .Append(" out=").Append((new FileInfo(output).Length / 1024).ToString(Inv)).Append("KB\n");
+                File.Delete(output);
+            }
+
+        if (Environment.GetEnvironmentVariable("PFS_QG_CACHE") is { Length: > 0 })
+        {
+            // ♻ 캐시 적중 재렌더 — 1회 채운 뒤 자막 문구만 바꿔 라운드마다 재렌더(8컷 전부 적중 + .probe.json 시드 · 프로브 캐시는 비운 상태에서 시작)
+            var cacheDir = Path.Combine(_dir, "cutcache");
+            var app = Array.Find(V5Catalog, x => x.Name == "app")!;
+            var fill = await RenderAsync(ff, project, Path.Combine(_dir, "b5_fill.mp4"), Traced(app, null, Stopwatch.StartNew()), profile, intermediate: true, null, bgm: bgm, cacheDir: cacheDir);
+            Assert.True(fill.Result.Ok, fill.Result.Message);
+            times["cachehit"] = new List<double>();
+            for (var r = 0; r < rounds; r++)
+            {
+                foreach (var card in project.Cards) card.Caption = "자막 수정 " + r.ToString(Inv) + " — " + card.Caption;
+                MediaProbeCache.Shared.Clear();
+                var tl = r == 0 ? new List<(string Stage, double S, double E, string Out)>() : null;
+                var clock = Stopwatch.StartNew();
+                var output = Path.Combine(_dir, "b5_hit_" + r.ToString(Inv) + ".mp4");
+                var (res, sec) = await RenderAsync(ff, project, output, Traced(app, tl, clock), profile, intermediate: true, null, bgm: bgm, cacheDir: cacheDir);
+                Assert.True(res.Ok, res.Message);
+                times["cachehit"].Add(sec);
+                if (tl is not null)
+                {
+                    var cutRuns = 0;
+                    foreach (var t in tl) if (t.Stage == "cut") cutRuns++;
+                    report.Append("== cachehit total=").Append(sec.ToString("0.00", Inv)).Append("s cutRuns=").Append(cutRuns.ToString(Inv))
+                          .Append(" frames=").Append((await CountFramesAsync(ff, output)).ToString(Inv)).Append(" msg=").Append(res.Message.Replace('\n', ' ')).Append('\n');
+                    tl.Sort((x, y) => x.S.CompareTo(y.S));
+                    foreach (var t in tl) report.Append("   ").Append(t.Stage).Append(' ').Append(t.S.ToString("0.00", Inv)).Append("~").Append(t.E.ToString("0.00", Inv)).Append(' ').Append(t.Out).Append('\n');
+                }
+                File.Delete(output);
+            }
+        }
+
+        foreach (var (name, t) in times)
+        {
+            if (t.Count == 0) continue;
+            t.Sort();
+            report.Append(name).Append(" median=").Append(t[t.Count / 2].ToString("0.00", Inv)).Append("s runs=").Append(string.Join(",", t.ConvertAll(x => x.ToString("0.00", Inv)))).Append('\n');
+        }
+        _output.WriteLine(report.ToString());
+        if (Environment.GetEnvironmentVariable("PFS_QG_DIAG") is { Length: > 0 } dir) { Directory.CreateDirectory(dir); File.WriteAllText(Path.Combine(dir, "bench5_" + string.Join("_", names) + ".txt"), report.ToString()); }
     }
 
     private static async Task<bool> DefaultRun(string exe, IReadOnlyList<string> args, CancellationToken ct) => (await RunAsync(exe, args)).Code == 0;

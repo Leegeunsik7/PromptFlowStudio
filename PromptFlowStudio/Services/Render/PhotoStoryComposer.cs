@@ -1036,8 +1036,11 @@ public static class PhotoStoryComposer
 /// </summary>
 public sealed class PhotoStoryService
 {
-    /// <summary>사진 클립 동시 렌더 상한.</summary>
-    public const int MaxParallelStills = 4;
+    /// <summary>
+    /// 사진 클립 동시 렌더 상한 — 4 → 8(5차): 🌫 대기 레이어 선렌더로 컷 CPU 가 −35~40% 줄어 8개를 겹쳐도 코어가 포화되지 않는다.
+    /// 실측(16스레드 · 8컷 · 자막 · NVENC · BGM · 5회 교차 중앙값): 상한 4 = 11.50초 · 8 = 10.91초(종전 레이어 없음 상한 4 → 8 은 13.00 → 12.98초로 이득 없음).
+    /// </summary>
+    public const int MaxParallelStills = 8;
     /// <summary>⚡ 프리뷰 클립 동시 렌더 상한.</summary>
     public const int MaxParallelPreviewStills = 8;
     /// <summary>작업 폴더 이름 중간 표지 — <c>.{합본 파일명}.photos-{8자리}</c>.</summary>
@@ -1052,6 +1055,9 @@ public sealed class PhotoStoryService
 
     /// <summary>♻ 컷 캐시 폴더 — null = 캐시 끔(주입 생성자 기본). 앱 기본 생성자는 로컬 앱 데이터 아래 폴더를 쓴다.</summary>
     public string? CutCacheDir { get; init; }
+
+    /// <summary>컷 동시 렌더 상한 재지정 — 0 이하 = <see cref="CutRenderConcurrency(bool)"/>(기본). 벤치·저사양 조정용.</summary>
+    public int CutRenderLimit { get; init; }
 
     /// <summary>
     /// 🧠 2.5D 이중 레이어 깊이 마스크 공급자 — 기본 <see cref="SidecarDepthMapProvider"/>(사진 옆 <c>*.depth.png</c> 가 있을 때만 · 없으면 타원).
@@ -1079,10 +1085,21 @@ public sealed class PhotoStoryService
     private const int MaxMemoEntries = 512;
 
     /// <summary>
-    /// 스틸/영상 컷 동시 렌더 상한 — 본 렌더 <c>Math.Clamp(코어/2, 2, 4)</c> · ⚡ 프리뷰 <c>Math.Clamp(코어/2, 2, 8)</c>(480p 는 가벼워 더 겹친다).
+    /// 스틸/영상 컷 동시 렌더 상한 — 본 렌더 <c>Math.Clamp(코어/2, 2, 8)</c> ∧ 물리 메모리 <see cref="CutRenderMemoryPerSlotBytes"/> 당 1 · ⚡ 프리뷰 <c>Math.Clamp(코어/2, 2, 8)</c>.
     /// </summary>
     public static int CutRenderConcurrency(bool fastPreview)
-        => Math.Clamp(Environment.ProcessorCount / 2, 2, fastPreview ? MaxParallelPreviewStills : MaxParallelStills);
+        => CutRenderConcurrency(fastPreview, Environment.ProcessorCount, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes);
+
+    /// <summary>본 렌더 컷 1개 동시 실행에 잡는 메모리 예산 — 실측 1080p 출력 컷 ffmpeg 최대 RSS ≈0.7GB(여유 포함 2GB → 16GB PC 상한 8 · 8GB PC 4).</summary>
+    public const long CutRenderMemoryPerSlotBytes = 2L * 1024 * 1024 * 1024;
+
+    /// <summary><see cref="CutRenderConcurrency(bool)"/> 의 순수 계산 — 코어 수 · 물리 메모리(0 이하 = 모름 → 메모리 상한 없음).</summary>
+    public static int CutRenderConcurrency(bool fastPreview, int processorCount, long totalMemoryBytes)
+    {
+        var c = Math.Clamp(processorCount / 2, 2, fastPreview ? MaxParallelPreviewStills : MaxParallelStills);
+        if (!fastPreview && totalMemoryBytes > 0) c = Math.Min(c, (int)Math.Max(2, totalMemoryBytes / CutRenderMemoryPerSlotBytes));
+        return c;
+    }
 
     /// <param name="resolveFfmpeg">ffmpeg 경로 조회. null = <see cref="FfmpegLocator"/>.</param>
     /// <param name="runner">ffmpeg 실행기. null = <see cref="ProcessRunner"/>.</param>
@@ -1094,7 +1111,14 @@ public sealed class PhotoStoryService
         _run = runner ?? DefaultRunAsync;
         _stitcherFactory = stitcherFactory ?? (outro => new FFmpegVideoStitchService(resolveFfmpeg, runner) { BrandOutroProvider = () => outro });
         PrewarmClipProbes = runner is null;
+        PrerenderAtmosphereLayers = runner is null;
     }
+
+    /// <summary>
+    /// 🌫 대기 레이어 1회 선렌더(<see cref="PhotoStoryAtmosphereLayers"/>) — 컷마다 같은 geq 대기 레이어를 다시 계산하지 않고 렌더당 1번 무손실로 만들어 컷이 읽는다(출력 프레임 동일 · 컷 CPU −35~40%).
+    /// 기본 = 기본 실행기일 때만(주입 실행기 테스트의 실행 횟수 · 인자 유지). 실패 = 컷별 인라인 geq 폴백.
+    /// </summary>
+    public bool PrerenderAtmosphereLayers { get; init; }
 
     private readonly bool _defaultRunner;
 
@@ -1326,11 +1350,19 @@ public sealed class PhotoStoryService
             return Fail("결과 폴더를 만들 수 없습니다: " + ex.Message);
         }
 
+        PhotoStoryAtmosphereLayers? atmosphere = null;
         try
         {
             var (w, h) = profile.Size(project.Vertical);
             var clips = new string[n];
             for (var i = 0; i < n; i++) clips[i] = Path.Combine(workDir, "photo_" + i.ToString("00", CultureInfo.InvariantCulture) + ".mp4");
+            // 🌫 대기 레이어 선렌더를 지금 시작 — 사전 분석(색감 · 피사체)과 겹쳐 컷 렌더가 시작될 때는 이미 준비돼 있다
+            if (PrerenderAtmosphereLayers && PhotoStoryLook.From(project) is { Atmosphere: true } primeLook)
+            {
+                atmosphere = new PhotoStoryAtmosphereLayers(ffmpeg, workDir, _run, ct);
+                for (var i = 0; i < n; i++)
+                    atmosphere.Prime(PhotoStoryComposer.OverlaySegment(primeLook, project.CinematicGrade, PhotoStoryComposer.ClampDuration(cards[i].DurationSec), w, h, profile));
+            }
             var focalAnalyzer = MemoFocal(!project.SubjectFraming ? null
                 : FocalAnalyzer ?? (_defaultRunner ? static (ff, img, dir, c) => ImageFocalPointAnalyzer.AnalyzeFileAsync(ff, img, dir, c) : null));
 
@@ -1369,7 +1401,7 @@ public sealed class PhotoStoryService
             var state = new[] { 0, -1, 0, 0, 0, 0 };
             var cacheDir = CutCacheDir;
             progress?.Report(new PhotoStoryProgress("사진 클립 렌더", 0, n));
-            var limit = CutRenderConcurrency(profile.FastPreview);
+            var limit = CutRenderLimit > 0 ? CutRenderLimit : CutRenderConcurrency(profile.FastPreview);
             using var gate = new SemaphoreSlim(limit, limit);
             var prewarm = new Task<MediaProbeInfo?>?[n];
             async Task RenderCutAsync(int i)
@@ -1416,7 +1448,8 @@ public sealed class PhotoStoryService
                         }
                         else
                         {
-                            ok = args is not null && await _run(ffmpeg, args, ct).ConfigureAwait(false) && File.Exists(clips[i]) && new FileInfo(clips[i]).Length > 0;
+                            var runArgs = args is not null && atmosphere is not null ? await atmosphere.RewriteAsync(args).ConfigureAwait(false) : args;   // 🌫 키는 원본 인자 · 실행은 선렌더 레이어
+                            ok = runArgs is not null && await _run(ffmpeg, runArgs, ct).ConfigureAwait(false) && File.Exists(clips[i]) && new FileInfo(clips[i]).Length > 0;
                             if (ok && key is not null && PhotoStoryCutCache.Store(cacheDir!, key, clips[i])) cutKeys[i] = key;   // 저장 실패는 격리(렌더 결과 유지)
                         }
                     }
@@ -1510,6 +1543,8 @@ public sealed class PhotoStoryService
         }
         finally
         {
+            // 🌫 아직 도는 대기 레이어 선렌더(분석 단계 실패·취소)가 작업 폴더 파일을 쥔 채 삭제되지 않게 먼저 끝을 기다린다(취소 토큰 공유 · 예외 없음)
+            if (atmosphere is not null) await atmosphere.DrainAsync().ConfigureAwait(false);
             // 🧯 성공·실패·취소 공통 — 사진 클립 작업 폴더 통째 삭제
             try { if (Directory.Exists(workDir)) Directory.Delete(workDir, recursive: true); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
