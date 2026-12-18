@@ -368,7 +368,7 @@ public sealed class PhotoStoryViewModel : IDisposable
     /// 🚀 합성 실행 — 이미 실행 중이면 무시(null). <paramref name="outputPath"/> null = 기본 폴더에 시각 기반 파일명.
     /// 예외를 던지지 않는다(취소·실패 모두 결과로 보고).
     /// </summary>
-    public Task<PhotoStoryResult?> RenderAsync(string? outputPath = null) => RenderCoreAsync(outputPath, PhotoStoryRenderProfile.Master);
+    public Task<PhotoStoryResult?> RenderAsync(string? outputPath = null) => RenderCoreAsync(outputPath, PhotoStoryRenderProfile.MasterFor(Project));   // ⚡ 고속 렌더 토글 = 720p 컷 → 1080p 마스터
 
     /// <summary>
     /// ⚡ 초고속 프리뷰 — 본 렌더(1080p · 2패스 loudnorm) 전에 박자·모션·자막 흐름을 854x480 · ultrafast · 1패스 오디오로 수 초 만에 확인.

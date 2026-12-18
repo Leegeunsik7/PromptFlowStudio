@@ -1,13 +1,17 @@
-# STATUS (2026-12-18) 🎛 원클릭 스타일 프리셋 · 💬 CF급 모션 자막 · 🧠 2.5D 깊이 맵 마스크 인터페이스
+# STATUS (2026-12-18) ⚡ 포토 스토리 고속화 — Fast Bloom · 720p 연산 고속 렌더 · LPT 컷 순서 · NVENC 2세션
 ## 기준
-- `master` 7517773(origin/master·origin/main push 완료) 위 커밋
+- `master` 8e7b4e6(origin/master·origin/main 동일 — push 확인) 위 커밋
 ## 변경
-- 🎛 `PhotoStoryStylePresets` 3종(상단 원클릭 · 실행 취소 1단계): 🏢 기업 신뢰형(오빗/패럴랙스 교차·다이내믹/핸드헬드/대기 OFF·미세 그레인 `c0s=3`·릭/블룸/2.5D ON) · 🎬 다이내믹 CF형(7개 ON + 리듬 모션 휩 팬 전환 + 효과음) · 🖼 미니멀 원본형(7개 OFF·색보정만). 영상 카드 모션·카드 길이 불변, 새 필터 없음
-- 💬 `KineticCaptions`(프로젝트 기본 ON · 스티처 기본 false): 어절 균형 2줄(3어절 이상 외톨이 줄 금지) + 번인 직전 `.kinetic.ass`(ffmpeg SRT 기본 PlayRes 384×288·동일 스타일 + `\fad(250,0)\move(…+8→…,0,250)`). ASS 실패 → 종전 SRT 번인 폴백, 임시 ASS 삭제. OFF = 종전 인자/문구 동일
-- 🧠 `IDepthMaskProvider`(타원 · 사이드카 `*.depth.png` 기본 · ONNX 결선점): 깊이 맵을 캔버스 기하로 배치 → 전경과 같은 zoompan 궤적으로 1/12 저해상도 추적 → `alphamerge`. null/예외 = 타원(문자열 동일). 컷 캐시 키에 깊이 맵 지문 포함
+- ⚡ Fast Bloom: 1/4 해상도 블룸 레이어의 geq·gblur·blend 를 라이트 릭 구간(컷 앞뒤 0.2초)에서만 연산(`enable`) — 화질 동일
+- ⚡ `PhotoStoryRenderProfile.Fast` + `PhotoStoryProject.FastCutRender`(기본 ON · UI 토글): 무거운 연산(2배 캔버스·2.5D·블룸·대기·gradfun)은 1280x720, 컷 그래프 끝에서 1080p lanczos → cas 0.35 → 그레인(`BuildUpscaleTail`). 블룸·대기 레이어는 1080p 기준 크기(먼지 밀도·블룸 반경 동일). 납품 게이트 = 1080p. 저해상도 AI 영상 카드는 cas 1회(이중 선명화 방지)
+- 설계 편차: 지시안(합본 단일 마스터 패스 업스케일+cas)은 실측 시 cas 직렬화로 번인 패스 4.8→11.6초 → 같은 필터를 컷 끝(병렬)으로 이동
+- ♻ 컷 캐시: 해상도 옵션이 렌더 인자로 키에 반영(Fast≠Master≠Preview) · 자막/BGM/아웃트로 변경 시 전 컷 재사용(테스트)
+- 🧵 `CutRenderOrder`(2.5D 컷 우선 LPT) · 컷 병렬 상한 4 유지(실측 L4 < L6 < L8) · `GpuEncodeRunner.MaxConcurrentGpuEncodes` 4→2(5초 미만 컷은 원래 CPU)
+## 실측(실 ffmpeg · 1080p 3초 다이내믹 CF 컷 · 교차 실행 중앙값, 타 세션 빌드 부하 공존)
+- 패치 전 3.93s → Fast Bloom만 3.53s → 고속 렌더 2.21s(−44%) / 별도 세션: 5.48s → 2.37s(−57%), CPU 16.58 → 11.91 CPU-s(−28%)
+- 8컷×3초 E2E(자막·NVENC): 컷 단계 ≈19.4 → 12.6s · 총 25.6→15.6s(1차) / 27.8→21.1s(고부하) — 자막 번인 5~9s 고정비
 ## 검증
-- Release `-warnaserror` **0W/0E**
-- 신규 `PhotoStoryStyleKineticDepthTests` 21건 PASS(PFS_FFMPEG 실측: 유채색 원본 깊이 마스크 48프레임·U/V 보존·타원과 다른 화면 / 모션 자막 첫 프레임 페이드·30프레임 고정 자막과 동일 안착·색 보존)
-- 전체 스위트: 2,403 PASS + 1 FAIL(`OmniChannelPublisherIsolatedTests` 할당 측정 "파서 할당 0" — 무관 모듈, 단독 재실행 3/3 PASS)
+- Release `-warnaserror` **0W/0E** · 전체 xUnit **2,418/2,418 PASS**(PFS_FFMPEG 실측 포함)
+- 신규 `PhotoStoryFastRenderTests` 12건 + opt-in 벤치 2종(`PFS_BENCH_OUT` 없으면 즉시 통과)
 ## 편차 / 미검증
-- ONNX 깊이 모델 미구현(인터페이스만) · 실사진 깊이 맵 미확인(합성 마스크) · MAUI 빌드 미실행
+- 720p 연산이라 1:1 확대 시 극세밀 패턴은 약간 부드러움 · E2E −50% 미달(번인 고정비) · 휩 팬 하이브리드가 NVENC 경로에서 "모션 생략"(패치 전부터 존재) · MAUI 빌드 미실행

@@ -129,8 +129,8 @@ public sealed class PhotoStoryDepthAtmosphereCacheTests : IDisposable
     {
         var all = MotionFilterCompiler.CompileCinematicOverlay(true, false, true, 2.5, 1920, 1080, atmosphere: true, bloom: true);
         Assert.StartsWith("eq=brightness='0.1*min(1,", all);                                                // 라이트 릭 eq 는 그대로 맨 앞
-        // 🌟 블룸 — 1/4 해상도 문턱 추출 × 라이트 릭 포락선(T) → gblur → 휘도 screen · 릭 구간만 enable
-        Assert.Contains(":eval=frame,format=yuv420p,split=2[pbm][pbg];[pbg]scale=480:270:flags=fast_bilinear,geq=lum='clip((p(X,Y)-150)*2.2,0,255)*min(1,pow(max(0,1-T/0.2),2)+pow(max(0,1-(2.5-T)/0.2),2))':cb=128:cr=128,gblur=sigma=6:steps=1,scale=1920:1080:flags=bilinear[pbl];", all);
+        // 🌟 블룸 — 1/4 해상도 문턱 추출 × 라이트 릭 포락선(T) → gblur → 휘도 screen · ⚡ geq·gblur·blend 모두 릭 구간만 enable(Fast Bloom)
+        Assert.Contains(":eval=frame,format=yuv420p,split=2[pbm][pbg];[pbg]scale=480:270:flags=fast_bilinear,geq=lum='clip((p(X,Y)-150)*2.2,0,255)*min(1,pow(max(0,1-T/0.2),2)+pow(max(0,1-(2.5-T)/0.2),2))':cb=128:cr=128:enable='lt(t,0.2)+gt(t,2.3)',gblur=sigma=6:steps=1:enable='lt(t,0.2)+gt(t,2.3)',scale=1920:1080:flags=bilinear[pbl];", all);
         Assert.Contains("[pbm][pbl]blend=c0_mode=screen:c0_opacity=0.65:c1_mode=normal:c1_opacity=1:c2_mode=normal:c2_opacity=1:shortest=1:enable='lt(t,0.2)+gt(t,2.3)'", all);
         // 🌫 대기 — 1/8 해상도 geq(라이트 스윕 + 부유 먼지) → 휘도 screen · 카메라 모션과 무관(모션 뒤 클립 로컬 T)
         Assert.Contains(",format=yuv420p[pam];color=c=black:s=240x134:r=24:d=3.5,format=yuv420p,geq=lum='" + MotionFilterCompiler.AtmosphereExpr(2.5) + "':cb=128:cr=128,scale=1920:1080:flags=bicubic[paa];", all);

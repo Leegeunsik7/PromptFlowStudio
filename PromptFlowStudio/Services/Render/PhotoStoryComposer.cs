@@ -51,6 +51,11 @@ public sealed class PhotoStoryProject
     public bool FilmGrainSubtle { get; set; }
     /// <summary>💬 CF급 모션 자막 — 0.25초 페이드인 + 미세 슬라이드업 등장 · 어절 단위 균형 2줄 줄바꿈. false = 종전 고정 자막과 동일.</summary>
     public bool KineticCaptions { get; set; } = true;
+    /// <summary>
+    /// ⚡ 고속 렌더 — 본 렌더 컷의 무거운 연산(캔버스 · 2.5D · 블룸 · 대기 · 밴딩 제거)을 720p 로 하고, 컷 끝에서 1080p 업스케일 + cas 선예도 + 그레인으로 마감(결과는 같은 1080p).
+    /// false = 컷마다 1080p 직접 렌더(종전). ⚡ 초고속 프리뷰(480p)와는 별개.
+    /// </summary>
+    public bool FastCutRender { get; set; } = true;
     /// <summary>🎯 피사체 중심 자동 프레이밍 — 줌·패닝·크롭 고정점을 정중앙 대신 <see cref="ImageFocalPointAnalyzer"/> 분석 좌표로.</summary>
     public bool SubjectFraming { get; set; } = true;
     /// <summary>🖼 화면 채움 — 흐린 배경 맞춤 대신 화면을 가득 채우도록 크롭(피사체 중심 기준). 기본은 원본 비율 유지.</summary>
@@ -232,8 +237,37 @@ public sealed record PhotoStoryRenderProfile(string Label, int LongEdge, int Sho
     public static readonly PhotoStoryRenderProfile Preview = new("초고속 프리뷰", PhotoStoryComposer.PreviewWidth, PhotoStoryComposer.PreviewHeight,
         1, MotionFilterCompiler.PreviewPreset, MotionFilterCompiler.PreviewCrf, true, PhotoStoryComposer.PreviewSuffix);
 
-    /// <summary>출력 해상도 — 가로(긴 변 × 짧은 변) / 세로(뒤집음).</summary>
+    /// <summary>
+    /// ⚡ 고속 본 렌더 — 컷 그래프 연산은 1280x720(2배 슈퍼샘플 캔버스 · 밴딩 제거까지)으로 하고, 같은 컷 그래프 끝에서
+    /// 1080p lanczos 업스케일 → cas 선예도 → 필름 그레인(<see cref="PhotoStoryComposer.BuildUpscaleTail"/>) 후 veryfast crf 17 인코딩. 결과 파일은 본 렌더와 같은 1080p.
+    /// </summary>
+    public static readonly PhotoStoryRenderProfile Fast = new("고속 렌더", PhotoStoryComposer.FastCutWidth, PhotoStoryComposer.FastCutHeight,
+        PhotoStoryComposer.SupersampleFactor, MotionFilterCompiler.StandardPreset, MotionFilterCompiler.StandardCrf, false, FFmpegVideoStitchService.FullSuffix)
+    {
+        OutputLongEdge = PhotoStoryComposer.LandscapeWidth,
+        OutputShortEdge = PhotoStoryComposer.LandscapeHeight,
+    };
+
+    /// <summary>본 렌더 프로파일 선택 — ⚡ 고속 렌더 토글(<see cref="PhotoStoryProject.FastCutRender"/>) ON = <see cref="Fast"/>, OFF = <see cref="Master"/>(1080p 컷 직접 렌더).</summary>
+    public static PhotoStoryRenderProfile MasterFor(PhotoStoryProject project)
+    {
+        ArgumentNullException.ThrowIfNull(project);
+        return project.FastCutRender ? Fast : Master;
+    }
+
+    /// <summary>최종 출력 긴 변/짧은 변 — 0 = 연산 해상도와 같음(업스케일 마감 없음).</summary>
+    public int OutputLongEdge { get; init; }
+    public int OutputShortEdge { get; init; }
+
+    /// <summary>연산 해상도보다 큰 출력 해상도로 컷 끝에서 업스케일 마감하는지.</summary>
+    public bool UpscaleMaster => !FastPreview && OutputLongEdge > LongEdge && OutputShortEdge > ShortEdge;
+
+    /// <summary>컷 그래프 연산 해상도 — 가로(긴 변 × 짧은 변) / 세로(뒤집음).</summary>
     public (int Width, int Height) Size(bool vertical) => vertical ? (ShortEdge, LongEdge) : (LongEdge, ShortEdge);
+
+    /// <summary>최종 결과 해상도 — 업스케일 마스터면 출력 해상도, 아니면 <see cref="Size"/> 와 같음.</summary>
+    public (int Width, int Height) OutputSize(bool vertical)
+        => !UpscaleMaster ? Size(vertical) : vertical ? (OutputShortEdge, OutputLongEdge) : (OutputLongEdge, OutputShortEdge);
 }
 
 /// <summary>합성 진행 상황 — 단계 설명 · 완료/전체 사진 수.</summary>
@@ -265,6 +299,8 @@ public static class PhotoStoryComposer
     /// <summary>⚡ 초고속 프리뷰 해상도(854x480) · 파일 접미사.</summary>
     public const int PreviewWidth = 854, PreviewHeight = 480;
     public const string PreviewSuffix = "_preview.mp4";
+    /// <summary>⚡ 고속 본 렌더 컷 연산 해상도(1280x720) — 컷 끝에서 1080p 로 업스케일 마감.</summary>
+    public const int FastCutWidth = 1280, FastCutHeight = 720;
     /// <summary>모션용 슈퍼샘플 배율(캔버스 = 출력 × 2).</summary>
     public const int SupersampleFactor = 2;
     /// <summary>흐린 배경 블러 시그마(슈퍼샘플 캔버스 기준 px) · 배경 밝기 보정.</summary>
@@ -508,6 +544,38 @@ public static class PhotoStoryComposer
         return snap.Snapped == 0 ? null : (plan with { DurationsSec = snap.DurationsSec }, snap);
     }
 
+    /// <summary>
+    /// 컷 렌더 예상 비용(상대값) — 카드 길이 × (🧊 2.5D 이중 레이어 사진 컷 = 2 · 그 외 1). 이중 레이어는 <c>zoompan</c> 2개 + 마스크 합성이라 실측 약 2배.
+    /// </summary>
+    public static double EstimateCutCost(IReadOnlyList<PhotoStoryCard> cards, int index, PhotoStoryLook look)
+    {
+        ArgumentNullException.ThrowIfNull(cards);
+        var c = cards[index];
+        var d = ClampDuration(c.DurationSec);
+        return !c.IsVideo && look.DualLayer && MotionFilterCompiler.IsDualLayerKey(InCutMotionKey(cards, index)) ? d * 2 : d;
+    }
+
+    /// <summary>
+    /// 🧵 컷 렌더 시작 순서 — 예상 비용이 큰 컷부터(LPT · 같은 비용이면 원래 순서). 제한 병렬(세마포어 FIFO)에서 무거운 2.5D 컷이 맨 끝에 혼자 남는 꼬리를 줄인다.
+    /// 결과 파일·합본 순서는 카드 순서 그대로다(시작 순서만 바뀜).
+    /// </summary>
+    public static int[] CutRenderOrder(IReadOnlyList<PhotoStoryCard> cards, PhotoStoryLook look)
+    {
+        ArgumentNullException.ThrowIfNull(cards);
+        var n = cards.Count;
+        var order = new int[n];
+        var cost = new double[n];
+        for (var i = 0; i < n; i++) { order[i] = i; cost[i] = EstimateCutCost(cards, i, look); }
+        for (var i = 1; i < n; i++)   // 안정 삽입 정렬(내림차순) — 카드 ≤ 20장
+        {
+            var cur = order[i];
+            var j = i - 1;
+            while (j >= 0 && cost[order[j]] < cost[cur]) { order[j + 1] = order[j]; j--; }
+            order[j + 1] = cur;
+        }
+        return order;
+    }
+
     /// <summary>휩 팬 '전환'이 걸리는 카드(2번째 이후 · 모션 = 휩 팬) — 그 카드로 넘어가는 경계가 0.3초 전환 + 효과음 자리.</summary>
     public static int[] WhipCutIndices(IReadOnlyList<PhotoStoryCard> cards)
     {
@@ -573,8 +641,29 @@ public static class PhotoStoryComposer
     public static string? BuildFinishChain(bool cinematicGrade, PhotoStoryRenderProfile profile)
     {
         ArgumentNullException.ThrowIfNull(profile);
-        if (!profile.FastPreview) return BuildFinishChain(cinematicGrade);
+        if (!profile.FastPreview && !profile.UpscaleMaster) return BuildFinishChain(cinematicGrade);
+        // ⚡ 고속 렌더 = [색보정] → 밴딩 제거(720p 연산 — 1080p 대비 픽셀 44%). cas 선예도는 1080p 업스케일 뒤(BuildUpscaleTail)
+        //    (720p 에서 선명화하면 업스케일로 다시 뭉개진다)
+        if (profile.UpscaleMaster)
+            return cinematicGrade ? StoryboardStitchService.GradingFilter + "," + FFmpegVideoStitchService.DebandFilter : FFmpegVideoStitchService.DebandFilter;
+        // ⚡ 프리뷰 = 색보정만
         return cinematicGrade ? StoryboardStitchService.GradingFilter : null;
+    }
+
+    /// <summary>
+    /// ⚡ 고속 렌더 업스케일 마감 — <c>scale=출력:lanczos</c> → <see cref="FFmpegVideoStitchService.AdaptiveSharpenFilter"/>(cas 0.35) → 필름 그레인(질감 ON 일 때).
+    /// 컷 그래프 맨 끝(720p 연산 · 밴딩 제거 이후)에 붙어 컷 병렬 렌더 안에서 1080p 로 마감한다.
+    /// 실측(8컷×3초 · 자막 · NVENC): 같은 체인을 합본 전체 단일 마스터 패스로 돌리면 cas 가 한 프로세스에 직렬화돼 번인 패스가 4.8초 → 11.6초로 늘었다
+    /// → 컷 끝에서 병렬로 처리하면 같은 필터 · 같은 순서로 그 비용이 사라진다. 업스케일 프로파일이 아니면 빈 문자열.
+    /// <paramref name="width"/>·<paramref name="height"/> = 연산(컷 그래프) 해상도 — 세로형이면 출력도 세로.
+    /// </summary>
+    public static string BuildUpscaleTail(PhotoStoryRenderProfile profile, int width, int height, PhotoStoryLook look)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        if (!profile.UpscaleMaster) return "";
+        var (w, h) = profile.OutputSize(vertical: height > width);
+        var f = ",scale=" + w.ToString(Inv) + ":" + h.ToString(Inv) + ":flags=lanczos," + FFmpegVideoStitchService.AdaptiveSharpenFilter;
+        return look.FilmTexture ? f + "," + (look.SubtleGrain ? MotionFilterCompiler.FilmGrainSubtleFilter : MotionFilterCompiler.FilmGrainFilter) : f;
     }
 
     /// <summary>
@@ -584,7 +673,7 @@ public static class PhotoStoryComposer
     public static string? BuildFinishChain(bool cinematicGrade, PhotoStoryRenderProfile profile, bool lowResAiVideo)
     {
         ArgumentNullException.ThrowIfNull(profile);
-        if (!lowResAiVideo || profile.FastPreview) return BuildFinishChain(cinematicGrade, profile);
+        if (!lowResAiVideo || profile.FastPreview || profile.UpscaleMaster) return BuildFinishChain(cinematicGrade, profile);   // ⚡ 고속 렌더는 업스케일 마감 cas 로 일원화(이중 선명화 방지)
         return cinematicGrade
             ? StoryboardStitchService.GradingFilter + "," + FFmpegVideoStitchService.TurboQualityChain
             : FFmpegVideoStitchService.TurboQualityChain;
@@ -669,8 +758,8 @@ public static class PhotoStoryComposer
         if (motion is null) return null;
         var frames = MotionFilterCompiler.StillFrameCount(d, MotionFilterCompiler.StandardFps).ToString(Inv);
         var fit = BuildFitChain(w, h, profile.Supersample, fill, tracked ? focal.X : 0.5, tracked ? focal.Y : 0.5, null);
-        var graph = fit + "," + motion + ToneSegment(toneFilter) + FinishSegment(cinematicGrade, profile) + OverlaySegment(look, cinematicGrade, d, w, h)
-                  + ",format=" + MotionFilterCompiler.StandardPixFmt + "[psv]";
+        var graph = fit + "," + motion + ToneSegment(toneFilter) + FinishSegment(cinematicGrade, profile) + OverlaySegment(look, cinematicGrade, d, w, h, profile)
+                  + BuildUpscaleTail(profile, w, h, look) + ",format=" + MotionFilterCompiler.StandardPixFmt + "[psv]";
         return ClipArgs(imagePath, graph, frames, profile, outputPath);
     }
 
@@ -683,6 +772,19 @@ public static class PhotoStoryComposer
     /// <summary><see cref="OverlaySegment(PhotoStoryLook, bool, double)"/> + 출력 해상도(🌫 대기 · 🌟 블룸 레이어 크기). 두 토글이 꺼져 있으면 종전 조각과 동일.</summary>
     public static string OverlaySegment(PhotoStoryLook look, bool cinematicGrade, double durationSec, int width, int height)
         => MotionFilterCompiler.CompileCinematicOverlay(look.FilmTexture, addVignette: !cinematicGrade, look.LightLeak, durationSec, width, height, look.Atmosphere, look.Bloom, look.SubtleGrain) is { Length: > 0 } o ? "," + o : "";
+
+    /// <summary>
+    /// <see cref="OverlaySegment(PhotoStoryLook, bool, double, int, int)"/> + 렌더 프로파일. ⚡ 고속 렌더(<see cref="PhotoStoryRenderProfile.UpscaleMaster"/>)면
+    /// 그레인은 1080p 업스케일 마감 뒤로 빼고, 블룸·대기 저해상도 레이어는 최종 출력 해상도 기준 크기로 만든다(먼지 밀도 · 블룸 반경이 본 렌더와 같게). 그 외는 5인자와 동일.
+    /// </summary>
+    public static string OverlaySegment(PhotoStoryLook look, bool cinematicGrade, double durationSec, int width, int height, PhotoStoryRenderProfile profile)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        if (!profile.UpscaleMaster) return OverlaySegment(look, cinematicGrade, durationSec, width, height);
+        var (lw, lh) = profile.OutputSize(vertical: height > width);
+        return MotionFilterCompiler.CompileCinematicOverlay(look.FilmTexture, addVignette: !cinematicGrade, look.LightLeak, durationSec, width, height, look.Atmosphere, look.Bloom, look.SubtleGrain,
+                                                            grain: false, lw, lh) is { Length: > 0 } o ? "," + o : "";
+    }
 
     /// <summary>
     /// 🎬 AI 동영상 컷 1개 → 스틸 클립과 같은 표준 규격 무음 클립 인자(스트림 정규화).
@@ -723,8 +825,8 @@ public static class PhotoStoryComposer
         var frames = MotionFilterCompiler.StillFrameCount(d, MotionFilterCompiler.StandardFps).ToString(Inv);
         var pre = "fps=" + MotionFilterCompiler.StandardFps.ToString(Inv) + ",setpts=PTS-STARTPTS";
         var graph = BuildFitChain(w, h, 1, fill, 0.5, 0.5, pre) + ",tpad=stop_mode=clone:stop_duration=" + d.ToString("0.##", Inv)
-                  + ToneSegment(toneFilter) + FinishSegment(cinematicGrade, profile, lowResAiVideo) + OverlaySegment(look, cinematicGrade, d, w, h)
-                  + ",format=" + MotionFilterCompiler.StandardPixFmt + "[psv]";
+                  + ToneSegment(toneFilter) + FinishSegment(cinematicGrade, profile, lowResAiVideo) + OverlaySegment(look, cinematicGrade, d, w, h, profile)
+                  + BuildUpscaleTail(profile, w, h, look) + ",format=" + MotionFilterCompiler.StandardPixFmt + "[psv]";
         return ClipArgs(videoPath, graph, frames, profile, outputPath);
     }
 
@@ -1251,7 +1353,8 @@ public sealed class PhotoStoryService
                 finally { gate.Release(); }
             }
             var cutTasks = new Task[n];
-            for (var k = 0; k < n; k++) cutTasks[k] = RenderCutAsync(k);
+            var order = PhotoStoryComposer.CutRenderOrder(cards, look);   // 🧵 무거운(2.5D) 컷부터 시작 — 병렬 꼬리 단축
+            for (var k = 0; k < n; k++) cutTasks[k] = RenderCutAsync(order[k]);
             await Task.WhenAll(cutTasks).ConfigureAwait(false);
             if (cacheDir is not null && state[4] < n) PhotoStoryCutCache.Trim(cacheDir);   // 새로 저장한 컷이 있을 때만 상한 정리
             if (ct.IsCancellationRequested) return Fail("취소됨");
@@ -1292,11 +1395,13 @@ public sealed class PhotoStoryService
             if (harmonized > 0) tail += " · 🎨 색감 통일 " + harmonized.ToString(inv) + "컷";
             if (state[4] > 0) tail += " · ♻ 컷 캐시 " + state[4].ToString(inv) + "컷 재사용";
             if (state[5] > 0) tail += " · 🧠 깊이 맵 2.5D " + state[5].ToString(inv) + "컷";
+            var (ow, oh) = profile.OutputSize(project.Vertical);
+            if (profile.UpscaleMaster) tail += " · ⚡ 고속 렌더(" + w.ToString(inv) + "x" + h.ToString(inv) + " 연산 → " + ow.ToString(inv) + "x" + oh.ToString(inv) + " 업스케일 마감)";
             delivered = true;
             if (profile.FastPreview) return new PhotoStoryResult(true, r.OutputPath, head + r.Message + tail, n, elapsed);
 
             // 🛡 납품 무결성 게이트(본 렌더) — 요청한 구성 대 실제 적용 + 완성 파일 실측. 영상은 그대로 두고(부분 구제) 납품 가능 여부만 판정.
-            var expected = PhotoStoryDeliveryGate.Expect(project, w, h, clipAudio.Count);
+            var expected = PhotoStoryDeliveryGate.Expect(project, ow, oh, clipAudio.Count);   // 납품 해상도 = 최종 출력(고속 렌더도 1080p)
             var deliveryProber = DeliveryProber ?? (_defaultRunner ? static (ff, path, c) => PhotoStoryDeliveryGate.ProbeFileAsync(ff, path, c) : null);
             PhotoStoryDeliveryProbe? probe = null;
             if (deliveryProber is not null)

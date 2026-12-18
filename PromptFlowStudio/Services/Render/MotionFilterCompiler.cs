@@ -714,11 +714,24 @@ public static class MotionFilterCompiler
     /// false 면 8인자 오버로드와 문자열까지 동일.
     /// </summary>
     public static string CompileCinematicOverlay(bool filmTexture, bool addVignette, bool lightLeak, double durationSec, int width, int height, bool atmosphere, bool bloom, bool subtleGrain)
+        => CompileCinematicOverlay(filmTexture, addVignette, lightLeak, durationSec, width, height, atmosphere, bloom, subtleGrain, grain: true, 0, 0);
+
+    /// <summary>
+    /// <see cref="CompileCinematicOverlay(bool, bool, bool, double, int, int, bool, bool, bool)"/> + ⚡ 고속 렌더 옵션.
+    ///   ▸ <paramref name="grain"/> false = 그레인만 빼고(비네팅은 유지) 1080p 업스케일 마감(<c>PhotoStoryComposer.BuildUpscaleTail</c>) 뒤에서 건다
+    ///     → 720p 연산의 그레인이 업스케일·선명화로 굵어지지 않는다.
+    ///   ▸ <paramref name="layerWidth"/>·<paramref name="layerHeight"/> = 🌟 블룸(1/4) · 🌫 대기(1/8) 저해상도 레이어 크기의 기준(0 = 연산 해상도).
+    ///     고속 렌더는 최종 출력(1080p)을 기준으로 줘서 먼지 패턴 밀도 · 블룸 번짐 반경이 화면 대비 본 렌더와 같게 유지된다(레이어는 연산 해상도로 업스케일해 합성).
+    /// <c>grain: true, 0, 0</c> = 9인자 오버로드와 문자열까지 동일.
+    /// </summary>
+    public static string CompileCinematicOverlay(bool filmTexture, bool addVignette, bool lightLeak, double durationSec, int width, int height, bool atmosphere, bool bloom, bool subtleGrain,
+                                                 bool grain, int layerWidth, int layerHeight)
     {
         var sb = new StringBuilder(320);
         var validDur = double.IsFinite(durationSec) && durationSec > 0;
         int w = width & ~1, h = height & ~1;
         var sized = w >= 16 && h >= 16;
+        int lw = layerWidth >= 16 && layerHeight >= 16 ? layerWidth & ~1 : w, lh = layerWidth >= 16 && layerHeight >= 16 ? layerHeight & ~1 : h;
         if (lightLeak && validDur)
         {
             var d = Num(durationSec);
@@ -732,17 +745,21 @@ public static class MotionFilterCompiler
               .Append("':eval=frame");
             if (bloom && sized)
             {
-                int qw = Math.Max(16, (w / BloomDownscale) & ~1), qh = Math.Max(16, (h / BloomDownscale) & ~1);
+                // ⚡ Fast Bloom — 1/4 해상도 문턱 추출(geq) → gblur → 원 해상도 업스케일 → 휘도 screen. geq·gblur 는 timeline(enable)으로
+                //    라이트 릭 구간(컷 앞뒤 0.2초)에서만 연산하고, 나머지 프레임은 통과시킨다(그 구간은 blend 도 꺼져 결과에 쓰이지 않음 → 화질 동일).
+                int qw = Math.Max(16, (lw / BloomDownscale) & ~1), qh = Math.Max(16, (lh / BloomDownscale) & ~1);
+                var window = "lt(t," + hh + ")+gt(t," + Num(durationSec - LightLeakHalfSec) + ")";
                 sb.Append(",format=yuv420p,split=2[pbm][pbg];[pbg]scale=").Append(qw.ToString(Inv)).Append(':').Append(qh.ToString(Inv))
                   .Append(":flags=fast_bilinear,geq=lum='clip((p(X,Y)-").Append(Num(BloomThreshold)).Append(")*").Append(Num(BloomGain)).Append(",0,255)*")
-                  .Append(LeakEnvelopeExpr("T", d, hh)).Append("':cb=128:cr=128,gblur=sigma=").Append(Num(BloomBlurSigma)).Append(":steps=1,scale=")
+                  .Append(LeakEnvelopeExpr("T", d, hh)).Append("':cb=128:cr=128:enable='").Append(window).Append("',gblur=sigma=").Append(Num(BloomBlurSigma))
+                  .Append(":steps=1:enable='").Append(window).Append("',scale=")
                   .Append(w.ToString(Inv)).Append(':').Append(h.ToString(Inv)).Append(":flags=bilinear[pbl];[pbm][pbl]blend=c0_mode=screen:c0_opacity=").Append(Num(BloomOpacity))
-                  .Append(LumaOnlyChromaKeep).Append(":shortest=1:enable='lt(t,").Append(hh).Append(")+gt(t,").Append(Num(durationSec - LightLeakHalfSec)).Append(")'");
+                  .Append(LumaOnlyChromaKeep).Append(":shortest=1:enable='").Append(window).Append('\'');
             }
         }
         if (atmosphere && validDur && sized)
         {
-            int aw = Math.Max(16, (w / AtmosphereDownscale) & ~1), ah = Math.Max(16, (h / AtmosphereDownscale) & ~1);
+            int aw = Math.Max(16, (lw / AtmosphereDownscale) & ~1), ah = Math.Max(16, (lh / AtmosphereDownscale) & ~1);
             if (sb.Length > 0) sb.Append(',');
             sb.Append("format=yuv420p[pam];color=c=black:s=").Append(aw.ToString(Inv)).Append('x').Append(ah.ToString(Inv)).Append(":r=").Append(StandardFps.ToString(Inv))
               .Append(":d=").Append(Num(durationSec + 1)).Append(",format=yuv420p,geq=lum='").Append(AtmosphereExpr(durationSec)).Append("':cb=128:cr=128,scale=")
@@ -752,8 +769,11 @@ public static class MotionFilterCompiler
         if (filmTexture)
         {
             if (addVignette) { if (sb.Length > 0) sb.Append(','); sb.Append(FilmVignetteFilter); }
-            if (sb.Length > 0) sb.Append(',');
-            sb.Append(subtleGrain ? FilmGrainSubtleFilter : FilmGrainFilter);
+            if (grain)
+            {
+                if (sb.Length > 0) sb.Append(',');
+                sb.Append(subtleGrain ? FilmGrainSubtleFilter : FilmGrainFilter);
+            }
         }
         return sb.ToString();
     }

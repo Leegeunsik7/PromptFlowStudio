@@ -34,8 +34,11 @@ public sealed class GpuEncodeRunner
     public const int PreviewCrfFloor = 24;
     /// <summary>GPU 실패 → CPU 성공이 이만큼 연속되면 세션 CPU 고정.</summary>
     public const int DemoteAfterFailures = 2;
-    /// <summary>동시 NVENC 인코딩 상한 — 넘치는 작업은 CPU 로 바로 돌린다.</summary>
-    public const int MaxConcurrentGpuEncodes = 4;
+    /// <summary>
+    /// 동시 NVENC 인코딩 상한 — 넘치는 작업은 기다리지 않고 CPU 로 바로 돌린다.
+    /// 2 = 노트북 RTX 5050(8GB · NVENC 엔진 1기)에서 세션을 더 열어도 엔진을 시분할할 뿐 처리량은 늘지 않고 세션별 VRAM·드라이버 세션 오류 위험만 커진다.
+    /// </summary>
+    public const int MaxConcurrentGpuEncodes = 2;
 
     private readonly HardwareAccelDetector _detector;
     private readonly FfmpegRunner _inner;
@@ -257,7 +260,7 @@ public sealed class GpuEncodeRunner
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException) { Program.Log("GpuEncode.Detect", ex); }
-        // NVENC 동시 세션 한도(드라이버별 5~8) 보호 — 자리가 없으면 기다리지 않고 이 작업만 libx264 로 돌린다(병렬 클립 렌더 유지)
+        // NVENC 동시 세션 한도 보호(상한 2) — 자리가 없으면 기다리지 않고 이 작업만 libx264 로 돌린다(병렬 클립 렌더 유지)
         if (gpu is null || !_sessions.Wait(0, CancellationToken.None)) return await _inner(ffmpegExe, args, ct).ConfigureAwait(false);
         bool gpuOk;
         try { gpuOk = await _inner(ffmpegExe, gpu, ct).ConfigureAwait(false); }
