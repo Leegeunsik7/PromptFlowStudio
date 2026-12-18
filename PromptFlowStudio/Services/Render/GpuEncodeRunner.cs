@@ -8,7 +8,7 @@ namespace PromptFlowStudio.Services.Render;
 
 /// <summary>
 /// [PromptFlowStudio] ⚡ 하드웨어 인코딩 실행기 — 합본·마스터링·프리뷰·포토 스토리의 <c>libx264</c> 인자를 실행 직전에
-/// <c>h264_nvenc -preset p2 -rc vbr -cq 20 -b:v 0</c> 로 바꿔 돌리고, 실패하면 같은 작업을 원래 <c>libx264</c> 인자로 즉시 다시 돌린다(무중단 폴백).
+/// <c>h264_nvenc -preset p2 -rc vbr -cq 18 -b:v 0</c> 로 바꿔 돌리고, 실패하면 같은 작업을 원래 <c>libx264</c> 인자로 즉시 다시 돌린다(무중단 폴백).
 ///   ▸ 인자 빌더(<c>Build*Args</c>)는 손대지 않는다 — 치환은 실행 경계 한 곳에서만 일어나므로 CPU 경로가 항상 그대로 남아 있다.
 ///   ▸ 감지: <see cref="HardwareAccelDetector"/> 1회 캐싱(<c>ffmpeg -encoders</c> + 1프레임 실검증). NVENC 가 아니면 원본 인자 그대로 통과.
 ///   ▸ GPU 실패 후 CPU 가 성공하는 일이 <see cref="DemoteAfterFailures"/>회 연속이면 세션 동안 CPU 로 고정(<see cref="HardwareAccelDetector.MarkFailed"/>).
@@ -28,11 +28,14 @@ public sealed class GpuEncodeRunner
     public const double ShortClipThresholdSec = 5.0;
 
     /// <summary>
-    /// 마스터링 기본 NVENC 품질 — <c>-preset p2 -cq 20</c>(tune 미지정 = 드라이버 기본 hq).
-    /// p4 → p2: 24초 1080p 자막 번인 실측 −0.3초(−10%) · SSIM 0.9841 → 0.9835(−0.0006) · 크기 +20% — 번인 결과는 곧 납품본이라 CQ 는 그대로 20.
+    /// 마스터링 기본 NVENC 품질 — <c>-preset p2 -cq 18</c>(tune 미지정 = 드라이버 기본 hq · AQ 미사용).
+    /// p4 → p2: 24초 1080p 자막 번인 실측 −0.3초(−10%) · SSIM 0.9841 → 0.9835(−0.0006) · 크기 +20%.
+    /// 🛡 CQ 20 → 18(무손실 번인 기준본 대비 · 5회 교차 중앙값): p2 cq18 2.78초(p2 cq20 2.71초 · p4 cq20 3.13초) · 장면 SSIM 0.9844/PSNR 47.47
+    ///   (p4 0.9831/46.93) · 자막 띠 SSIM 0.9848(p4 0.9831) · 어두운 그라데이션 PSNR 64.16(p4 63.80) — 속도는 p2 그대로, 화질은 p4 이상.
+    ///   <c>-spatial-aq 1</c> 은 비트를 평탄부로 옮겨 얇은 자막 외곽선 띠 SSIM 을 0.9831 로 깎고, <c>-temporal-aq</c>(+ rc-lookahead)는 +1.1~1.8초라 쓰지 않는다.
     /// </summary>
     public const string NvencEncoder = "h264_nvenc", SoftwareEncoder = "libx264", MasterPreset = "p2", FastPreset = "p1", SlowPreset = "p6";
-    public const int MasterCq = 20;
+    public const int MasterCq = 18;
     /// <summary>이 값 이상의 CRF(저화질 프리뷰)는 CQ 로 그대로 옮긴다 — 프리뷰를 일부러 고화질로 올리지 않는다.</summary>
     public const int PreviewCrfFloor = 24;
     /// <summary>GPU 실패 → CPU 성공이 이만큼 연속되면 세션 CPU 고정.</summary>

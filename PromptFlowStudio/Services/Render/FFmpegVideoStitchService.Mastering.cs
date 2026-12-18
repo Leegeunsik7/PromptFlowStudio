@@ -535,7 +535,7 @@ public sealed partial class FFmpegVideoStitchService
             var specProber = StreamSpecProber ?? (_defaultRunner ? DefaultStreamSpecProbeAsync : null);
             var segments = new List<string>(n);
             int motion = 0, skipped = 0, whips = 0, copied = 0, rendered = 0;
-            var plain = new List<(int Segment, string Source, string Temp, bool Conformant)>(n);
+            var plain = new List<(int Segment, string Source, string Temp, bool Conformant, double SourceSec)>(n);
             for (var s = 0; s < n;)
             {
                 if (ct.IsCancellationRequested) return canceled;
@@ -594,7 +594,7 @@ public sealed partial class FFmpegVideoStitchService
                     catch (Exception ex) { Program.Log("Stitch.StreamSpecProbe", ex); }
                 }
                 // 모션 없는 컷은 모션 적용 여부가 확정된 뒤에 처리(모션이 하나도 안 걸리면 종전 무손실 경로로 넘기므로 미리 돌리지 않는다)
-                plain.Add((segments.Count, src, tmp, IsStandardConformant(probes[s], spec, w, h, audio)));
+                plain.Add((segments.Count, src, tmp, IsStandardConformant(probes[s], spec, w, h, audio), measured[s].DurationSec));
                 segments.Add(tmp);
                 s++;
             }
@@ -613,10 +613,13 @@ public sealed partial class FFmpegVideoStitchService
                     catch (Exception ex) when (!ct.IsCancellationRequested) { Program.Log("Stitch.HybridCopy", ex); }   // 개별 실패는 아래 정규화로 구제
                 }
             if (ct.IsCancellationRequested) return canceled;
+            // 🧮 직통 복사 세그먼트만 원본 MP4 실측 길이를 concat duration 으로 명시(B프레임 TS 길이 추정 1프레임 부족 → PTS 겹침 · 프레임 유실 방지).
+            //    렌더 세그먼트는 B프레임 0(SegmentBFrames)이라 TS 길이가 정확하다.
+            var segSec = new double[segments.Count];
             for (var i = 0; i < plain.Count; i++)
             {
-                var (_, src, tmp, _) = plain[i];
-                if (copies[i] is { IsCompletedSuccessfully: true, Result: true } && File.Exists(tmp) && new FileInfo(tmp).Length > 0) { copied++; continue; }
+                var (seg, src, tmp, _, sourceSec) = plain[i];
+                if (copies[i] is { IsCompletedSuccessfully: true, Result: true } && File.Exists(tmp) && new FileInfo(tmp).Length > 0) { copied++; segSec[seg] = sourceSec; continue; }
                 if (copies[i] is not null) TryDelete(tmp);
                 var okNorm = await _run(ffmpeg, MotionFilterCompiler.BuildStandardSegmentArgs(src, null, w, h, audio, tmp, FastPreview), ct).ConfigureAwait(false);
                 if (ct.IsCancellationRequested) return canceled;
@@ -624,7 +627,7 @@ public sealed partial class FFmpegVideoStitchService
                 rendered++;
             }
 
-            File.WriteAllText(list, BuildConcatList(segments), new UTF8Encoding(false));
+            File.WriteAllText(list, BuildConcatList(segments, segSec), new UTF8Encoding(false));
             var ok = await _run(ffmpeg, MotionFilterCompiler.BuildHybridConcatArgs(list, full, audio), ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested) { TryDelete(full); return canceled; }
             if (!ok || !File.Exists(full) || new FileInfo(full).Length == 0) { TryDelete(full); return default; }

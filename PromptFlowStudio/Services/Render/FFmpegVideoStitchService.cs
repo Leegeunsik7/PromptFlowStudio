@@ -240,11 +240,21 @@ public sealed partial class FFmpegVideoStitchService
     }
 
     /// <summary>concat demuxer 목록 — <c>file 'C:/a/b.mp4'</c>(작은따옴표는 <c>'\''</c> 이스케이프).</summary>
-    public static string BuildConcatList(IReadOnlyList<string> parts)
+    public static string BuildConcatList(IReadOnlyList<string> parts) => BuildConcatList(parts, null);
+
+    /// <summary>
+    /// <see cref="BuildConcatList(IReadOnlyList{string})"/> + 파일별 <c>duration</c> 지시자(<paramref name="durations"/>[i] &gt; 0 인 항목만 · 초 · 소수 6자리).
+    /// 🧮 B프레임 원본을 직통 복사한 TS 는 컨테이너 길이 추정이 1프레임 짧을 수 있어 — 원본 MP4 실측 길이를 명시해 concat 이 다음 컷을 당기지 않게 한다(프레임 무결성).
+    /// </summary>
+    public static string BuildConcatList(IReadOnlyList<string> parts, IReadOnlyList<double>? durations)
     {
-        var sb = new StringBuilder(parts.Count * 64);
+        var sb = new StringBuilder(parts.Count * 80);
         for (var i = 0; i < parts.Count; i++)
+        {
             sb.Append("file '").Append(parts[i].Replace('\\', '/').Replace("'", "'\\''", StringComparison.Ordinal)).Append("'\n");
+            if (durations is not null && i < durations.Count && durations[i] is var d && d > 0 && double.IsFinite(d))
+                sb.Append("duration ").Append(d.ToString("0.######", System.Globalization.CultureInfo.InvariantCulture)).Append('\n');
+        }
         return sb.ToString();
     }
 

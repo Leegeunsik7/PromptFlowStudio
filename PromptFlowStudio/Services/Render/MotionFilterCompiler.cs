@@ -292,10 +292,16 @@ public static class MotionFilterCompiler
              + StandardFps.ToString(Inv) + ",format=" + StandardPixFmt;
     }
 
+    /// <summary>
+    /// 🧮 하이브리드 TS 세그먼트 B프레임 수 — 0. B프레임 TS 는 디코드 순서 마지막 패킷이 최대 PTS 가 아니라 컨테이너 길이가 1프레임 짧게 추정되고(실측 137프레임 → 5.667초),
+    /// concat demuxer 가 다음 컷을 1프레임 당겨 PTS 가 겹친다 → 이후 CFR 인코딩(번인)에서 프레임 유실(569 → 568). 같은 CRF 라 화질 동일 · 크기만 소폭 증가.
+    /// </summary>
+    public const int SegmentBFrames = 0;
+
     private static void AppendStandardEncode(List<string> args, bool includeAudio, bool fastPreview = false)
     {
-        args.AddRange(["-c:v", "libx264", "-preset", fastPreview ? PreviewPreset : StandardPreset, "-crf", (fastPreview ? PreviewCrf : StandardCrf).ToString(Inv), "-pix_fmt", StandardPixFmt,
-                       "-r", StandardFps.ToString(Inv), "-video_track_timescale", StandardTimescale.ToString(Inv)]);
+        args.AddRange(["-c:v", "libx264", "-preset", fastPreview ? PreviewPreset : StandardPreset, "-crf", (fastPreview ? PreviewCrf : StandardCrf).ToString(Inv), "-bf", SegmentBFrames.ToString(Inv),
+                       "-pix_fmt", StandardPixFmt, "-r", StandardFps.ToString(Inv), "-video_track_timescale", StandardTimescale.ToString(Inv)]);
         if (includeAudio) args.AddRange(["-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2"]);
         else args.Add("-an");
         args.AddRange(["-f", "mpegts"]);

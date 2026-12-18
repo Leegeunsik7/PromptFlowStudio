@@ -56,7 +56,7 @@ public sealed class LowSpecTurboNvencProbeCacheTests : IDisposable
         Assert.NotNull(gpu);
         Assert.Equal("h264_nvenc", ValueAfter(gpu!, "-c:v"));
         Assert.Equal("p2", ValueAfter(gpu!, "-preset"));   // 마스터링 기본 p2(속도·화질 균형 실측)
-        Assert.Equal("20", ValueAfter(gpu!, "-cq"));
+        Assert.Equal("18", ValueAfter(gpu!, "-cq"));        // 🛡 CQ 18 — p2 속도 유지 · 화질 p4 이상(실측)
         Assert.Equal("vbr", ValueAfter(gpu!, "-rc"));
         Assert.Equal("0", ValueAfter(gpu!, "-b:v"));
         Assert.DoesNotContain("libx264", gpu!);
@@ -95,7 +95,7 @@ public sealed class LowSpecTurboNvencProbeCacheTests : IDisposable
         Assert.Contains("libx264", still!);
         var gpuStill = GpuEncodeRunner.RewriteForNvenc(still!)!;
         Assert.Equal("h264_nvenc", ValueAfter(gpuStill, "-c:v"));
-        Assert.Equal("20", ValueAfter(gpuStill, "-cq"));
+        Assert.Equal("18", ValueAfter(gpuStill, "-cq"));
         Assert.DoesNotContain("libx264", gpuStill);
     }
 
@@ -111,7 +111,7 @@ public sealed class LowSpecTurboNvencProbeCacheTests : IDisposable
         Assert.DoesNotContain("-x264-params", g);
         Assert.Equal(GpuEncodeRunner.MasterPreset, ValueAfter(g, "-preset"));
         Assert.Equal(GpuEncodeRunner.SlowPreset, GpuEncodeRunner.MapPreset("slow"));
-        Assert.Equal(20, GpuEncodeRunner.MapCq(17));
+        Assert.Equal(18, GpuEncodeRunner.MapCq(17));   // 🛡 본 렌더 CQ 18(p2 속도 유지 · 화질 p4 이상 실측)
         Assert.Equal(30, GpuEncodeRunner.MapCq(30));
     }
 

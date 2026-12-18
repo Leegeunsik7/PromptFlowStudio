@@ -70,7 +70,9 @@ public sealed class PhotoStoryBurnSpeedTests : IDisposable
         var burn = FFmpegVideoStitchService.BuildSubtitleBurnArgs("v.mp4", "s.srt", null, "o.mp4");
         var gpu = GpuEncodeRunner.RewriteForNvenc(burn)!;
         Assert.Equal("p2", gpu[Array.IndexOf(gpu, "-preset") + 1]);
-        Assert.Equal("20", gpu[Array.IndexOf(gpu, "-cq") + 1]);   // 화질 기준(CQ)은 그대로
+        Assert.Equal("18", gpu[Array.IndexOf(gpu, "-cq") + 1]);   // 🛡 CQ 18 — 납품본 화질 p4 이상(얇은 자막 띠 · 어두운 계조)
+        Assert.DoesNotContain("-spatial-aq", gpu);                  // spatial AQ 는 얇은 자막 외곽선 띠 SSIM 을 깎는다(실측)
+        Assert.DoesNotContain("-rc-lookahead", gpu);                // lookahead 는 번인 +1초 이상 — p2 속도 유지
         Assert.Single(gpu, "-pix_fmt");                             // 픽셀 포맷 지정 1회(중복 변환 없음)
     }
 
