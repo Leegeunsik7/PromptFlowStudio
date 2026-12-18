@@ -41,6 +41,12 @@ public sealed class PhotoStoryProject
     public bool FilmTexture { get; set; } = true;
     /// <summary>✨ 라이트 릭 전환 — 컷 진입/이탈 0.4초 따뜻한 플래시·블룸.</summary>
     public bool LightLeak { get; set; } = true;
+    /// <summary>🧊 2.5D 이중 레이어 — 패럴랙스·오빗 사진 컷을 전경(피사체)·배경 두 레이어로 나눠 서로 다른 속도로 움직인다(VRAM 0).</summary>
+    public bool DualLayerParallax { get; set; } = true;
+    /// <summary>🌫 대기 오버레이 — 카메라 움직임과 독립적으로 흐르는 라이트 스윕 · 부유 먼지(저해상도 CPU 레이어).</summary>
+    public bool AtmosphereOverlay { get; set; } = true;
+    /// <summary>🌟 하이라이트 블룸 — 라이트 릭 0.4초 구간에 밝은 영역 글로우를 screen 합성(라이트 릭이 켜져 있을 때만).</summary>
+    public bool HighlightBloom { get; set; } = true;
     /// <summary>🎯 피사체 중심 자동 프레이밍 — 줌·패닝·크롭 고정점을 정중앙 대신 <see cref="ImageFocalPointAnalyzer"/> 분석 좌표로.</summary>
     public bool SubjectFraming { get; set; } = true;
     /// <summary>🖼 화면 채움 — 흐린 배경 맞춤 대신 화면을 가득 채우도록 크롭(피사체 중심 기준). 기본은 원본 비율 유지.</summary>
@@ -72,13 +78,24 @@ public sealed record PhotoStoryMotionOption(string Key, string Label);
 /// </summary>
 public readonly record struct PhotoStoryLook(bool DynamicMotion, bool Handheld, bool FilmTexture, bool LightLeak)
 {
+    /// <summary>🧊 2.5D 이중 레이어 패럴랙스(패럴랙스·오빗 사진 컷).</summary>
+    public bool DualLayer { get; init; }
+    /// <summary>🌫 독립 대기 오버레이(라이트 스윕 · 부유 먼지).</summary>
+    public bool Atmosphere { get; init; }
+    /// <summary>🌟 라이트 릭 하이라이트 블룸.</summary>
+    public bool Bloom { get; init; }
     public static PhotoStoryLook Classic => default;
     public static PhotoStoryLook From(PhotoStoryProject project)
     {
         ArgumentNullException.ThrowIfNull(project);
-        return new(project.DynamicMotion, project.HandheldDrift, project.FilmTexture, project.LightLeak);
+        return new(project.DynamicMotion, project.HandheldDrift, project.FilmTexture, project.LightLeak)
+        {
+            DualLayer = project.DualLayerParallax,
+            Atmosphere = project.AtmosphereOverlay,
+            Bloom = project.HighlightBloom,
+        };
     }
-    public StillMotionStyle MotionStyle => new(DynamicMotion, Handheld);
+    public StillMotionStyle MotionStyle => new(DynamicMotion, Handheld) { DualLayer = DualLayer };
 }
 
 /// <summary>✨ 스토리 리듬 자동 배치 결과 — 카드별 모션·길이 · 휩 팬 전환이 걸리는 카드(진입 경계) · 효과음/아웃트로 권장값.</summary>
@@ -523,7 +540,7 @@ public static class PhotoStoryComposer
         if (motion is null) return null;
         var frames = MotionFilterCompiler.StillFrameCount(d, MotionFilterCompiler.StandardFps).ToString(Inv);
         var fit = BuildFitChain(w, h, profile.Supersample, fill, tracked ? focal.X : 0.5, tracked ? focal.Y : 0.5, null);
-        var graph = fit + "," + motion + ToneSegment(toneFilter) + FinishSegment(cinematicGrade, profile) + OverlaySegment(look, cinematicGrade, d)
+        var graph = fit + "," + motion + ToneSegment(toneFilter) + FinishSegment(cinematicGrade, profile) + OverlaySegment(look, cinematicGrade, d, w, h)
                   + ",format=" + MotionFilterCompiler.StandardPixFmt + "[psv]";
         return ClipArgs(imagePath, graph, frames, profile, outputPath);
     }
@@ -532,7 +549,11 @@ public static class PhotoStoryComposer
 
     /// <summary>🎞 시네마틱 오버레이 체인 조각(앞 쉼표 포함) — 비네팅은 색보정이 꺼졌을 때만(색보정에 이미 포함). 없으면 빈 문자열.</summary>
     public static string OverlaySegment(PhotoStoryLook look, bool cinematicGrade, double durationSec)
-        => MotionFilterCompiler.CompileCinematicOverlay(look.FilmTexture, addVignette: !cinematicGrade, look.LightLeak, durationSec) is { Length: > 0 } o ? "," + o : "";
+        => OverlaySegment(look, cinematicGrade, durationSec, LandscapeWidth, LandscapeHeight);
+
+    /// <summary><see cref="OverlaySegment(PhotoStoryLook, bool, double)"/> + 출력 해상도(🌫 대기 · 🌟 블룸 레이어 크기). 두 토글이 꺼져 있으면 종전 조각과 동일.</summary>
+    public static string OverlaySegment(PhotoStoryLook look, bool cinematicGrade, double durationSec, int width, int height)
+        => MotionFilterCompiler.CompileCinematicOverlay(look.FilmTexture, addVignette: !cinematicGrade, look.LightLeak, durationSec, width, height, look.Atmosphere, look.Bloom) is { Length: > 0 } o ? "," + o : "";
 
     /// <summary>
     /// 🎬 AI 동영상 컷 1개 → 스틸 클립과 같은 표준 규격 무음 클립 인자(스트림 정규화).
@@ -573,7 +594,7 @@ public static class PhotoStoryComposer
         var frames = MotionFilterCompiler.StillFrameCount(d, MotionFilterCompiler.StandardFps).ToString(Inv);
         var pre = "fps=" + MotionFilterCompiler.StandardFps.ToString(Inv) + ",setpts=PTS-STARTPTS";
         var graph = BuildFitChain(w, h, 1, fill, 0.5, 0.5, pre) + ",tpad=stop_mode=clone:stop_duration=" + d.ToString("0.##", Inv)
-                  + ToneSegment(toneFilter) + FinishSegment(cinematicGrade, profile, lowResAiVideo) + OverlaySegment(look, cinematicGrade, d)
+                  + ToneSegment(toneFilter) + FinishSegment(cinematicGrade, profile, lowResAiVideo) + OverlaySegment(look, cinematicGrade, d, w, h)
                   + ",format=" + MotionFilterCompiler.StandardPixFmt + "[psv]";
         return ClipArgs(videoPath, graph, frames, profile, outputPath);
     }
@@ -748,7 +769,22 @@ public sealed class PhotoStoryService
     private readonly FfmpegRunner _run;
     private readonly Func<BrandOutro?, FFmpegVideoStitchService> _stitcherFactory;
 
-    public PhotoStoryService() : this(null, null, null) { }
+    /// <summary>앱 기본 — 기본 ffmpeg 조회·실행기 + ♻ 컷 캐시(<see cref="PhotoStoryCutCache.DefaultDir"/>).</summary>
+    public PhotoStoryService() : this(null, null, null) => CutCacheDir = PhotoStoryCutCache.DefaultDir();
+
+    /// <summary>♻ 컷 캐시 폴더 — null = 캐시 끔(주입 생성자 기본). 앱 기본 생성자는 로컬 앱 데이터 아래 폴더를 쓴다.</summary>
+    public string? CutCacheDir { get; init; }
+
+    // ♻ 캐시가 켜져 있을 때만 쓰는 분석 결과 메모(소스 지문 → 피사체 좌표 / 색조 통계) — 자막·BGM만 바꾼 재렌더링에서 분석 ffmpeg 호출도 건너뛴다.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SubjectFocalPoint> _focalMemo = new(StringComparer.Ordinal);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SceneToneStats> _toneMemo = new(StringComparer.Ordinal);
+    private const int MaxMemoEntries = 512;
+
+    /// <summary>
+    /// 스틸/영상 컷 동시 렌더 상한 — 본 렌더 <c>Math.Clamp(코어/2, 2, 4)</c> · ⚡ 프리뷰 <c>Math.Clamp(코어/2, 2, 8)</c>(480p 는 가벼워 더 겹친다).
+    /// </summary>
+    public static int CutRenderConcurrency(bool fastPreview)
+        => Math.Clamp(Environment.ProcessorCount / 2, 2, fastPreview ? MaxParallelPreviewStills : MaxParallelStills);
 
     /// <param name="resolveFfmpeg">ffmpeg 경로 조회. null = <see cref="FfmpegLocator"/>.</param>
     /// <param name="runner">ffmpeg 실행기. null = <see cref="ProcessRunner"/>.</param>
@@ -853,6 +889,40 @@ public sealed class PhotoStoryService
         catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("PhotoStory.Beats", ex); return null; }   // 분석기 예외 격리
     }
 
+    private static void Remember<T>(System.Collections.Concurrent.ConcurrentDictionary<string, T> memo, string key, T value)
+    {
+        if (memo.Count >= MaxMemoEntries) memo.Clear();
+        memo[key] = value;
+    }
+
+    /// <summary>♻ 캐시가 켜져 있으면 피사체 분석을 소스 지문으로 메모(파일이 바뀌면 지문이 달라져 다시 분석).</summary>
+    private Func<string, string, string, CancellationToken, Task<SubjectFocalPoint?>>? MemoFocal(Func<string, string, string, CancellationToken, Task<SubjectFocalPoint?>>? analyzer)
+    {
+        if (analyzer is null || CutCacheDir is null) return analyzer;
+        return async (ff, media, dir, c) =>
+        {
+            var fp = PhotoStoryCutCache.SourceFingerprint(media);
+            if (fp is not null && _focalMemo.TryGetValue(fp, out var hit)) return hit;
+            var r = await analyzer(ff, media, dir, c).ConfigureAwait(false);
+            if (r is { } v && fp is not null) Remember(_focalMemo, fp, v);
+            return r;
+        };
+    }
+
+    /// <summary>♻ 캐시가 켜져 있으면 색조 분석을 소스 지문으로 메모.</summary>
+    private Func<string, string, string, CancellationToken, Task<SceneToneStats?>>? MemoTone(Func<string, string, string, CancellationToken, Task<SceneToneStats?>>? analyzer)
+    {
+        if (analyzer is null || CutCacheDir is null) return analyzer;
+        return async (ff, media, dir, c) =>
+        {
+            var fp = PhotoStoryCutCache.SourceFingerprint(media);
+            if (fp is not null && _toneMemo.TryGetValue(fp, out var hit)) return hit;
+            var r = await analyzer(ff, media, dir, c).ConfigureAwait(false);
+            if (r is { } v && fp is not null) Remember(_toneMemo, fp, v);
+            return r;
+        };
+    }
+
     private async Task<SubjectFocalPoint> SafeFocalAsync(Func<string, string, string, CancellationToken, Task<SubjectFocalPoint?>>? analyzer, string ffmpeg, string imagePath, string workDir, CancellationToken ct)
     {
         if (analyzer is null) return SubjectFocalPoint.Center;
@@ -944,12 +1014,12 @@ public sealed class PhotoStoryService
             var (w, h) = profile.Size(project.Vertical);
             var clips = new string[n];
             for (var i = 0; i < n; i++) clips[i] = Path.Combine(workDir, "photo_" + i.ToString("00", CultureInfo.InvariantCulture) + ".mp4");
-            var focalAnalyzer = !project.SubjectFraming ? null
-                : FocalAnalyzer ?? (_defaultRunner ? static (ff, img, dir, c) => ImageFocalPointAnalyzer.AnalyzeFileAsync(ff, img, dir, c) : null);
+            var focalAnalyzer = MemoFocal(!project.SubjectFraming ? null
+                : FocalAnalyzer ?? (_defaultRunner ? static (ff, img, dir, c) => ImageFocalPointAnalyzer.AnalyzeFileAsync(ff, img, dir, c) : null));
 
             // ⓪ 사전 분석 — 🎨 색감 통일(전체 컷 기준 톤) · 🎙 영상 컷 원본 오디오 유효 음량 판별
-            var toneAnalyzer = !project.AutoColorHarmonize || n < 2 ? null
-                : ToneAnalyzer ?? (_defaultRunner ? static (ff, media, dir, c) => SceneColorHarmonizer.AnalyzeFileAsync(ff, media, dir, c) : null);
+            var toneAnalyzer = MemoTone(!project.AutoColorHarmonize || n < 2 ? null
+                : ToneAnalyzer ?? (_defaultRunner ? static (ff, media, dir, c) => SceneColorHarmonizer.AnalyzeFileAsync(ff, media, dir, c) : null));
             var hasVideo = false;
             for (var i = 0; i < n && !hasVideo; i++) hasVideo = cards[i].IsVideo;
             var audioProber = !project.KeepVideoAudio || !hasVideo ? null
@@ -970,16 +1040,20 @@ public sealed class PhotoStoryService
             var clipAudio = new List<CutSourceAudio>();
             for (var i = 0; i < n; i++) if (audible[i]) clipAudio.Add(new CutSourceAudio(i, Path.GetFullPath(cards[i].ImagePath)));
 
-            // ① 사진별 클립 병렬 렌더 — state[0] = 다음 작업 번호 · state[1] = 첫 실패 번호(-1 = 없음) · state[2] = 완료 수 · state[3] = 피사체 추적 장수
+            // ① 컷별 클립 제한 병렬 렌더(SemaphoreSlim) — state[0] = 미사용 · state[1] = 첫 실패 번호(-1 = 없음) · state[2] = 완료 수 · state[3] = 피사체 추적 장수 · state[4] = ♻ 캐시 적중 수
             var look = PhotoStoryLook.From(project);   // 🎬 순수 로컬 시네마틱 룩(CPU 필터만)
-            var state = new[] { -1, -1, 0, 0 };
+            var state = new[] { -1, -1, 0, 0, 0 };
+            var cacheDir = CutCacheDir;
             progress?.Report(new PhotoStoryProgress("사진 클립 렌더", 0, n));
-            async Task WorkerAsync()
+            var limit = CutRenderConcurrency(profile.FastPreview);
+            using var gate = new SemaphoreSlim(limit, limit);
+            async Task RenderCutAsync(int i)
             {
-                while (true)
+                try { await gate.WaitAsync(ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return; }
+                try
                 {
-                    var i = Interlocked.Increment(ref state[0]);
-                    if (i >= n || Volatile.Read(ref state[1]) >= 0 || ct.IsCancellationRequested) return;
+                    if (Volatile.Read(ref state[1]) >= 0 || ct.IsCancellationRequested) return;
                     var ok = false;
                     try
                     {
@@ -997,7 +1071,19 @@ public sealed class PhotoStoryService
                             args = PhotoStoryComposer.BuildStillClipArgs(media, PhotoStoryComposer.InCutMotionKey(cards, i),
                                 cards[i].DurationSec, w, h, project.CinematicGrade, clips[i], profile, project.FillFrame, focal, toneFilters[i], look);   // 🎥 다이내믹 · 🤲 핸드헬드 · 🎞 오버레이
                         }
-                        ok = args is not null && await _run(ffmpeg, args, ct).ConfigureAwait(false) && File.Exists(clips[i]) && new FileInfo(clips[i]).Length > 0;
+                        // ♻ 컷 캐시 — (소스 지문 + 렌더 인자) 키 적중이면 ffmpeg 생략. 자막·BGM·아웃트로는 인자에 없어 그것만 바꾼 재렌더링은 전부 적중.
+                        var key = args is not null && cacheDir is not null && PhotoStoryCutCache.SourceFingerprint(media) is { } fp
+                            ? PhotoStoryCutCache.ComputeKey(fp, args, media, clips[i]) : null;
+                        if (key is not null && PhotoStoryCutCache.TryRestore(cacheDir!, key, clips[i]))
+                        {
+                            ok = true;
+                            Interlocked.Increment(ref state[4]);
+                        }
+                        else
+                        {
+                            ok = args is not null && await _run(ffmpeg, args, ct).ConfigureAwait(false) && File.Exists(clips[i]) && new FileInfo(clips[i]).Length > 0;
+                            if (ok && key is not null) PhotoStoryCutCache.Store(cacheDir!, key, clips[i]);   // 저장 실패는 격리(렌더 결과 유지)
+                        }
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { Program.Log("PhotoStory.Still", ex); }
@@ -1005,11 +1091,12 @@ public sealed class PhotoStoryService
                     if (!ok) { Interlocked.CompareExchange(ref state[1], i, -1); return; }
                     progress?.Report(new PhotoStoryProgress("사진 클립 렌더", Interlocked.Increment(ref state[2]), n));
                 }
+                finally { gate.Release(); }
             }
-            // ⚡ 프리뷰 클립(480p · ultrafast)은 가벼워 코어 수만큼 더 겹쳐 돌린다
-            var workers = new Task[Math.Clamp(Math.Min(n, Environment.ProcessorCount / 2), 1, profile.FastPreview ? MaxParallelPreviewStills : MaxParallelStills)];
-            for (var k = 0; k < workers.Length; k++) workers[k] = WorkerAsync();
-            await Task.WhenAll(workers).ConfigureAwait(false);
+            var cutTasks = new Task[n];
+            for (var k = 0; k < n; k++) cutTasks[k] = RenderCutAsync(k);
+            await Task.WhenAll(cutTasks).ConfigureAwait(false);
+            if (cacheDir is not null && state[4] < n) PhotoStoryCutCache.Trim(cacheDir);   // 새로 저장한 컷이 있을 때만 상한 정리
             if (ct.IsCancellationRequested) return Fail("취소됨");
             if (state[1] >= 0)
                 return Fail(cards[state[1]].IsVideo
@@ -1045,6 +1132,7 @@ public sealed class PhotoStoryService
             if (videos > 0) tail += " · 🎬 AI 영상 " + videos.ToString(inv) + "컷 + 스틸 " + (n - videos).ToString(inv) + "컷 하이브리드";
             if (state[3] > 0) tail += " · 🎯 피사체 프레이밍 " + state[3].ToString(inv) + "장";
             if (harmonized > 0) tail += " · 🎨 색감 통일 " + harmonized.ToString(inv) + "컷";
+            if (state[4] > 0) tail += " · ♻ 컷 캐시 " + state[4].ToString(inv) + "컷 재사용";
             delivered = true;
             if (profile.FastPreview) return new PhotoStoryResult(true, r.OutputPath, head + r.Message + tail, n, elapsed);
 

@@ -160,8 +160,8 @@ public sealed class PhotoStoryCinematicLookTests : IDisposable
     public void Project_LookTogglesDefaultOn_RoundTripAndOldJsonStaysOn()
     {
         var p = new PhotoStoryProject();
-        Assert.Equal(new PhotoStoryLook(true, true, true, true), PhotoStoryLook.From(p));
-        Assert.Equal(StillMotionStyle.Cinematic, PhotoStoryLook.From(p).MotionStyle);
+        Assert.Equal(new PhotoStoryLook(true, true, true, true) { DualLayer = true, Atmosphere = true, Bloom = true }, PhotoStoryLook.From(p));   // 🧊🌫🌟 신규 토글도 기본 ON
+        Assert.Equal(StillMotionStyle.Cinematic with { DualLayer = true }, PhotoStoryLook.From(p).MotionStyle);
         p.LightLeak = false;
         p.HandheldDrift = false;
         var back = JsonSerializer.Deserialize<PhotoStoryProject>(JsonSerializer.Serialize(p))!;

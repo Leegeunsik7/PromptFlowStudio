@@ -1,15 +1,17 @@
-# STATUS (2026-12-17) 🎬 순수 로컬 시네마틱 모션 엔진 — 다이내믹 스틸 모션 · 핸드헬드 호흡 · 필름 질감 · 라이트 릭 전환
+# STATUS (2026-12-18) 🧊 포토 스토리 2.5D 이중 레이어 · 🌫 대기 오버레이 · 🌟 블룸 · ♻ 컷 캐시 · ⚡ 제한 병렬
 ## 기준
-- `master` 804b3c3 위 커밋
+- `master` 594ddbc(origin/master·origin/main push 완료) 위 커밋
 ## 변경
-- 🎥 `MotionFilterCompiler.CompileStill(.., StillMotionStyle)`: 다이내믹 = 줌 0.20 easeInOutCubic · 오빗 1.16+호흡 0.05(컷 전체 가감속 회전) · 패럴랙스 1.12→1.22 · 오버슈트 진입 0.18 + 안착 푸시 0.07. 스태거·휩 팬 종전 식
-- 🤲 핸드헬드: 줌 헤드룸 +0.03 · 호흡 ±0.006(3.7초) · 두 사인 합 흔들림(가로 ±0.68% · 세로 ±0.53%) · `clip` 으로 크롭 창 고정. C# 기준 `DynamicEase` · `HandheldOffset`
-- 🎞 `CompileCinematicOverlay`: 라이트 릭 `eq`(eval=frame · 진입/이탈 0.2초 제곱 감쇠 = 경계 0.4초 웜 플래시) → 비네팅 `PI/7`(색보정 OFF 시만) → 휘도 그레인 `noise=c0s=5:c0f=t+u`. 마감(선명화) 뒤 · CPU 필터만(VRAM 0)
-- `PhotoStoryLook` + 프로젝트 토글 4종(`DynamicMotion`·`HandheldDrift`·`FilmTexture`·`LightLeak`, 기본 ON) · 사진/영상 클립 새 오버로드(`Classic` = 종전 그래프 문자열 동일) · UI "시네마틱 모션 · 마감" 행
+- 🧊 `StillMotionStyle.DualLayer`(패럴랙스·오빗만): `split` → 배경(원래 궤적 + `gblur` 1.2) / 전경(줌 × (1+0.03·p)) → 1/12 해상도 피사체 타원 마스크 `alphamerge` 합성. 고스트 상한 1080p ≤ ~45px. C# 기준 `DualLayerMaskAlpha`·`DualLayerZoom`
+- 🌫 `CompileCinematicOverlay(..,w,h,atmosphere,bloom)`: 1/8 해상도 geq(대각 라이트 스윕 + 4사인 준주기 부유 먼지) → 휘도 screen 0.45. 🌟 블룸 = 1/4 해상도 하이라이트 문턱×릭 포락선 → `gblur` → screen 0.65(릭 0.4초 구간 `enable`)
+- 휘도 전용 합성 꼬리 `c1/c2_opacity=1` (실측: 0 이면 흑백화)
+- ♻ `PhotoStoryCutCache`: SHA-256(소스 지문 경로+크기+수정시각 + 컷 렌더 인자) 키 · 원자적 저장 · LRU 정리(2GB/400개) · 피사체/색조 분석 메모. 자막·BGM·아웃트로만 바꾸면 컷 렌더 0회
+- ⚡ 컷 렌더 `SemaphoreSlim` 제한 병렬 `Math.Clamp(코어/2, 2, 4)`(프리뷰 상한 8)
+- 프로젝트 토글 3종(`DualLayerParallax`·`AtmosphereOverlay`·`HighlightBloom`, 기본 ON) · UI "시네마틱 모션 · 마감" 행 토글 3개. 모두 OFF = 종전 그래프 문자열 동일
 ## 검증
 - Release `-warnaserror` **0W/0E**
-- 전체 스위트(PFS_FFMPEG 실 ffmpeg): **2,370/2,370** PASS (11 m 8 s)
-- 신규 `PhotoStoryCinematicLookTests` 7건(실 ffmpeg: 진입/이탈 프레임 밝기 > 중간 +4 · 48프레임 보존 · 종전 대비 화면 변화)
-- 기존 2건 단언을 기본 ON 문자열로 갱신(`PhotoStoryTests` 20장 렌더 · `PhotoStoryNextGenTests` 하이브리드 포커스)
+- 전체 스위트(PFS_FFMPEG 실 ffmpeg): 2,382 PASS + 1 FAIL(기본 ON 문자열 고정 `PhotoStoryTests` 20장) → 단언 갱신 후 PhotoStory 125/125 PASS (제품 코드 동일)
+- 신규 `PhotoStoryDepthAtmosphereCacheTests` 12건(실 ffmpeg: 프레임 수 보존·색 보존·블룸 밝기·캐시 3컷 재사용)
+- 1080p 3초 컷 실측: 종전 2.06s → 신규 전부 ON 3.06s (+48%)
 ## 편차 / 미검증
-- 라이트 릭은 컷 단위 eq 플래시(블룸 블러 없음) · 실영상 육안 확인 · MAUI 빌드 미실행
+- 2.5D 는 인페인팅 없음 → 전경 경계 소프트 고스트 · 합성 격자 사진으로만 육안 확인(실사진 미확인) · MAUI 빌드 미실행

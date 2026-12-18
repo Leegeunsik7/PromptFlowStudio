@@ -419,7 +419,9 @@ public sealed class PhotoStoryTests : IDisposable
         Assert.Contains("+1+0.2*(if(lt(", Graph(stills[4]));                                // 휩 팬 '전환' 카드는 컷 안에서 줌인(🎥 다이내믹 기본 ON)
         Assert.Contains("+1+0.2*(1-(if(lt(", Graph(stills[19]));                            // 엔딩 줌아웃
         Assert.All(stills, a => Assert.Contains("z='0.03+0.006*sin(", Graph(a)));            // 🤲 핸드헬드 기본 ON
-        Assert.All(stills, a => Assert.Contains(":eval=frame,noise=c0s=5:c0f=t+u,format=yuv420p[psv]", Graph(a)));   // ✨ 라이트 릭 · 🎞 그레인 기본 ON
+        Assert.All(stills, a => Assert.Contains(":eval=frame,format=yuv420p,split=2[pbm][pbg];", Graph(a)));   // ✨ 라이트 릭 + 🌟 블룸 기본 ON
+        Assert.All(stills, a => Assert.Contains(":shortest=1,noise=c0s=5:c0f=t+u,format=yuv420p[psv]", Graph(a)));   // 🌫 대기 → 🎞 그레인 기본 ON
+        Assert.Contains("split=2[pdb][pdf];", Graph(stills[2]));                            // 🧊 오빗 = 2.5D 이중 레이어 기본 ON
         Assert.All(stills, a => Assert.EndsWith("[psv]", Graph(a)));
 
         // ② 합본 — 휩 팬 4곳 하이브리드 전환 · 효과음은 그 4곳에만 · 자막 번인

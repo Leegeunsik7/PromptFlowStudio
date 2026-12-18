@@ -1,0 +1,142 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace PromptFlowStudio.Services.Render;
+
+/// <summary>
+/// ♻ 포토 스토리 컷 캐시 — 컷 1개 렌더 결과(표준 규격 무음 클립)를 <c>(소스 파일 지문 + 컷 렌더 인자)</c> 키로 보관한다.
+///   ▸ 렌더 인자에는 길이 · 모션 프리셋 · 시네마틱 토글 · 해상도 · 색보정/색감 통일 · 피사체 좌표 · 프로파일이 모두 들어 있어, 그중 하나라도 바뀌면 키가 달라진다(자동 무효화).
+///   ▸ 자막 · BGM · 아웃트로는 합본/마스터링 단계 입력이라 키에 없다 → 그것만 바꾼 재렌더링은 컷 생성을 건너뛰고 곧바로 마스터링으로 간다.
+///   ▸ 소스 지문 = 전체 경로 + 크기 + 마지막 수정 시각(UTC ticks) — 같은 경로의 파일을 덮어쓰면 무효화.
+///   ▸ 저장은 임시 파일 기록 후 원자적 교체 · 적중 시 수정 시각 갱신(LRU) · 렌더 후 용량/개수 상한으로 오래된 것부터 정리. 모든 IO 실패는 격리(캐시 없이 렌더).
+/// </summary>
+public static class PhotoStoryCutCache
+{
+    /// <summary>키 스키마 표지 — 클립 규격이 바뀌면 올려 이전 캐시를 일괄 무효화.</summary>
+    public const string KeySchema = "pfs-cut-v1";
+    public const string Extension = ".mp4";
+    /// <summary>캐시 상한 — 총 용량(바이트) · 파일 수.</summary>
+    public const long MaxBytes = 2L * 1024 * 1024 * 1024;
+    public const int MaxFiles = 400;
+
+    /// <summary>기본 캐시 폴더 — 로컬 앱 데이터\PromptFlowStudio\cache\photostory-cuts. 확인 불가면 null(캐시 끔).</summary>
+    public static string? DefaultDir()
+    {
+        try
+        {
+            var root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            return string.IsNullOrEmpty(root) ? null : Path.Combine(root, "PromptFlowStudio", "cache", "photostory-cuts");
+        }
+        catch (Exception ex) when (ex is PlatformNotSupportedException or ArgumentException) { return null; }
+    }
+
+    /// <summary>소스 파일 지문 — <c>전체경로(대문자)|크기|수정시각 ticks</c>. 파일이 없거나 읽을 수 없으면 null(캐시 안 함).</summary>
+    public static string? SourceFingerprint(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return null;
+        try
+        {
+            var fi = new FileInfo(Path.GetFullPath(path));
+            if (!fi.Exists) return null;
+            return fi.FullName.ToUpperInvariant() + "|" + fi.Length.ToString(CultureInfo.InvariantCulture) + "|" + fi.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException) { return null; }
+    }
+
+    /// <summary>
+    /// 캐시 키(SHA-256 16진 64자) — 스키마 + 소스 지문 + 렌더 인자. 인자 중 입력/출력 경로 자리는 고정 표지로 바꿔(작업 폴더 이름은 매번 다르다) 같은 렌더면 같은 키가 된다.
+    /// </summary>
+    public static string ComputeKey(string sourceFingerprint, IReadOnlyList<string> args, string inputPath, string outputPath)
+    {
+        ArgumentNullException.ThrowIfNull(sourceFingerprint);
+        ArgumentNullException.ThrowIfNull(args);
+        var sb = new StringBuilder(1024);
+        sb.Append(KeySchema).Append('\u001e').Append(sourceFingerprint);
+        for (var i = 0; i < args.Count; i++)
+        {
+            var a = args[i];
+            sb.Append('\u001f').Append(string.Equals(a, inputPath, StringComparison.Ordinal) ? "<in>" : string.Equals(a, outputPath, StringComparison.Ordinal) ? "<out>" : a);
+        }
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString()))).ToLowerInvariant();
+    }
+
+    public static string EntryPath(string dir, string key) => Path.Combine(dir, key + Extension);
+
+    /// <summary>적중 시 캐시 클립을 <paramref name="destination"/> 으로 복사하고 수정 시각을 갱신(LRU). 없음/빈 파일/IO 실패는 false.</summary>
+    public static bool TryRestore(string dir, string key, string destination)
+    {
+        try
+        {
+            var src = new FileInfo(EntryPath(dir, key));
+            if (!src.Exists || src.Length <= 0) return false;
+            File.Copy(src.FullName, destination, overwrite: true);
+            try { src.LastWriteTimeUtc = DateTime.UtcNow; } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            return new FileInfo(destination).Length == src.Length;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            Program.Log("PhotoStory.CutCache.Restore", ex);
+            return false;
+        }
+    }
+
+    /// <summary>방금 렌더한 클립을 캐시에 저장(임시 파일 → 원자적 교체). 실패는 false(렌더 결과에는 영향 없음).</summary>
+    public static bool Store(string dir, string key, string renderedClip)
+    {
+        string? tmp = null;
+        try
+        {
+            Directory.CreateDirectory(dir);
+            tmp = Path.Combine(dir, key + ".tmp-" + Guid.NewGuid().ToString("N")[..8]);
+            File.Copy(renderedClip, tmp, overwrite: true);
+            File.Move(tmp, EntryPath(dir, key), overwrite: true);
+            tmp = null;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            Program.Log("PhotoStory.CutCache.Store", ex);
+            return false;
+        }
+        finally
+        {
+            if (tmp is not null) { try { File.Delete(tmp); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } }
+        }
+    }
+
+    /// <summary>용량·개수 상한을 넘으면 수정 시각이 오래된 캐시부터 지운다. 반환 = 지운 수.</summary>
+    public static int Trim(string dir, long maxBytes = MaxBytes, int maxFiles = MaxFiles)
+    {
+        try
+        {
+            var di = new DirectoryInfo(dir);
+            if (!di.Exists) return 0;
+            var files = di.GetFiles("*" + Extension);
+            long total = 0;
+            for (var i = 0; i < files.Length; i++) total += files[i].Length;
+            if (total <= maxBytes && files.Length <= maxFiles) return 0;
+            Array.Sort(files, static (a, b) => a.LastWriteTimeUtc.CompareTo(b.LastWriteTimeUtc));   // 오래된 것 먼저
+            var removed = 0;
+            var count = files.Length;
+            for (var i = 0; i < files.Length && (total > maxBytes || count > maxFiles); i++)
+            {
+                try
+                {
+                    var len = files[i].Length;
+                    files[i].Delete();
+                    total -= len;
+                    count--;
+                    removed++;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            }
+            return removed;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or System.Security.SecurityException)
+        {
+            Program.Log("PhotoStory.CutCache.Trim", ex);
+            return 0;
+        }
+    }
+}

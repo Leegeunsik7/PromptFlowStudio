@@ -12,6 +12,8 @@ public readonly record struct MotionSample(double Zoom, double XFrac, double YFr
 /// <summary>📸 정지 사진 모션 스타일 — 🎥 다이내믹(강한 가감속·큰 이동 폭) · 🤲 핸드헬드 카메라 호흡. 둘 다 false(<c>default</c>) = 종전 식.</summary>
 public readonly record struct StillMotionStyle(bool Dynamic, bool Handheld)
 {
+    /// <summary>🧊 2.5D 전경-배경 이중 레이어 패럴랙스(패럴랙스·오빗 프리셋만) — 배경은 느리게·얕게 흐리고 피사체 영역은 더 빠르게 민다. false = 종전 단일 레이어.</summary>
+    public bool DualLayer { get; init; }
     public static StillMotionStyle Classic => default;
     public static StillMotionStyle Cinematic => new(true, true);
 }
@@ -475,7 +477,8 @@ public static class MotionFilterCompiler
     /// </summary>
     public static string? CompileStill(string? motionKey, int width, int height, double fps, double durationSec, double focalX, double focalY, StillMotionStyle style)
     {
-        if (!style.Dynamic && !style.Handheld) return CompileStill(motionKey, width, height, fps, durationSec, focalX, focalY);
+        var dual = style.DualLayer && IsDualLayerKey(motionKey);
+        if (!style.Dynamic && !style.Handheld && !dual) return CompileStill(motionKey, width, height, fps, durationSec, focalX, focalY);
         if (width < 16 || height < 16 || !double.IsFinite(fps) || fps < 1 || fps > 240 || !double.IsFinite(durationSec) || durationSec <= 0) return null;
         var frames = StillFrameCount(durationSec, fps);
         var n = frames.ToString(Inv);
@@ -531,6 +534,7 @@ public static class MotionFilterCompiler
             x = "clip(" + x + "+iw*" + Num(HandheldAmpX) + "*(sin(2*PI*on/" + Num(HandheldPeriodX1 * fps) + ")+0.5*sin(2*PI*on/" + Num(HandheldPeriodX2 * fps) + "+1.3)),0,iw-iw/zoom)";
             y = "clip(" + y + "+ih*" + Num(HandheldAmpY) + "*(sin(2*PI*on/" + Num(HandheldPeriodY1 * fps) + "+0.7)+0.5*sin(2*PI*on/" + Num(HandheldPeriodY2 * fps) + "+2.1)),0,ih-ih/zoom)";
         }
+        if (dual) return CompileDualLayer(z, x, y, p, n, width & ~1, height & ~1, fps, fx, fy);
         var f = new StringBuilder(z.Length + x.Length + y.Length + 160);
         f.Append("zoompan=z='").Append(z).Append("':x='").Append(x).Append("':y='").Append(y).Append("':d=").Append(n).Append(":s=")
          .Append((width & ~1).ToString(Inv)).Append('x').Append((height & ~1).ToString(Inv)).Append(":fps=").Append(Num(fps));
@@ -540,6 +544,65 @@ public static class MotionFilterCompiler
     }
 
     private static string CubicInOutExpr(string p) => "if(lt(" + p + ",0.5),4*pow(" + p + ",3),1-pow(-2*" + p + "+2,3)/2)";
+
+    // ───────────── 🧊 2.5D 전경-배경 이중 레이어 패럴랙스(VRAM 0 · zoompan 2회 + 저해상도 마스크) ─────────────
+
+    /// <summary>
+    /// 전경 레이어 컷 전체 추가 배율(줌 × (1 + 이 값 × 진행도) — 같은 x/y 식이 줌에 비례해 이동량이 커져 피사체가 배경보다 빠르게 움직인다) · 배경 피사계 심도 블러 시그마(px).
+    /// 배경은 원래 궤적 그대로 둔다 — 인페인팅 없는 2.5D 라 두 레이어 차이가 크면 피사체 윤곽이 이중으로 보이므로(실측: 줌 차 0.1 = 1080p 에서 ~170px 고스트) 차이를 1080p 최대 ~45px 로 묶는다.
+    /// </summary>
+    public const double DualLayerFgPush = 0.03, DualLayerBgBlurSigma = 1.2;
+    /// <summary>전경 마스크 타원 반경(출력 폭/높이 비율) · 가장자리 페더 폭 · 마스크 생성 해상도 축소 배율(저해상도 geq → 업스케일 = 자연스러운 페더 + 초저비용).</summary>
+    public const double DualMaskRadiusX = 0.30, DualMaskRadiusY = 0.38, DualMaskFeather = 0.45;
+    public const int DualMaskDownscale = 12;
+
+    /// <summary>이중 레이어가 걸리는 모션 키 — 패럴랙스 · 오빗(카메라가 옆으로 움직여 깊이 차가 드러나는 프리셋).</summary>
+    public static bool IsDualLayerKey(string? motionKey)
+        => string.Equals(motionKey, CinematicMotionPresets.Parallax.Key, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(motionKey, CinematicMotionPresets.Orbit.Key, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>C# 기준 구현 — 출력 좌표(0..1) <paramref name="u"/>·<paramref name="v"/> 의 전경 마스크 알파(0..1). 피사체 중심에서 1, 타원 경계에서 0.</summary>
+    public static double DualLayerMaskAlpha(double u, double v, double focalX, double focalY)
+    {
+        double cx = NormalizeFocal(focalX), cy = NormalizeFocal(focalY);
+        var d = Math.Sqrt(Math.Pow((u - cx) / DualMaskRadiusX, 2) + Math.Pow((v - cy) / DualMaskRadiusY, 2));
+        return Math.Clamp((1 - d) / DualMaskFeather, 0, 1);
+    }
+
+    /// <summary>C# 기준 구현 — 단일 레이어 줌 <paramref name="zoom"/>·진행도 <paramref name="progress"/> 에서 (배경 줌, 전경 줌). 배경 = 원래 ≤ 전경, 모두 ≥ 1.</summary>
+    public static (double Background, double Foreground) DualLayerZoom(double zoom, double progress)
+    {
+        var z = double.IsFinite(zoom) ? Math.Max(1, zoom) : 1;
+        var p = double.IsFinite(progress) ? Math.Clamp(progress, 0, 1) : 0;
+        return (z, z * (1 + DualLayerFgPush * p));
+    }
+
+    /// <summary>저해상도 전경 마스크 geq 식(피사체 중심 타원 · 페더) — <see cref="DualLayerMaskAlpha"/> 와 1:1.</summary>
+    public static string DualLayerMaskExpr(double focalX, double focalY)
+        => "255*clip((1-hypot((X/W-" + Num(NormalizeFocal(focalX)) + ")/" + Num(DualMaskRadiusX) + ",(Y/H-" + Num(NormalizeFocal(focalY)) + ")/" + Num(DualMaskRadiusY)
+         + "))/" + Num(DualMaskFeather) + ",0,1)";
+
+    /// <summary>
+    /// 🧊 이중 레이어 그래프 조각(앞 체인의 무라벨 출력을 받아 무라벨로 내보냄) — 캔버스를 <c>split</c> 해
+    /// [배경] 원래 궤적 + 얕은 <c>gblur</c>(피사계 심도) / [전경] 같은 궤적 × 컷 전체 추가 배율 → 저해상도 타원 마스크(<c>alphamerge</c>)로 전경을 배경 위에 합성.
+    /// 같은 x/y 식이 줌에 비례해 이동량이 달라지므로 피사체가 배경보다 빠르게 움직여 깊이감이 생긴다. GPU·VRAM 미사용.
+    /// </summary>
+    private static string CompileDualLayer(string z, string x, string y, string p, string n, int w, int h, double fps, double fx, double fy)
+    {
+        var size = w.ToString(Inv) + "x" + h.ToString(Inv);
+        var tailFps = ":fps=" + Num(fps);
+        int mw = Math.Max(16, (w / DualMaskDownscale) & ~1), mh = Math.Max(16, (h / DualMaskDownscale) & ~1);
+        var frames = int.Parse(n, Inv);
+        var sb = new StringBuilder(z.Length * 2 + x.Length * 2 + y.Length * 2 + 640);
+        sb.Append("split=2[pdb][pdf];[pdb]zoompan=z='").Append(z).Append("':x='").Append(x).Append("':y='").Append(y)
+          .Append("':d=").Append(n).Append(":s=").Append(size).Append(tailFps).Append(",gblur=sigma=").Append(Num(DualLayerBgBlurSigma)).Append(":steps=1,setsar=1,format=yuv420p[pdbo];")
+          .Append("[pdf]zoompan=z='(").Append(z).Append(")*(1+").Append(Num(DualLayerFgPush)).Append('*').Append(p).Append(")':x='").Append(x).Append("':y='").Append(y)
+          .Append("':d=").Append(n).Append(":s=").Append(size).Append(tailFps).Append(",setsar=1,format=yuva420p[pdfo];")
+          .Append("color=c=black:s=").Append(mw.ToString(Inv)).Append('x').Append(mh.ToString(Inv)).Append(":r=").Append(Num(fps)).Append(":d=").Append(Num(frames / fps + 1))
+          .Append(",format=gray,geq=lum='").Append(DualLayerMaskExpr(fx, fy)).Append("',scale=").Append(w.ToString(Inv)).Append(':').Append(h.ToString(Inv)).Append(":flags=bicubic[pdm];")
+          .Append("[pdfo][pdm]alphamerge[pdfa];[pdbo][pdfa]overlay=0:0:shortest=1,setsar=1,format=yuv420p");
+        return sb.ToString();
+    }
 
     // ───────────── 🎞 시네마틱 마감 오버레이 — 비네팅 · 필름 그레인 · 컷 진입/이탈 라이트 릭 플래시(CPU 필터만 · VRAM 0) ─────────────
 
@@ -567,19 +630,94 @@ public static class MotionFilterCompiler
     /// <paramref name="addVignette"/> 는 색보정(이미 비네팅 포함)이 꺼졌을 때만 true 로 준다. 아무것도 없으면 빈 문자열.
     /// </summary>
     public static string CompileCinematicOverlay(bool filmTexture, bool addVignette, bool lightLeak, double durationSec)
+        => CompileCinematicOverlay(filmTexture, addVignette, lightLeak, durationSec, 0, 0, atmosphere: false, bloom: false);
+
+    // ───────────── 🌫 독립 대기 오버레이(라이트 스윕 · 부유 먼지) + 🌟 라이트 릭 하이라이트 블룸 ─────────────
+
+    /// <summary>대기 레이어 생성 해상도 축소 배율(저해상도 geq → 업스케일) · 화면 합성(screen) 세기 · 라이트 스윕 피크 밝기 · 스윕 띠 반폭(화면 비율).</summary>
+    public const int AtmosphereDownscale = 8;
+    public const double AtmosphereOpacity = 0.45, LightSweepPeak = 110, LightSweepWidth = 0.10;
+    /// <summary>부유 먼지 피크 밝기 — 서로 기울어진 네 사인 평면파 곱의 희소 피크(격자 반복이 보이지 않는 준주기 패턴 · 실측: 두 축 정렬 사인 곱은 규칙적 점 격자로 보였다).</summary>
+    public const double DustPeak = 230;
+    /// <summary>
+    /// 휘도 전용 screen 합성 꼬리 — U/V 는 <c>normal</c> + 불투명도 1 이어야 원본(첫 입력) 색이 유지된다(실측: 불투명도 0 은 레이어의 중립 색 128 로 바뀌어 화면이 흑백이 됨).
+    /// </summary>
+    public const string LumaOnlyChromaKeep = ":c1_mode=normal:c1_opacity=1:c2_mode=normal:c2_opacity=1";
+    /// <summary>블룸 하이라이트 추출 레이어 축소 배율 · 문턱 휘도 · 증폭 · 블러 시그마(축소 레이어 px) · screen 합성 세기.</summary>
+    public const int BloomDownscale = 4;
+    public const double BloomThreshold = 150, BloomGain = 2.2, BloomBlurSigma = 6, BloomOpacity = 0.65;
+
+    /// <summary>C# 기준 구현 — 컷 시작 후 <paramref name="tSec"/> 초 라이트 스윕 띠 중심(대각 좌표 <c>0.75·u + 0.25·v</c>). 컷 길이 동안 −0.25 → 1.25 로 화면을 한 번 가로지른다.</summary>
+    public static double LightSweepCenter(double tSec, double durationSec)
+        => double.IsFinite(tSec) && double.IsFinite(durationSec) && durationSec > 0 ? 1.5 * tSec / durationSec - 0.25 : -0.25;
+
+    /// <summary>
+    /// C# 기준 구현 — 대기 레이어 밝기(0..255) · 저해상도 레이어 픽셀(<paramref name="x"/>,<paramref name="y"/>) / 크기(<paramref name="w"/>,<paramref name="h"/>).
+    /// 라이트 스윕(가우시안 대각 띠) + 부유 먼지(세 사인 곱의 희소 피크 — 시간에 따라 연속 이동). 카메라 모션 뒤에 걸려 움직임과 독립적이다.
+    /// </summary>
+    public static double AtmosphereLevel(double x, double y, double w, double h, double tSec, double durationSec)
+    {
+        if (w <= 0 || h <= 0) return 0;
+        var t = double.IsFinite(tSec) ? tSec : 0;
+        var c = LightSweepCenter(t, durationSec);
+        var sweep = LightSweepPeak * Math.Exp(-Math.Pow((x / w * 0.75 + y / h * 0.25 - c) / LightSweepWidth, 2));
+        var dust = DustPeak * Math.Pow(Math.Max(0, Math.Sin(0.9 * x + 0.37 * y + 0.7 * t) * Math.Sin(-0.41 * x + 1.1 * y - 0.45 * t)
+                                                * Math.Sin(0.31 * x - 0.83 * y + 0.25 * t + 0.8) * Math.Sin(1.37 * x + 0.21 * y - 0.33 * t + 2.1)), 6);
+        return Math.Clamp(sweep + dust, 0, 255);
+    }
+
+    /// <summary>대기 레이어 geq 식 — <see cref="AtmosphereLevel"/> 와 1:1(<c>X/Y/W/H</c> = 저해상도 레이어 좌표 · <c>T</c> = 클립 로컬 초).</summary>
+    public static string AtmosphereExpr(double durationSec)
+    {
+        var d = Num(double.IsFinite(durationSec) && durationSec > 0 ? durationSec : 1);
+        return "clip(" + Num(LightSweepPeak) + "*exp(-pow((X/W*0.75+Y/H*0.25-(1.5*T/" + d + "-0.25))/" + Num(LightSweepWidth) + ",2))"
+             + "+" + Num(DustPeak) + "*pow(max(0,sin(0.9*X+0.37*Y+0.7*T)*sin(-0.41*X+1.1*Y-0.45*T)*sin(0.31*X-0.83*Y+0.25*T+0.8)*sin(1.37*X+0.21*Y-0.33*T+2.1)),6),0,255)";
+    }
+
+    private static string LeakEnvelopeExpr(string tVar, string d, string h)
+        => "min(1,pow(max(0,1-" + tVar + "/" + h + "),2)+pow(max(0,1-(" + d + "-" + tVar + ")/" + h + "),2))";
+
+    /// <summary>
+    /// 🎞 오버레이 체인(확장) — [라이트 릭 eq] → [🌟 하이라이트 블룸(라이트 릭 구간만 · 1/4 해상도 문턱 추출 → gblur → 휘도 screen)] →
+    /// [🌫 대기 오버레이(1/8 해상도 라이트 스윕 + 부유 먼지 → 휘도 screen)] → [비네팅] → [그레인]. 모두 CPU 필터 · 저해상도 레이어라 저사양 부하가 작다.
+    /// <paramref name="atmosphere"/>·<paramref name="bloom"/> 이 false 면 4인자 오버로드와 문자열까지 동일. 블룸은 라이트 릭이 켜져 있을 때만 건다.
+    /// 그래프 조각(라벨 <c>pb*</c>·<c>pa*</c>)을 포함할 수 있어 <c>-filter_complex</c> 체인 중간에 쓴다.
+    /// </summary>
+    public static string CompileCinematicOverlay(bool filmTexture, bool addVignette, bool lightLeak, double durationSec, int width, int height, bool atmosphere, bool bloom)
     {
         var sb = new StringBuilder(320);
-        if (lightLeak && double.IsFinite(durationSec) && durationSec > 0)
+        var validDur = double.IsFinite(durationSec) && durationSec > 0;
+        int w = width & ~1, h = height & ~1;
+        var sized = w >= 16 && h >= 16;
+        if (lightLeak && validDur)
         {
             var d = Num(durationSec);
-            var h = Num(LightLeakHalfSec);
-            var l = "min(1,pow(max(0,1-t/" + h + "),2)+pow(max(0,1-(" + d + "-t)/" + h + "),2))";
+            var hh = Num(LightLeakHalfSec);
+            var l = LeakEnvelopeExpr("t", d, hh);
             sb.Append("eq=brightness='").Append(Num(LightLeakBrightness)).Append('*').Append(l)
               .Append("':saturation='1+").Append(Num(LightLeakSaturation)).Append('*').Append(l)
               .Append("':gamma_r='1+").Append(Num(LightLeakGammaR)).Append('*').Append(l)
               .Append("':gamma_g='1+").Append(Num(LightLeakGammaG)).Append('*').Append(l)
               .Append("':gamma_b='1-").Append(Num(LightLeakGammaB)).Append('*').Append(l)
               .Append("':eval=frame");
+            if (bloom && sized)
+            {
+                int qw = Math.Max(16, (w / BloomDownscale) & ~1), qh = Math.Max(16, (h / BloomDownscale) & ~1);
+                sb.Append(",format=yuv420p,split=2[pbm][pbg];[pbg]scale=").Append(qw.ToString(Inv)).Append(':').Append(qh.ToString(Inv))
+                  .Append(":flags=fast_bilinear,geq=lum='clip((p(X,Y)-").Append(Num(BloomThreshold)).Append(")*").Append(Num(BloomGain)).Append(",0,255)*")
+                  .Append(LeakEnvelopeExpr("T", d, hh)).Append("':cb=128:cr=128,gblur=sigma=").Append(Num(BloomBlurSigma)).Append(":steps=1,scale=")
+                  .Append(w.ToString(Inv)).Append(':').Append(h.ToString(Inv)).Append(":flags=bilinear[pbl];[pbm][pbl]blend=c0_mode=screen:c0_opacity=").Append(Num(BloomOpacity))
+                  .Append(LumaOnlyChromaKeep).Append(":shortest=1:enable='lt(t,").Append(hh).Append(")+gt(t,").Append(Num(durationSec - LightLeakHalfSec)).Append(")'");
+            }
+        }
+        if (atmosphere && validDur && sized)
+        {
+            int aw = Math.Max(16, (w / AtmosphereDownscale) & ~1), ah = Math.Max(16, (h / AtmosphereDownscale) & ~1);
+            if (sb.Length > 0) sb.Append(',');
+            sb.Append("format=yuv420p[pam];color=c=black:s=").Append(aw.ToString(Inv)).Append('x').Append(ah.ToString(Inv)).Append(":r=").Append(StandardFps.ToString(Inv))
+              .Append(":d=").Append(Num(durationSec + 1)).Append(",format=yuv420p,geq=lum='").Append(AtmosphereExpr(durationSec)).Append("':cb=128:cr=128,scale=")
+              .Append(w.ToString(Inv)).Append(':').Append(h.ToString(Inv)).Append(":flags=bicubic[paa];[pam][paa]blend=c0_mode=screen:c0_opacity=").Append(Num(AtmosphereOpacity))
+              .Append(LumaOnlyChromaKeep).Append(":shortest=1");
         }
         if (filmTexture)
         {
