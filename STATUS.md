@@ -1,17 +1,19 @@
-# STATUS (2026-12-18) ⚡ 포토 스토리 고속화 — Fast Bloom · 720p 연산 고속 렌더 · LPT 컷 순서 · NVENC 2세션
+# STATUS (2026-12-18) ⚡ 포토 스토리 번인·중간 컷 고속화 — 8컷 E2E 14.9s → 10.4s
 ## 기준
-- `master` 8e7b4e6(origin/master·origin/main 동일 — push 확인) 위 커밋
+- `master` ddd5930(origin/master·origin/main push 완료) 위 커밋
 ## 변경
-- ⚡ Fast Bloom: 1/4 해상도 블룸 레이어의 geq·gblur·blend 를 라이트 릭 구간(컷 앞뒤 0.2초)에서만 연산(`enable`) — 화질 동일
-- ⚡ `PhotoStoryRenderProfile.Fast` + `PhotoStoryProject.FastCutRender`(기본 ON · UI 토글): 무거운 연산(2배 캔버스·2.5D·블룸·대기·gradfun)은 1280x720, 컷 그래프 끝에서 1080p lanczos → cas 0.35 → 그레인(`BuildUpscaleTail`). 블룸·대기 레이어는 1080p 기준 크기(먼지 밀도·블룸 반경 동일). 납품 게이트 = 1080p. 저해상도 AI 영상 카드는 cas 1회(이중 선명화 방지)
-- 설계 편차: 지시안(합본 단일 마스터 패스 업스케일+cas)은 실측 시 cas 직렬화로 번인 패스 4.8→11.6초 → 같은 필터를 컷 끝(병렬)으로 이동
-- ♻ 컷 캐시: 해상도 옵션이 렌더 인자로 키에 반영(Fast≠Master≠Preview) · 자막/BGM/아웃트로 변경 시 전 컷 재사용(테스트)
-- 🧵 `CutRenderOrder`(2.5D 컷 우선 LPT) · 컷 병렬 상한 4 유지(실측 L4 < L6 < L8) · `GpuEncodeRunner.MaxConcurrentGpuEncodes` 4→2(5초 미만 컷은 원래 CPU)
-## 실측(실 ffmpeg · 1080p 3초 다이내믹 CF 컷 · 교차 실행 중앙값, 타 세션 빌드 부하 공존)
-- 패치 전 3.93s → Fast Bloom만 3.53s → 고속 렌더 2.21s(−44%) / 별도 세션: 5.48s → 2.37s(−57%), CPU 16.58 → 11.91 CPU-s(−28%)
-- 8컷×3초 E2E(자막·NVENC): 컷 단계 ≈19.4 → 12.6s · 총 25.6→15.6s(1차) / 27.8→21.1s(고부하) — 자막 번인 5~9s 고정비
+- 📝 번인: 폰트가 시스템 폰트 폴더면 `fontsdir` 생략(`NeedsFontsDir`) — libass 733개 폰트 전수 스캔 제거, 렌더 PSNR inf 동일 · 번인 2.58→1.16s
+- 🎛 NVENC 마스터 프리셋 p4→p2(CQ 20 유지) — 번인 −0.3s · SSIM −0.0006 · 픽셀 포맷 중복 변환 없음 확인
+- 🎞 중간 컷: 자막 번인 확정 시만 `ultrafast · crf 16 · tune fastdecode`(`AsIntermediate` · `IntermediateCutEncoding`) — 컷 CPU −33% · SSIM +0.004 · 디코드 −40% · 크기 ≈2.6배. 자막 없으면 종전 veryfast crf 17(컷이 납품본에 직통 복사)
+- ⚡ 컷 클립 프로브 선행(`PrewarmClipProbes`, 기본 실행기) · 하이브리드 직통 복사 병렬 — 합본 전 공백 0.87→0.22s · 복사 0.66→0.17s
+- 🌀 휩 팬 "모션 생략"은 앱 버그 아님: 벤치가 주입 실행기로 합본 프로브를 꺼 하이브리드가 빠졌던 측정 오류 → 벤치가 앱과 같은 프로브 사용(이전 15.6s는 휩 팬 단계 누락 과소 측정)
+## 실측(실 ffmpeg · 8컷×3초 자막 · ddd5930 워크트리와 교차 4회)
+- ddd5930(앱 동일 경로) 14.76/14.88/14.99/16.08 → 신규 9.80/9.94/10.78/10.99s · 중앙값 −30% · 패치 전 25.6s 대비 −59%
+- 최종본 SSIM(프레임 정렬) 0.9877 · 프레임 수 567 → 569(이론값 569 — 종전 B-프레임 컷 TS 직통 복사 경계에서 2프레임 유실, 자막 경로는 해소)
 ## 검증
-- Release `-warnaserror` **0W/0E** · 전체 xUnit **2,418/2,418 PASS**(PFS_FFMPEG 실측 포함)
-- 신규 `PhotoStoryFastRenderTests` 12건 + opt-in 벤치 2종(`PFS_BENCH_OUT` 없으면 즉시 통과)
+- Release `-warnaserror` **0W/0E** · 전체 xUnit 2,423/2,424 + `GovernanceOptTests` 단독 재실행 3/3 PASS(외부 프로세스 기동 테스트 · 고부하 시 플레이키 · 변경 무관)
+- 신규 `PhotoStoryBurnSpeedTests` 6건 · 핀 갱신 2파일(p2 · 중간 컷 프리셋)
 ## 편차 / 미검증
-- 720p 연산이라 1:1 확대 시 극세밀 패턴은 약간 부드러움 · E2E −50% 미달(번인 고정비) · 휩 팬 하이브리드가 NVENC 경로에서 "모션 생략"(패치 전부터 존재) · MAUI 빌드 미실행
+- 자막 유무를 바꾸면 컷 캐시 키가 달라져 전 컷 재렌더(자막 문구·BGM·아웃트로만 변경은 종전대로 재사용)
+- 번인 결과 재사용(BGM/아웃트로만 변경 시 번인 생략)은 미구현 — 휩 팬 길이 보정·덕킹 타임라인이 합본 단계에 얽혀 위험
+- 자막 없는 경로의 B-프레임 경계 프레임 유실은 미수정 · 합본 concat이 큰 중간 컷으로 +0.3s · MAUI 빌드 미실행

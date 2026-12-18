@@ -255,6 +255,20 @@ public sealed record PhotoStoryRenderProfile(string Label, int LongEdge, int Sho
         return project.FastCutRender ? Fast : Master;
     }
 
+    /// <summary>x264 <c>-tune</c>(null = 지정 안 함 · 종전 인자와 동일).</summary>
+    public string? Tune { get; init; }
+
+    /// <summary>중간 컷 경량 인코딩 값 — 실측(1080p 3초 컷 · 무손실 기준 SSIM): veryfast crf 17 대비 CPU −33% · SSIM +0.004 · 디코드 −40% · 크기 ≈2.6배.</summary>
+    public const string IntermediatePreset = "ultrafast", IntermediateTune = "fastdecode";
+    public const int IntermediateCrf = 16;
+
+    /// <summary>
+    /// ⚡ 중간 컷 프로파일 — 뒤에 합본 전체 재인코딩(자막 번인)이 확정일 때만 쓴다: 압축률보다 인코딩·디코딩 속도 우선(<see cref="IntermediatePreset"/> ·
+    /// crf <see cref="IntermediateCrf"/> · <see cref="IntermediateTune"/>). 해상도·업스케일 마감 등 나머지는 그대로. ⚡ 프리뷰는 자기 자신.
+    /// </summary>
+    public PhotoStoryRenderProfile AsIntermediate()
+        => FastPreview ? this : this with { Preset = IntermediatePreset, Crf = IntermediateCrf, Tune = IntermediateTune };
+
     /// <summary>최종 출력 긴 변/짧은 변 — 0 = 연산 해상도와 같음(업스케일 마감 없음).</summary>
     public int OutputLongEdge { get; init; }
     public int OutputShortEdge { get; init; }
@@ -830,13 +844,22 @@ public static class PhotoStoryComposer
         return ClipArgs(videoPath, graph, frames, profile, outputPath);
     }
 
-    private static string[] ClipArgs(string inputPath, string graph, string frames, PhotoStoryRenderProfile profile, string outputPath) =>
-    [
-        "-y", "-hide_banner", "-loglevel", "error", "-i", inputPath, "-filter_complex", graph, "-map", "[psv]", "-frames:v", frames,
-        "-c:v", "libx264", "-preset", profile.Preset, "-crf", profile.Crf.ToString(Inv), "-pix_fmt", MotionFilterCompiler.StandardPixFmt,
-        "-r", MotionFilterCompiler.StandardFps.ToString(Inv), "-video_track_timescale", MotionFilterCompiler.StandardTimescale.ToString(Inv),
-        "-an", "-movflags", "+faststart", outputPath,
-    ];
+    private static string[] ClipArgs(string inputPath, string graph, string frames, PhotoStoryRenderProfile profile, string outputPath)
+    {
+        var a = new List<string>(32)
+        {
+            "-y", "-hide_banner", "-loglevel", "error", "-i", inputPath, "-filter_complex", graph, "-map", "[psv]", "-frames:v", frames,
+            "-c:v", "libx264", "-preset", profile.Preset,
+        };
+        if (!string.IsNullOrEmpty(profile.Tune)) { a.Add("-tune"); a.Add(profile.Tune); }   // ⚡ 중간 컷 = fastdecode(없으면 종전 인자와 동일)
+        a.AddRange(new[]
+        {
+            "-crf", profile.Crf.ToString(Inv), "-pix_fmt", MotionFilterCompiler.StandardPixFmt,
+            "-r", MotionFilterCompiler.StandardFps.ToString(Inv), "-video_track_timescale", MotionFilterCompiler.StandardTimescale.ToString(Inv),
+            "-an", "-movflags", "+faststart", outputPath,
+        });
+        return a.ToArray();
+    }
 
     /// <summary>합본 컷 목록 — 클립 경로 · 카드 길이 · 자막(1줄) · 2번째 이후 휩 팬 카드만 <c>whip_pan</c>(진입 경계 전환).</summary>
     public static StitchCut[] BuildStitchCuts(IReadOnlyList<PhotoStoryCard> cards, IReadOnlyList<string> clipPaths)
@@ -1046,9 +1069,22 @@ public sealed class PhotoStoryService
         _defaultRunner = runner is null;
         _run = runner ?? DefaultRunAsync;
         _stitcherFactory = stitcherFactory ?? (outro => new FFmpegVideoStitchService(resolveFfmpeg, runner) { BrandOutroProvider = () => outro });
+        PrewarmClipProbes = runner is null;
     }
 
     private readonly bool _defaultRunner;
+
+    /// <summary>
+    /// ⚡ 컷 렌더가 끝난 클립마다 🗂 <see cref="MediaProbeCache"/> 통합 프로브를 바로 띄워 남은 컷 렌더와 겹친다 — 합본 단계의 컷별 순차 ffprobe(실측 8컷 ≈0.6~1초)가 캐시 적중이 된다.
+    /// 기본 = 기본 실행기일 때만(주입 실행기는 합본 프로브도 꺼져 있어 의미 없음 · 테스트 프로세스 0회 유지).
+    /// </summary>
+    public bool PrewarmClipProbes { get; init; }
+
+    /// <summary>
+    /// ⚡ 중간 컷 경량 인코딩(기본 ON) — 자막 번인이 걸려 합본이 어차피 1회 재인코딩될 때만 컷을 <see cref="PhotoStoryRenderProfile.AsIntermediate"/>
+    /// (<c>ultrafast · crf 16 · tune fastdecode</c>)로 저장한다. 자막이 없으면 컷이 그대로 납품본에 복사되므로 종전 <c>veryfast crf 17</c> 유지. ⚡ 프리뷰는 무관.
+    /// </summary>
+    public bool IntermediateCutEncoding { get; init; } = true;
 
     /// <summary>🎯 사진 피사체 중심 분석기(ffmpeg 경로 · 사진 · 작업 폴더). null = 기본 실행기일 때만 <see cref="ImageFocalPointAnalyzer.AnalyzeFileAsync"/>(주입 실행기는 분석 생략 = 정중앙).</summary>
     public Func<string, string, string, CancellationToken, Task<SubjectFocalPoint?>>? FocalAnalyzer { get; init; }
@@ -1294,11 +1330,14 @@ public sealed class PhotoStoryService
             // ① 컷별 클립 제한 병렬 렌더(SemaphoreSlim) — state[0] = 미사용 · state[1] = 첫 실패 번호(-1 = 없음) · state[2] = 완료 수 · state[3] = 피사체 추적 장수 · state[4] = ♻ 캐시 적중 수
             //    · state[5] = 🧠 깊이 맵 마스크 컷 수
             var look = PhotoStoryLook.From(project);   // 🎬 순수 로컬 시네마틱 룩(CPU 필터만)
+            // ⚡ 자막 번인 = 합본 전체가 1회 재인코딩 → 중간 컷은 속도 우선 인코딩(자막 없으면 컷이 납품본에 그대로 복사되므로 종전 값)
+            var cutProfile = IntermediateCutEncoding && PhotoStoryComposer.HasAnyCaption(cards) ? profile.AsIntermediate() : profile;
             var state = new[] { -1, -1, 0, 0, 0, 0 };
             var cacheDir = CutCacheDir;
             progress?.Report(new PhotoStoryProgress("사진 클립 렌더", 0, n));
             var limit = CutRenderConcurrency(profile.FastPreview);
             using var gate = new SemaphoreSlim(limit, limit);
+            var prewarm = new Task<MediaProbeInfo?>?[n];
             async Task RenderCutAsync(int i)
             {
                 try { await gate.WaitAsync(ct).ConfigureAwait(false); }
@@ -1315,7 +1354,7 @@ public sealed class PhotoStoryService
                         if (cards[i].IsVideo)
                         {
                             var lowRes = !profile.FastPreview && await SafeLowResVideoAsync(videoProber, cards[i], ffmpeg, media, ct).ConfigureAwait(false);   // 🎬 ≤768×432 AI 영상 = cas 0.48
-                            args = PhotoStoryComposer.BuildVideoClipArgs(media, cards[i].DurationSec, w, h, project.CinematicGrade, clips[i], profile, project.FillFrame, toneFilters[i], lowRes, look);   // 🎬 스트림 정규화 + 🎞 오버레이
+                            args = PhotoStoryComposer.BuildVideoClipArgs(media, cards[i].DurationSec, w, h, project.CinematicGrade, clips[i], cutProfile, project.FillFrame, toneFilters[i], lowRes, look);   // 🎬 스트림 정규화 + 🎞 오버레이
                         }
                         else
                         {
@@ -1326,7 +1365,7 @@ public sealed class PhotoStoryService
                                 ? await SafeDepthMapAsync(ffmpeg, media, workDir, ct).ConfigureAwait(false) : null;   // 🧠 깊이 맵(없으면 타원 폴백)
                             if (depthMap is not null) Interlocked.Increment(ref state[5]);
                             args = PhotoStoryComposer.BuildStillClipArgs(media, motionKey,
-                                cards[i].DurationSec, w, h, project.CinematicGrade, clips[i], profile, project.FillFrame, focal, toneFilters[i], look, depthMap);   // 🎥 다이내믹 · 🤲 핸드헬드 · 🎞 오버레이
+                                cards[i].DurationSec, w, h, project.CinematicGrade, clips[i], cutProfile, project.FillFrame, focal, toneFilters[i], look, depthMap);   // 🎥 다이내믹 · 🤲 핸드헬드 · 🎞 오버레이
                         }
                         // ♻ 컷 캐시 — (소스 지문 + 렌더 인자) 키 적중이면 ffmpeg 생략. 자막·BGM·아웃트로는 인자에 없어 그것만 바꾼 재렌더링은 전부 적중.
                         //    🧠 깊이 맵을 쓴 컷은 깊이 맵 지문도 키에 합친다(같은 경로의 깊이 맵을 다시 만들어도 낡은 컷을 재사용하지 않게).
@@ -1348,6 +1387,8 @@ public sealed class PhotoStoryService
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { Program.Log("PhotoStory.Still", ex); }
                     if (ct.IsCancellationRequested) return;
                     if (!ok) { Interlocked.CompareExchange(ref state[1], i, -1); return; }
+                    // ⚡ 합본 단계가 컷마다 순차로 부르는 통합 프로브(해상도·길이·스트림 규격)를 지금 띄워 다른 컷 렌더와 겹친다(대기는 합본 직전 1회)
+                    if (PrewarmClipProbes) prewarm[i] = MediaProbeCache.Shared.GetAsync(ffmpeg, clips[i], ct);
                     progress?.Report(new PhotoStoryProgress("사진 클립 렌더", Interlocked.Increment(ref state[2]), n));
                 }
                 finally { gate.Release(); }
@@ -1356,6 +1397,12 @@ public sealed class PhotoStoryService
             var order = PhotoStoryComposer.CutRenderOrder(cards, look);   // 🧵 무거운(2.5D) 컷부터 시작 — 병렬 꼬리 단축
             for (var k = 0; k < n; k++) cutTasks[k] = RenderCutAsync(order[k]);
             await Task.WhenAll(cutTasks).ConfigureAwait(false);
+            for (var i = 0; i < n; i++)
+            {
+                if (prewarm[i] is not { } pw) continue;
+                try { await pw.ConfigureAwait(false); }
+                catch (Exception ex) when (ex is not OutOfMemoryException) { }   // 프로브 실패·취소 = 합본 단계가 종전대로 다시 잰다
+            }
             if (cacheDir is not null && state[4] < n) PhotoStoryCutCache.Trim(cacheDir);   // 새로 저장한 컷이 있을 때만 상한 정리
             if (ct.IsCancellationRequested) return Fail("취소됨");
             if (state[1] >= 0)

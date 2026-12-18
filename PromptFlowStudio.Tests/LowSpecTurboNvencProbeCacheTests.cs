@@ -55,7 +55,7 @@ public sealed class LowSpecTurboNvencProbeCacheTests : IDisposable
 
         Assert.NotNull(gpu);
         Assert.Equal("h264_nvenc", ValueAfter(gpu!, "-c:v"));
-        Assert.Equal("p4", ValueAfter(gpu!, "-preset"));
+        Assert.Equal("p2", ValueAfter(gpu!, "-preset"));   // 마스터링 기본 p2(속도·화질 균형 실측)
         Assert.Equal("20", ValueAfter(gpu!, "-cq"));
         Assert.Equal("vbr", ValueAfter(gpu!, "-rc"));
         Assert.Equal("0", ValueAfter(gpu!, "-b:v"));
@@ -109,7 +109,7 @@ public sealed class LowSpecTurboNvencProbeCacheTests : IDisposable
         var g = GpuEncodeRunner.RewriteForNvenc(["-i", "a.mp4", "-c:v", "libx264", "-tune", "zerolatency", "-x264-params", "keyint=48", "b.mp4"])!;
         Assert.DoesNotContain("-tune", g);
         Assert.DoesNotContain("-x264-params", g);
-        Assert.Equal("p4", ValueAfter(g, "-preset"));
+        Assert.Equal(GpuEncodeRunner.MasterPreset, ValueAfter(g, "-preset"));
         Assert.Equal(GpuEncodeRunner.SlowPreset, GpuEncodeRunner.MapPreset("slow"));
         Assert.Equal(20, GpuEncodeRunner.MapCq(17));
         Assert.Equal(30, GpuEncodeRunner.MapCq(30));

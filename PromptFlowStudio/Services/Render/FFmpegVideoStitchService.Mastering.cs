@@ -600,18 +600,24 @@ public sealed partial class FFmpegVideoStitchService
             }
             if (motion == 0 && whips == 0) return default;   // 실제 적용된 모션이 없으면 종전 무손실 경로가 더 낫다
 
+            // ⚡ 직통 복사 — 표준 규격 컷은 재인코딩 없이 스트림만 TS 세그먼트로 옮긴다. 컷끼리 독립이고 비용 대부분이 프로세스 기동이라
+            //    한꺼번에 병렬 실행(실측 6컷 순차 ≈0.9초 → 병렬 ≈0.3초). 복사 실패·비표준 컷의 정규화 재인코딩은 아래에서 종전대로 순차.
+            for (var i = 0; i < plain.Count; i++) if (!temps.Contains(plain[i].Temp)) temps.Add(plain[i].Temp);
+            var copies = new Task<bool>?[plain.Count];
+            for (var i = 0; i < plain.Count; i++)
+                if (plain[i].Conformant) copies[i] = _run(ffmpeg, MotionFilterCompiler.BuildCopySegmentArgs(plain[i].Source, audio, plain[i].Temp), ct);
+            for (var i = 0; i < plain.Count; i++)
+                if (copies[i] is { } c)
+                {
+                    try { await c.ConfigureAwait(false); }
+                    catch (Exception ex) when (!ct.IsCancellationRequested) { Program.Log("Stitch.HybridCopy", ex); }   // 개별 실패는 아래 정규화로 구제
+                }
+            if (ct.IsCancellationRequested) return canceled;
             for (var i = 0; i < plain.Count; i++)
             {
-                var (_, src, tmp, conformant) = plain[i];
-                if (!temps.Contains(tmp)) temps.Add(tmp);
-                if (conformant)
-                {
-                    // ⚡ 직통 복사 — 표준 규격 컷은 재인코딩 없이 스트림만 TS 세그먼트로 옮긴다
-                    var okCopy = await _run(ffmpeg, MotionFilterCompiler.BuildCopySegmentArgs(src, audio, tmp), ct).ConfigureAwait(false);
-                    if (ct.IsCancellationRequested) return canceled;
-                    if (okCopy && File.Exists(tmp) && new FileInfo(tmp).Length > 0) { copied++; continue; }
-                    TryDelete(tmp);
-                }
+                var (_, src, tmp, _) = plain[i];
+                if (copies[i] is { IsCompletedSuccessfully: true, Result: true } && File.Exists(tmp) && new FileInfo(tmp).Length > 0) { copied++; continue; }
+                if (copies[i] is not null) TryDelete(tmp);
                 var okNorm = await _run(ffmpeg, MotionFilterCompiler.BuildStandardSegmentArgs(src, null, w, h, audio, tmp, FastPreview), ct).ConfigureAwait(false);
                 if (ct.IsCancellationRequested) return canceled;
                 if (!okNorm || !File.Exists(tmp) || new FileInfo(tmp).Length == 0) return default;

@@ -38,6 +38,9 @@ public sealed class PhotoStoryRenderE2eBenchTests
         return (p.ExitCode, await e);
     }
 
+    private static void SetIfExists(object target, string name, bool value)
+        => target.GetType().GetProperty(name, BindingFlags.Public | BindingFlags.Instance)?.SetValue(target, value);
+
     [Fact]
     public async Task Bench_PhotoStoryE2E_8Cuts3s_TotalSeconds()
     {
@@ -75,6 +78,8 @@ public sealed class PhotoStoryRenderE2eBenchTests
         var times = new Dictionary<string, List<double>>(StringComparer.Ordinal);
         var report = new StringBuilder();
         var trace = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var dumpArgs = Environment.GetEnvironmentVariable("PFS_BENCH_ARGS") == "1";
+        var argDump = new System.Collections.Concurrent.ConcurrentQueue<string>();
         var t0 = Stopwatch.StartNew();
         FfmpegRunner traced = async (exe, args, c) =>
         {
@@ -83,6 +88,7 @@ public sealed class PhotoStoryRenderE2eBenchTests
             var vf = "";
             for (var i = 0; i + 1 < args.Count; i++) if (args[i] is "-vf" or "-filter_complex") { vf = args[i + 1].Length > 70 ? args[i + 1][..70] : args[i + 1]; break; }
             trace.Enqueue(start.ToString("0.00", Inv) + "+" + (t0.Elapsed.TotalSeconds - start).ToString("0.00", Inv) + "s " + Path.GetFileName(args[^1]) + " | " + vf);
+            if (dumpArgs) argDump.Enqueue(string.Join("\n", args));   // 재현용 원본 인자(1줄 1인자 · 명령 사이 구분선)
             return ok;
         };
         {
@@ -91,12 +97,24 @@ public sealed class PhotoStoryRenderE2eBenchTests
             {
                 foreach (var pr in profiles)   // 교차 실행
                 {
-                    var service = new PhotoStoryService(() => ff, traced, null)   // 캐시 끔 · GPU 라우팅 실행기 · 앱 기본과 같은 분석기
+                    // 🌀 합본기도 앱 기본과 같은 실측 프로브(해상도·길이·스트림 규격)로 — 주입 실행기 기본값(프로브 null)이면 휩 팬 하이브리드가 해상도 불명으로 빠져
+                    //    '카메라 모션 생략'이 되고, 앱이 실제로 도는 휩 팬 묶음 렌더·직통 복사 시간이 측정에서 빠진다(ddd5930 벤치의 과소 측정 원인).
+                    Func<BrandOutro?, FFmpegVideoStitchService>? stitcher = Environment.GetEnvironmentVariable("PFS_BENCH_APPSTITCH") == "0" ? null
+                        : outro => new FFmpegVideoStitchService(() => ff, traced, static async (f, v, c) => (await MediaProbeCache.Shared.GetAsync(f, v, c))?.Probe)
+                        {
+                            BrandOutroProvider = () => outro,
+                            DurationProber = static async (f, v, c) => (await MediaProbeCache.Shared.GetAsync(f, v, c))?.DurationSec,
+                            StreamSpecProber = static async (f, v, c) => (await MediaProbeCache.Shared.GetAsync(f, v, c))?.Spec,
+                        };
+                    var service = new PhotoStoryService(() => ff, traced, stitcher)   // 캐시 끔 · GPU 라우팅 실행기 · 앱 기본과 같은 분석기
                     {
                         FocalAnalyzer = static (f, img, dir, c) => ImageFocalPointAnalyzer.AnalyzeFileAsync(f, img, dir, c),
                         ToneAnalyzer = static (f, media, dir, c) => SceneColorHarmonizer.AnalyzeFileAsync(f, media, dir, c),
                         DeliveryProber = static (f, path, c) => PhotoStoryDeliveryGate.ProbeFileAsync(f, path, c),
                     };
+                    // 앱 기본(기본 실행기)과 같은 토글 — 이름으로 찾아 없으면 무시(이전 커밋 빌드에서도 같은 파일로 기준값 측정)
+                    SetIfExists(service, "PrewarmClipProbes", Environment.GetEnvironmentVariable("PFS_BENCH_PREWARM") != "0");
+                    SetIfExists(service, "IntermediateCutEncoding", Environment.GetEnvironmentVariable("PFS_BENCH_INTERMEDIATE") != "0");
                     var output = Path.Combine(outDir, "e2e_" + pr.Name + "_" + r.ToString(Inv) + ".mp4");
                     trace.Enqueue("== " + pr.Name + " run " + r.ToString(Inv) + " @" + t0.Elapsed.TotalSeconds.ToString("0.00", Inv));
                     var sw = Stopwatch.StartNew();
@@ -123,5 +141,6 @@ public sealed class PhotoStoryRenderE2eBenchTests
         _output.WriteLine(report.ToString());
         File.WriteAllText(Path.Combine(outDir, "e2e.txt"), report.ToString());
         File.WriteAllLines(Path.Combine(outDir, "e2e_trace.txt"), trace);
+        if (dumpArgs) File.WriteAllText(Path.Combine(outDir, "e2e_args.txt"), string.Join("\n----\n", argDump) + "\n----\n");
     }
 }

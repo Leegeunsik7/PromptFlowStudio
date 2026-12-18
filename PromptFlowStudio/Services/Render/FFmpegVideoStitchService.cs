@@ -1091,10 +1091,18 @@ public sealed partial class FFmpegVideoStitchService
 
     /// <summary><see cref="BuildSubtitleBurnArgs(string, string, string?, string)"/> + ⚡ 프리뷰(<c>ultrafast</c> · crf 28 — 화질보다 속도).</summary>
     public static string[] BuildSubtitleBurnArgs(string videoPath, string srtPath, string? fontPath, string outputPath, bool fastPreview)
+        => BuildSubtitleBurnArgs(videoPath, srtPath, fontPath, outputPath, fastPreview, fontsDir: true);
+
+    /// <summary>
+    /// <see cref="BuildSubtitleBurnArgs(string, string, string?, string, bool)"/> + <paramref name="fontsDir"/> false 면 <c>fontsdir</c> 생략.
+    /// 폰트가 OS 시스템 폰트 폴더에 있으면 libass(DirectWrite/fontconfig)가 이름만으로 찾는다 — <c>fontsdir=C:/Windows/Fonts</c> 는 폴더의 폰트 수백 개를
+    /// 전부 읽어 번인 1회마다 1~1.5초를 쓴다(실측 733개 · 24초 1080p 번인 2.4초 → 0.9초, 렌더 결과 PSNR inf 동일).
+    /// </summary>
+    public static string[] BuildSubtitleBurnArgs(string videoPath, string srtPath, string? fontPath, string outputPath, bool fastPreview, bool fontsDir)
     {
         var f = new StringBuilder(320);
         f.Append("subtitles=filename=").Append(EscapeFilterPath(srtPath)).Append(":charenc=UTF-8");
-        var fontDir = string.IsNullOrWhiteSpace(fontPath) ? null : Path.GetDirectoryName(fontPath);
+        var fontDir = !fontsDir || string.IsNullOrWhiteSpace(fontPath) ? null : Path.GetDirectoryName(fontPath);
         if (!string.IsNullOrEmpty(fontDir)) f.Append(":fontsdir=").Append(EscapeFilterPath(fontDir));
         // 💬 모션 자막 ASS 는 같은 스타일을 파일 안에 담고 있다 — force_style 은 SRT(고정 자막)에만
         if (!srtPath.EndsWith(".ass", StringComparison.OrdinalIgnoreCase))
@@ -1111,6 +1119,31 @@ public sealed partial class FFmpegVideoStitchService
     /// <summary>번인용 폰트 경로 조회(테스트 주입 가능) — 기본 <see cref="PromptFlowStudio.Services.Media.FontResolver.FindKoreanFont"/>.</summary>
     public Func<string?>? SubtitleFontResolver { get; init; }
 
+    /// <summary>
+    /// 번인 폰트에 <c>fontsdir</c> 가 필요한지 — 폰트가 OS 시스템 폰트 폴더(<see cref="Environment.SpecialFolder.Fonts"/>) 바로 아래면 false(libass 가 시스템 폰트로 찾음 ·
+    /// 폴더 전체 스캔 생략). 동봉/사용자 폴더 폰트 · 시스템 폰트 폴더 불명(모바일 등)은 종전대로 true.
+    /// </summary>
+    public static bool NeedsFontsDir(string? fontPath) => NeedsFontsDir(fontPath, SafeSystemFontsDir());
+
+    /// <summary><see cref="NeedsFontsDir(string?)"/> 의 순수 판정 — <paramref name="systemFontsDir"/> 와 폰트 폴더가 같은지(대소문자·끝 구분자 무시).</summary>
+    public static bool NeedsFontsDir(string? fontPath, string? systemFontsDir)
+    {
+        if (string.IsNullOrWhiteSpace(fontPath) || string.IsNullOrWhiteSpace(systemFontsDir)) return true;
+        try
+        {
+            var dir = Path.GetDirectoryName(Path.GetFullPath(fontPath));
+            if (string.IsNullOrEmpty(dir)) return true;
+            return !string.Equals(Path.TrimEndingDirectorySeparator(dir), Path.TrimEndingDirectorySeparator(Path.GetFullPath(systemFontsDir)), StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { return true; }
+    }
+
+    private static string? SafeSystemFontsDir()
+    {
+        try { return Environment.GetFolderPath(Environment.SpecialFolder.Fonts); }
+        catch (PlatformNotSupportedException) { return null; }
+    }
+
     /// <summary>자막 번인 → 합본 자리 교체. 실패·취소 시 임시 파일 정리 · 원본 유지.</summary>
     private async Task<bool> BurnSubtitlesAsync(string videoPath, string srtPath, CancellationToken ct)
     {
@@ -1122,7 +1155,7 @@ public sealed partial class FFmpegVideoStitchService
             string? font;
             try { font = (SubtitleFontResolver ?? (static () => PromptFlowStudio.Services.Media.FontResolver.FindKoreanFont(bold: false)))(); }
             catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("Stitch.SubtitleFont", ex); font = null; }
-            var ran = await _run(ffmpeg, BuildSubtitleBurnArgs(Path.GetFullPath(videoPath), Path.GetFullPath(srtPath), font, tmp, FastPreview), ct).ConfigureAwait(false);
+            var ran = await _run(ffmpeg, BuildSubtitleBurnArgs(Path.GetFullPath(videoPath), Path.GetFullPath(srtPath), font, tmp, FastPreview, NeedsFontsDir(font)), ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested || !ran || !File.Exists(tmp) || new FileInfo(tmp).Length == 0) return false;
             File.Move(tmp, videoPath, overwrite: true);
             return true;
@@ -1145,9 +1178,9 @@ public sealed partial class FFmpegVideoStitchService
     /// ⚡ 단일 패스 마스터링 인자 — <c>-vf "{마스터 필터},subtitles=…"</c> 1회 인코딩(자막은 마스터 필터 뒤 해상도에 그려짐 · 오디오 <c>-c:a copy</c>).
     /// 본 렌더는 마스터 필터 패스와 같은 <c>fast · crf 18</c>, ⚡ 프리뷰는 번인 패스와 같은 <c>ultrafast · crf 28</c>.
     /// </summary>
-    public static string[] BuildMasterBurnArgs(string videoPath, string masterFilter, string srtPath, string? fontPath, string outputPath, bool fastPreview = false)
+    public static string[] BuildMasterBurnArgs(string videoPath, string masterFilter, string srtPath, string? fontPath, string outputPath, bool fastPreview = false, bool fontsDir = true)
     {
-        var args = BuildSubtitleBurnArgs(videoPath, srtPath, fontPath, outputPath, fastPreview);
+        var args = BuildSubtitleBurnArgs(videoPath, srtPath, fontPath, outputPath, fastPreview, fontsDir);
         for (var i = 0; i + 1 < args.Length; i++)
         {
             if (args[i] == "-vf") args[i + 1] = masterFilter + "," + args[i + 1];
@@ -1167,7 +1200,7 @@ public sealed partial class FFmpegVideoStitchService
             string? font;
             try { font = (SubtitleFontResolver ?? (static () => PromptFlowStudio.Services.Media.FontResolver.FindKoreanFont(bold: false)))(); }
             catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("Stitch.SubtitleFont", ex); font = null; }
-            var ran = await _run(ffmpeg, BuildMasterBurnArgs(Path.GetFullPath(videoPath), masterFilter, Path.GetFullPath(srtPath), font, tmp, FastPreview), ct).ConfigureAwait(false);
+            var ran = await _run(ffmpeg, BuildMasterBurnArgs(Path.GetFullPath(videoPath), masterFilter, Path.GetFullPath(srtPath), font, tmp, FastPreview, NeedsFontsDir(font)), ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested || !ran || !File.Exists(tmp) || new FileInfo(tmp).Length == 0) return false;
             File.Move(tmp, videoPath, overwrite: true);
             return true;

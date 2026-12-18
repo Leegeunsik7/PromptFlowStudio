@@ -866,8 +866,8 @@ public sealed class PhotoStoryNextGenTests : IDisposable
         Assert.Contains("y='clip((ih-ih/zoom)*0.3+ih*", Graph(clips[0]));
         Assert.Contains("tpad=stop_mode=clone", Graph(clips[1]));                                                  // 🎬 영상 컷 = 정규화
         Assert.DoesNotContain("zoompan", Graph(clips[1]));
-        Assert.All(clips, a => Assert.Equal("veryfast", a[Array.IndexOf(a, "-preset") + 1]));
-        Assert.True(measured >= 1);                                                                                // 2패스 loudnorm 실측
+        Assert.All(clips, a => Assert.Equal(PhotoStoryRenderProfile.IntermediatePreset, a[Array.IndexOf(a, "-preset") + 1]));   // 자막 번인 확정 → ⚡ 중간 컷 경량 인코딩
+        Assert.True(measured >= 1);                                                                               // 2패스 loudnorm 실측
         var whip = Assert.Single(calls, a => a.Contains("-filter_complex") && Graph(a).Contains("xfade=transition=wiperight", StringComparison.Ordinal));
         Assert.Equal("veryfast", whip[Array.IndexOf(whip, "-preset") + 1]);
 
