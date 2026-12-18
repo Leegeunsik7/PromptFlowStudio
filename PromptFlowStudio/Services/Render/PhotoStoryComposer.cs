@@ -47,6 +47,10 @@ public sealed class PhotoStoryProject
     public bool AtmosphereOverlay { get; set; } = true;
     /// <summary>🌟 하이라이트 블룸 — 라이트 릭 0.4초 구간에 밝은 영역 글로우를 screen 합성(라이트 릭이 켜져 있을 때만).</summary>
     public bool HighlightBloom { get; set; } = true;
+    /// <summary>🎞 미세 필름 그레인 — 필름 질감을 더 약하게(🏢 기업 신뢰형 프리셋). false = 기본 그레인.</summary>
+    public bool FilmGrainSubtle { get; set; }
+    /// <summary>💬 CF급 모션 자막 — 0.25초 페이드인 + 미세 슬라이드업 등장 · 어절 단위 균형 2줄 줄바꿈. false = 종전 고정 자막과 동일.</summary>
+    public bool KineticCaptions { get; set; } = true;
     /// <summary>🎯 피사체 중심 자동 프레이밍 — 줌·패닝·크롭 고정점을 정중앙 대신 <see cref="ImageFocalPointAnalyzer"/> 분석 좌표로.</summary>
     public bool SubjectFraming { get; set; } = true;
     /// <summary>🖼 화면 채움 — 흐린 배경 맞춤 대신 화면을 가득 채우도록 크롭(피사체 중심 기준). 기본은 원본 비율 유지.</summary>
@@ -84,6 +88,8 @@ public readonly record struct PhotoStoryLook(bool DynamicMotion, bool Handheld, 
     public bool Atmosphere { get; init; }
     /// <summary>🌟 라이트 릭 하이라이트 블룸.</summary>
     public bool Bloom { get; init; }
+    /// <summary>🎞 미세 필름 그레인(필름 질감이 켜져 있을 때만 의미).</summary>
+    public bool SubtleGrain { get; init; }
     public static PhotoStoryLook Classic => default;
     public static PhotoStoryLook From(PhotoStoryProject project)
     {
@@ -93,12 +99,122 @@ public readonly record struct PhotoStoryLook(bool DynamicMotion, bool Handheld, 
             DualLayer = project.DualLayerParallax,
             Atmosphere = project.AtmosphereOverlay,
             Bloom = project.HighlightBloom,
+            SubtleGrain = project.FilmGrainSubtle,
         };
     }
     public StillMotionStyle MotionStyle => new(DynamicMotion, Handheld) { DualLayer = DualLayer };
 }
 
-/// <summary>✨ 스토리 리듬 자동 배치 결과 — 카드별 모션·길이 · 휩 팬 전환이 걸리는 카드(진입 경계) · 효과음/아웃트로 권장값.</summary>
+/// <summary>🎛 원클릭 시네마틱 스타일 프리셋 — <see cref="Custom"/> = 어느 프리셋과도 일치하지 않는 개별 조합.</summary>
+public enum PhotoStoryStylePreset { Custom = 0, CorporateTrust = 1, DynamicCf = 2, MinimalOriginal = 3 }
+
+/// <summary>
+/// 🎛 원클릭 시네마틱 스타일 프리셋 — 7개 룩 토글(다이내믹 모션 · 핸드헬드 · 필름 질감 · 라이트 릭 · 2.5D 이중 레이어 · 대기 오버레이 · 블룸)을 한 번에 맞춘다.
+///   ▸ 🏢 기업 신뢰형: 안정적 오빗/패럴랙스(사진 컷 교차 · 다이내믹 OFF) · 핸드헬드 OFF · 미세 필름 그레인 · 라이트 릭/블룸 ON · 2.5D ON · 대기 OFF.
+///   ▸ 🎬 다이내믹 CF형: 7개 전부 ON + 전환 가속 강조(스토리 리듬 모션 — 휩 팬 전환 포인트 · 전환 효과음 ON).
+///   ▸ 🖼 미니멀 원본형: 원본 화질 최우선 — 7개 전부 OFF · 기본 색보정만.
+/// 저사양 부하: 새 필터를 추가하지 않는다(기존 토글 조합 · 그레인 세기만 다름). 영상(mp4) 카드의 모션은 건드리지 않는다.
+/// </summary>
+public static class PhotoStoryStylePresets
+{
+    public static readonly (PhotoStoryStylePreset Preset, string Label, string Hint)[] All =
+    {
+        (PhotoStoryStylePreset.CorporateTrust, "🏢 기업 신뢰형", "안정적인 오빗·패럴랙스 + 2.5D · 미세 필름 질감 · 라이트 릭/블룸 — 핸드헬드 없이 차분하고 신뢰감 있게"),
+        (PhotoStoryStylePreset.DynamicCf, "🎬 다이내믹 CF형", "모든 시네마틱 효과 ON + 휩 팬 전환·효과음으로 전환 가속 강조 — 상업 광고처럼 역동적으로"),
+        (PhotoStoryStylePreset.MinimalOriginal, "🖼 미니멀 원본형", "원본 화질 최우선 — 2.5D·대기·핸드헬드·질감 효과를 끄고 기본 색보정만"),
+    };
+
+    /// <summary>프리셋 적용 — 룩 토글 · (프리셋별) 사진 컷 모션. 반환 = 모션을 바꾼 카드 수. <see cref="PhotoStoryStylePreset.Custom"/> 은 아무것도 바꾸지 않는다.</summary>
+    public static int Apply(PhotoStoryProject project, PhotoStoryStylePreset preset)
+    {
+        ArgumentNullException.ThrowIfNull(project);
+        switch (preset)
+        {
+            case PhotoStoryStylePreset.CorporateTrust:
+                SetLook(project, dynamic: false, handheld: false, film: true, leak: true, dual: true, atmosphere: false, bloom: true);
+                project.FilmGrainSubtle = true;
+                project.CinematicGrade = true;
+                return ApplyStableMotions(project.Cards);
+            case PhotoStoryStylePreset.DynamicCf:
+                SetLook(project, dynamic: true, handheld: true, film: true, leak: true, dual: true, atmosphere: true, bloom: true);
+                project.FilmGrainSubtle = false;
+                project.CinematicGrade = true;
+                project.TransitionSfx = true;
+                return ApplyRhythmMotions(project.Cards);
+            case PhotoStoryStylePreset.MinimalOriginal:
+                SetLook(project, dynamic: false, handheld: false, film: false, leak: false, dual: false, atmosphere: false, bloom: false);
+                project.FilmGrainSubtle = false;
+                project.CinematicGrade = true;
+                return 0;
+            default:
+                return 0;
+        }
+    }
+
+    /// <summary>현재 토글 조합이 일치하는 프리셋(모션 배치는 보지 않음) — 없으면 <see cref="PhotoStoryStylePreset.Custom"/>.</summary>
+    public static PhotoStoryStylePreset Detect(PhotoStoryProject project)
+    {
+        ArgumentNullException.ThrowIfNull(project);
+        var p = project;
+        if (!p.CinematicGrade) return PhotoStoryStylePreset.Custom;
+        if (!p.DynamicMotion && !p.HandheldDrift && p.FilmTexture && p.FilmGrainSubtle && p.LightLeak && p.DualLayerParallax && !p.AtmosphereOverlay && p.HighlightBloom)
+            return PhotoStoryStylePreset.CorporateTrust;
+        if (p.DynamicMotion && p.HandheldDrift && p.FilmTexture && !p.FilmGrainSubtle && p.LightLeak && p.DualLayerParallax && p.AtmosphereOverlay && p.HighlightBloom && p.TransitionSfx)
+            return PhotoStoryStylePreset.DynamicCf;
+        if (!p.DynamicMotion && !p.HandheldDrift && !p.FilmTexture && !p.LightLeak && !p.DualLayerParallax && !p.AtmosphereOverlay && !p.HighlightBloom)
+            return PhotoStoryStylePreset.MinimalOriginal;
+        return PhotoStoryStylePreset.Custom;
+    }
+
+    /// <summary>표시 이름 — <see cref="PhotoStoryStylePreset.Custom"/> = "사용자 지정".</summary>
+    public static string LabelOf(PhotoStoryStylePreset preset)
+    {
+        for (var i = 0; i < All.Length; i++) if (All[i].Preset == preset) return All[i].Label;
+        return "🛠 사용자 지정";
+    }
+
+    private static void SetLook(PhotoStoryProject p, bool dynamic, bool handheld, bool film, bool leak, bool dual, bool atmosphere, bool bloom)
+    {
+        p.DynamicMotion = dynamic;
+        p.HandheldDrift = handheld;
+        p.FilmTexture = film;
+        p.LightLeak = leak;
+        p.DualLayerParallax = dual;
+        p.AtmosphereOverlay = atmosphere;
+        p.HighlightBloom = bloom;
+    }
+
+    /// <summary>🏢 사진 컷을 오빗 · 패럴랙스 교차로(2.5D 이중 레이어가 걸리는 안정적 궤적). 영상 카드는 그대로.</summary>
+    private static int ApplyStableMotions(List<PhotoStoryCard> cards)
+    {
+        var changed = 0;
+        var k = 0;
+        for (var i = 0; i < cards.Count; i++)
+        {
+            if (cards[i].IsVideo) continue;
+            var key = k++ % 2 == 0 ? CinematicMotionPresets.Orbit.Key : CinematicMotionPresets.Parallax.Key;
+            if (!string.Equals(cards[i].MotionKey, key, StringComparison.OrdinalIgnoreCase)) changed++;
+            cards[i].MotionKey = key;
+        }
+        return changed;
+    }
+
+    /// <summary>🎬 사진 컷에 스토리 리듬 모션(오프닝 오버슈트 → 오빗·패럴랙스 → 휩 팬 전환 → 줌아웃 엔딩)만 배분 — 길이(비트 스냅 포함)는 유지. 영상 카드는 그대로.</summary>
+    private static int ApplyRhythmMotions(List<PhotoStoryCard> cards)
+    {
+        var plan = PhotoStoryComposer.ArrangeRhythm(cards.Count);
+        var changed = 0;
+        for (var i = 0; i < cards.Count && i < plan.MotionKeys.Length; i++)
+        {
+            if (cards[i].IsVideo) continue;
+            if (!string.Equals(cards[i].MotionKey, plan.MotionKeys[i], StringComparison.OrdinalIgnoreCase)) changed++;
+            cards[i].MotionKey = plan.MotionKeys[i];
+        }
+        return changed;
+    }
+}
+
+/// <summary>✨ 스토리 리듬 자동 배치 결과 —카드별 모션·길이 · 휩 팬 전환이 걸리는 카드(진입 경계) · 효과음/아웃트로 권장값.</summary>
 public sealed record PhotoStoryRhythmPlan(string[] MotionKeys, double[] DurationsSec, int[] WhipCutIndices, bool TransitionSfx, bool BrandOutro);
 
 /// <summary>
@@ -528,6 +644,15 @@ public static class PhotoStoryComposer
     /// </summary>
     public static string[]? BuildStillClipArgs(string imagePath, string? motionKey, double durationSec, int width, int height, bool cinematicGrade, string outputPath,
                                                PhotoStoryRenderProfile profile, bool fill, SubjectFocalPoint focal, string? toneFilter, PhotoStoryLook look)
+        => BuildStillClipArgs(imagePath, motionKey, durationSec, width, height, cinematicGrade, outputPath, profile, fill, focal, toneFilter, look, depthMapPath: null);
+
+    /// <summary>
+    /// <see cref="BuildStillClipArgs(string, string?, double, int, int, bool, string, PhotoStoryRenderProfile, bool, SubjectFocalPoint, string?, PhotoStoryLook)"/> +
+    /// 🧠 깊이 맵(<paramref name="depthMapPath"/> — <see cref="IDepthMaskProvider"/> 결과). 2.5D 이중 레이어가 걸리는 컷에서만 타원 대신 피사체 윤곽 마스크를 쓴다.
+    /// null 이면 종전 인자와 동일.
+    /// </summary>
+    public static string[]? BuildStillClipArgs(string imagePath, string? motionKey, double durationSec, int width, int height, bool cinematicGrade, string outputPath,
+                                               PhotoStoryRenderProfile profile, bool fill, SubjectFocalPoint focal, string? toneFilter, PhotoStoryLook look, string? depthMapPath)
     {
         ArgumentNullException.ThrowIfNull(imagePath);
         ArgumentNullException.ThrowIfNull(outputPath);
@@ -536,7 +661,11 @@ public static class PhotoStoryComposer
         int w = width & ~1, h = height & ~1;
         var tracked = focal.Confidence > 0 && focal.Aspect > 0;
         var (cx, cy) = tracked ? ImageFocalPointAnalyzer.MapToCanvas(focal, w, h, fill) : (0.5, 0.5);
-        var motion = MotionFilterCompiler.CompileStill(NormalizeMotionKey(motionKey), w, h, MotionFilterCompiler.StandardFps, d, cx, cy, look.MotionStyle);
+        var key = NormalizeMotionKey(motionKey);
+        var style = look.MotionStyle;
+        if (!string.IsNullOrWhiteSpace(depthMapPath) && look.DualLayer && MotionFilterCompiler.IsDualLayerKey(key))
+            style = style with { DepthMaskChain = DepthMaskChain.Build(depthMapPath, w, h, fill, tracked ? focal.X : 0.5, tracked ? focal.Y : 0.5) };
+        var motion = MotionFilterCompiler.CompileStill(key, w, h, MotionFilterCompiler.StandardFps, d, cx, cy, style);
         if (motion is null) return null;
         var frames = MotionFilterCompiler.StillFrameCount(d, MotionFilterCompiler.StandardFps).ToString(Inv);
         var fit = BuildFitChain(w, h, profile.Supersample, fill, tracked ? focal.X : 0.5, tracked ? focal.Y : 0.5, null);
@@ -553,7 +682,7 @@ public static class PhotoStoryComposer
 
     /// <summary><see cref="OverlaySegment(PhotoStoryLook, bool, double)"/> + 출력 해상도(🌫 대기 · 🌟 블룸 레이어 크기). 두 토글이 꺼져 있으면 종전 조각과 동일.</summary>
     public static string OverlaySegment(PhotoStoryLook look, bool cinematicGrade, double durationSec, int width, int height)
-        => MotionFilterCompiler.CompileCinematicOverlay(look.FilmTexture, addVignette: !cinematicGrade, look.LightLeak, durationSec, width, height, look.Atmosphere, look.Bloom) is { Length: > 0 } o ? "," + o : "";
+        => MotionFilterCompiler.CompileCinematicOverlay(look.FilmTexture, addVignette: !cinematicGrade, look.LightLeak, durationSec, width, height, look.Atmosphere, look.Bloom, look.SubtleGrain) is { Length: > 0 } o ? "," + o : "";
 
     /// <summary>
     /// 🎬 AI 동영상 컷 1개 → 스틸 클립과 같은 표준 규격 무음 클립 인자(스트림 정규화).
@@ -774,6 +903,26 @@ public sealed class PhotoStoryService
 
     /// <summary>♻ 컷 캐시 폴더 — null = 캐시 끔(주입 생성자 기본). 앱 기본 생성자는 로컬 앱 데이터 아래 폴더를 쓴다.</summary>
     public string? CutCacheDir { get; init; }
+
+    /// <summary>
+    /// 🧠 2.5D 이중 레이어 깊이 마스크 공급자 — 기본 <see cref="SidecarDepthMapProvider"/>(사진 옆 <c>*.depth.png</c> 가 있을 때만 · 없으면 타원).
+    /// ONNX 깊이 모델 구현을 여기에 꽂으면 피사체 윤곽 마스크로 업그레이드된다. null = 항상 타원.
+    /// </summary>
+    public IDepthMaskProvider? DepthMaskProvider { get; init; } = SidecarDepthMapProvider.Instance;
+
+    /// <summary>깊이 맵 조회 — 공급자 예외·취소 격리(실패 = null → 타원 폴백).</summary>
+    private async Task<string?> SafeDepthMapAsync(string ffmpeg, string imagePath, string workDir, CancellationToken ct)
+    {
+        var provider = DepthMaskProvider;
+        if (provider is null) return null;
+        try
+        {
+            var path = await provider.TryGetDepthMapAsync(ffmpeg, imagePath, workDir, ct).ConfigureAwait(false);
+            return !string.IsNullOrWhiteSpace(path) && File.Exists(path) ? Path.GetFullPath(path) : null;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("PhotoStory.DepthMask", ex); return null; }   // 공급자 예외 격리
+    }
 
     // ♻ 캐시가 켜져 있을 때만 쓰는 분석 결과 메모(소스 지문 → 피사체 좌표 / 색조 통계) — 자막·BGM만 바꾼 재렌더링에서 분석 ffmpeg 호출도 건너뛴다.
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SubjectFocalPoint> _focalMemo = new(StringComparer.Ordinal);
@@ -1041,8 +1190,9 @@ public sealed class PhotoStoryService
             for (var i = 0; i < n; i++) if (audible[i]) clipAudio.Add(new CutSourceAudio(i, Path.GetFullPath(cards[i].ImagePath)));
 
             // ① 컷별 클립 제한 병렬 렌더(SemaphoreSlim) — state[0] = 미사용 · state[1] = 첫 실패 번호(-1 = 없음) · state[2] = 완료 수 · state[3] = 피사체 추적 장수 · state[4] = ♻ 캐시 적중 수
+            //    · state[5] = 🧠 깊이 맵 마스크 컷 수
             var look = PhotoStoryLook.From(project);   // 🎬 순수 로컬 시네마틱 룩(CPU 필터만)
-            var state = new[] { -1, -1, 0, 0, 0 };
+            var state = new[] { -1, -1, 0, 0, 0, 0 };
             var cacheDir = CutCacheDir;
             progress?.Report(new PhotoStoryProgress("사진 클립 렌더", 0, n));
             var limit = CutRenderConcurrency(profile.FastPreview);
@@ -1059,6 +1209,7 @@ public sealed class PhotoStoryService
                     {
                         var media = Path.GetFullPath(cards[i].ImagePath);
                         string[]? args;
+                        string? depthMap = null;
                         if (cards[i].IsVideo)
                         {
                             var lowRes = !profile.FastPreview && await SafeLowResVideoAsync(videoProber, cards[i], ffmpeg, media, ct).ConfigureAwait(false);   // 🎬 ≤768×432 AI 영상 = cas 0.48
@@ -1068,12 +1219,18 @@ public sealed class PhotoStoryService
                         {
                             var focal = await SafeFocalAsync(focalAnalyzer, ffmpeg, media, workDir, ct).ConfigureAwait(false);   // 🎯 피사체 중심(실패 = 정중앙)
                             if (focal.Confidence > 0 && focal.Aspect > 0 && !focal.IsCenter) Interlocked.Increment(ref state[3]);
-                            args = PhotoStoryComposer.BuildStillClipArgs(media, PhotoStoryComposer.InCutMotionKey(cards, i),
-                                cards[i].DurationSec, w, h, project.CinematicGrade, clips[i], profile, project.FillFrame, focal, toneFilters[i], look);   // 🎥 다이내믹 · 🤲 핸드헬드 · 🎞 오버레이
+                            var motionKey = PhotoStoryComposer.InCutMotionKey(cards, i);
+                            depthMap = look.DualLayer && MotionFilterCompiler.IsDualLayerKey(motionKey)
+                                ? await SafeDepthMapAsync(ffmpeg, media, workDir, ct).ConfigureAwait(false) : null;   // 🧠 깊이 맵(없으면 타원 폴백)
+                            if (depthMap is not null) Interlocked.Increment(ref state[5]);
+                            args = PhotoStoryComposer.BuildStillClipArgs(media, motionKey,
+                                cards[i].DurationSec, w, h, project.CinematicGrade, clips[i], profile, project.FillFrame, focal, toneFilters[i], look, depthMap);   // 🎥 다이내믹 · 🤲 핸드헬드 · 🎞 오버레이
                         }
                         // ♻ 컷 캐시 — (소스 지문 + 렌더 인자) 키 적중이면 ffmpeg 생략. 자막·BGM·아웃트로는 인자에 없어 그것만 바꾼 재렌더링은 전부 적중.
+                        //    🧠 깊이 맵을 쓴 컷은 깊이 맵 지문도 키에 합친다(같은 경로의 깊이 맵을 다시 만들어도 낡은 컷을 재사용하지 않게).
                         var key = args is not null && cacheDir is not null && PhotoStoryCutCache.SourceFingerprint(media) is { } fp
-                            ? PhotoStoryCutCache.ComputeKey(fp, args, media, clips[i]) : null;
+                                  && (depthMap is null || PhotoStoryCutCache.SourceFingerprint(depthMap) is not null)
+                            ? PhotoStoryCutCache.ComputeKey(depthMap is null ? fp : fp + "|" + PhotoStoryCutCache.SourceFingerprint(depthMap), args, media, clips[i]) : null;
                         if (key is not null && PhotoStoryCutCache.TryRestore(cacheDir!, key, clips[i]))
                         {
                             ok = true;
@@ -1110,6 +1267,7 @@ public sealed class PhotoStoryService
             var stitcher = _stitcherFactory(BuildBrandOutro(project));
             stitcher.FastPreview = profile.FastPreview;   // ⚡ 프리뷰 = 1패스 loudnorm · ultrafast 세그먼트/자막 번인
             stitcher.StillSequenceSource = true;          // 🖼 스틸 시퀀스 — 터보 선예도(cas 0.48) 대상 아님(기본 0.35 유지)
+            stitcher.KineticCaptions = project.KineticCaptions;   // 💬 모션 자막(페이드인 + 슬라이드업 · 균형 줄바꿈) — OFF = 종전 고정 자막
             if (clipAudio.Count > 0) stitcher.CutSourceAudio = clipAudio;   // 🎙 소리가 있는 영상 컷만 원본 오디오 베드로(4트랙 마스터)
             if (profile.FastPreview)
             {
@@ -1133,6 +1291,7 @@ public sealed class PhotoStoryService
             if (state[3] > 0) tail += " · 🎯 피사체 프레이밍 " + state[3].ToString(inv) + "장";
             if (harmonized > 0) tail += " · 🎨 색감 통일 " + harmonized.ToString(inv) + "컷";
             if (state[4] > 0) tail += " · ♻ 컷 캐시 " + state[4].ToString(inv) + "컷 재사용";
+            if (state[5] > 0) tail += " · 🧠 깊이 맵 2.5D " + state[5].ToString(inv) + "컷";
             delivered = true;
             if (profile.FastPreview) return new PhotoStoryResult(true, r.OutputPath, head + r.Message + tail, n, elapsed);
 

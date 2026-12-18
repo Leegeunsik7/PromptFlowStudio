@@ -802,4 +802,177 @@ public sealed partial class FFmpegVideoStitchService
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { }
         SweepStaleSessionDirs(full);   // 🧪 강제 종료로 남은 샌드박스 세션
     }
+
+    // ───────────── 💬 CF급 모션 자막(Kinetic Text) — ASS 페이드인 + 미세 슬라이드업 · 어절 단위 균형 줄바꿈 ─────────────
+
+    /// <summary>
+    /// 💬 모션 자막(기본 false = 종전 SRT + <c>force_style</c> 고정 자막과 인자·문구까지 동일). true 면 번인 시 같은 스타일의 ASS 를 만들어
+    /// 자막마다 <see cref="KineticFadeInMs"/> 페이드인 + <see cref="KineticSlideUp"/> 단위 슬라이드업으로 등장시키고, 긴 1줄 자막은
+    /// <see cref="BalanceCaptionLines"/> 로 어절 단위 균형 2줄을 만든다(합본 옆 .srt 도 같은 문구). ASS 기록·번인 실패는 종전 SRT 번인으로 폴백.
+    /// libass 오버라이드 태그만 쓰므로 추가 디코드·필터 패스가 없다(저사양 부하 동일).
+    /// </summary>
+    public bool KineticCaptions { get; set; }
+
+    /// <summary>등장 페이드인 길이(ms) · 슬라이드업 거리(ASS PlayRes 단위 — PlayResY 288 기준, 1080p ≈ 30px).</summary>
+    public const int KineticFadeInMs = 250, KineticSlideUp = 8;
+    /// <summary>ffmpeg 가 SRT 를 ASS 로 바꿀 때 쓰는 기본 PlayRes(실측 · <c>ffmpeg -i x.srt x.ass</c>) — 같은 값이라 글자 크기·여백이 고정 자막과 같다.</summary>
+    public const int AssPlayResX = 384, AssPlayResY = 288;
+    /// <summary>하단 여백(<see cref="BuildSubtitleForceStyle"/> 의 <c>MarginV</c>) · ffmpeg 기본 좌우 여백.</summary>
+    public const int CaptionMarginV = 68, AssMarginLR = 10;
+    /// <summary>균형 줄바꿈 1줄 상한 — 한글(<see cref="SubtitlePostProcessor.MaxLineChars"/>) · 라틴.</summary>
+    public const int KineticLatinLineChars = 42;
+    /// <summary>모션 자막 임시 ASS 접미사(합본 옆 · 번인 후 삭제).</summary>
+    public const string KineticAssSuffix = ".kinetic.ass";
+
+    /// <summary>자막 1개 등장 태그 — 하단 중앙(an2) 기준점에서 <see cref="KineticSlideUp"/> 아래 → 제자리로 <see cref="KineticFadeInMs"/> 동안 이동 + 페이드인.</summary>
+    public static string KineticOverrideTag()
+    {
+        var inv = CultureInfo.InvariantCulture;
+        var x = (AssPlayResX / 2).ToString(inv);
+        var y = AssPlayResY - CaptionMarginV;
+        var ms = KineticFadeInMs.ToString(inv);
+        return "{\\fad(" + ms + ",0)\\move(" + x + "," + (y + KineticSlideUp).ToString(inv) + "," + x + "," + y.ToString(inv) + ",0," + ms + ")}";
+    }
+
+    /// <summary>ASS 타임코드 <c>H:MM:SS.cc</c>(센티초 반올림 · 음수 0).</summary>
+    public static string FormatAssTime(double seconds)
+    {
+        var cs = (long)Math.Round(Math.Max(0, double.IsFinite(seconds) ? seconds : 0) * 100.0, MidpointRounding.AwayFromZero);
+        var h = cs / 360_000; cs -= h * 360_000;
+        var m = cs / 6000; cs -= m * 6000;
+        var s = cs / 100; cs -= s * 100;
+        var inv = CultureInfo.InvariantCulture;
+        return h.ToString(inv) + ":" + m.ToString("00", inv) + ":" + s.ToString("00", inv) + "." + cs.ToString("00", inv);
+    }
+
+    /// <summary>
+    /// 💬 모션 자막 ASS 본문 — 타임라인은 <see cref="SubtitleGeneratorService.BuildSrt"/> 와 같은 규칙(앞 컷 길이 누적 · 빈 문구 컷은 시간만 소비).
+    /// 스타일은 <see cref="BuildSubtitleForceStyle"/> 와 같은 값(하단 중앙 · 흰 글씨 · 반투명 다크 박스). 자막이 없으면 빈 문자열.
+    /// </summary>
+    public static string BuildKineticAss(IReadOnlyList<SubtitleCut> cuts, string fontFamily)
+    {
+        ArgumentNullException.ThrowIfNull(cuts);
+        var inv = CultureInfo.InvariantCulture;
+        var events = new StringBuilder(cuts.Count * 96);
+        var tag = KineticOverrideTag();
+        var start = 0.0;
+        for (var i = 0; i < cuts.Count; i++)
+        {
+            var dur = cuts[i].DurationSec > 0 && double.IsFinite(cuts[i].DurationSec) ? cuts[i].DurationSec : 0;
+            var text = AssText(cuts[i].Script);
+            if (text.Length > 0 && dur > 0)
+                events.Append("Dialogue: 0,").Append(FormatAssTime(start)).Append(',').Append(FormatAssTime(start + dur)).Append(",Default,,0,0,0,,").Append(tag).Append(text).Append('\n');
+            start += dur;
+        }
+        if (events.Length == 0) return "";
+        var sb = new StringBuilder(640 + events.Length);
+        sb.Append("[Script Info]\nScriptType: v4.00+\nPlayResX: ").Append(AssPlayResX.ToString(inv)).Append("\nPlayResY: ").Append(AssPlayResY.ToString(inv))
+          .Append("\nScaledBorderAndShadow: yes\nWrapStyle: 0\nYCbCr Matrix: None\n\n[V4+ Styles]\n")
+          .Append("Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n")
+          .Append("Style: Default,").Append(SanitizeStyleValue(fontFamily)).Append(",16,&H00FFFFFF,&H00FFFFFF,&H73000000,&H73000000,0,0,0,0,100,100,0,0,3,6,0,2,")
+          .Append(AssMarginLR.ToString(inv)).Append(',').Append(AssMarginLR.ToString(inv)).Append(',').Append(CaptionMarginV.ToString(inv)).Append(",1\n\n")
+          .Append("[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+          .Append(events);
+        return sb.ToString();
+    }
+
+    // 문구 → ASS 텍스트: 줄 정리(앞뒤 공백 · 빈 줄 제거) → \N 결합. 중괄호는 오버라이드 블록으로 읽히지 않게 전각으로, 역슬래시는 이스케이프로 읽히지 않게 전각으로.
+    private static string AssText(string? script)
+    {
+        if (string.IsNullOrWhiteSpace(script)) return "";
+        var lines = script.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n').Split('\n');
+        var sb = new StringBuilder(script.Length + 8);
+        foreach (var raw in lines)
+        {
+            var line = raw.Trim();
+            if (line.Length == 0) continue;
+            if (sb.Length > 0) sb.Append("\\N");
+            foreach (var ch in line)
+                sb.Append(ch switch { '{' => '｛', '}' => '｝', '\\' => '＼', _ => ch });
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// 💬 어절 단위 균형 줄바꿈 — 한 줄 상한(한글 <see cref="SubtitlePostProcessor.MaxLineChars"/> · 라틴 <see cref="KineticLatinLineChars"/>)을 넘는 문구를
+    /// 두 줄 길이 차가 가장 작은 어절 경계에서 나눈다. 어절이 3개 이상이면 한 줄에 1어절만 남는 분할(외톨이 줄)을 피한다.
+    /// 문장부호 뒤는 우대, 관형격 '의' 뒤는 감점. 상한 이하 · 어절 1개는 그대로(한글은 공백 정리), 줄 구분은 <c>\n</c>.
+    /// </summary>
+    public static string BalanceCaptionLines(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return text ?? "";
+        var flat = CollapseWhitespace(text);
+        var hangul = false;
+        foreach (var ch in flat) if (ch is >= '가' and <= '힣') { hangul = true; break; }
+        var limit = hangul ? SubtitlePostProcessor.MaxLineChars : KineticLatinLineChars;
+        if (flat.Length <= limit) return hangul ? flat : text;
+        var words = 1;
+        foreach (var ch in flat) if (ch == ' ') words++;
+        if (words < 2) return text;
+
+        var best = -1;
+        var bestScore = double.MaxValue;
+        var left = 0;
+        for (var i = 1; i < flat.Length - 1; i++)
+        {
+            if (flat[i] != ' ') continue;
+            left++;
+            int len1 = i, len2 = flat.Length - i - 1, right = words - left;
+            double score = Math.Abs(len1 - len2) + 10.0 * (Math.Max(0, len1 - limit) + Math.Max(0, len2 - limit));
+            if (words >= 3 && (left == 1 || right == 1)) score += 100;   // 외톨이 줄 방지(특히 마지막 줄 1어절)
+            if (len1 > len2) score += 0.25;                              // 동률이면 아랫줄이 긴 피라미드형
+            var last = flat[i - 1];
+            if (last is ',' or '.' or '!' or '?' or '…' or '，' or '。' or ':' or ';') score -= 4;
+            else if (last == '의' && i >= 2 && flat[i - 2] != ' ') score += 3;
+            if (score < bestScore) { bestScore = score; best = i; }
+        }
+        return best < 0 ? text : string.Concat(flat.AsSpan(0, best), "\n", flat.AsSpan(best + 1));
+    }
+
+    /// <summary>자막 컷 전체에 <see cref="BalanceCaptionLines"/> (길이 불변 · 문구만).</summary>
+    public static SubtitleCut[] BalanceCaptionCuts(SubtitleCut[] cuts)
+    {
+        ArgumentNullException.ThrowIfNull(cuts);
+        var r = new SubtitleCut[cuts.Length];
+        for (var i = 0; i < r.Length; i++)
+            r[i] = string.IsNullOrWhiteSpace(cuts[i].Script) ? cuts[i] : cuts[i] with { Script = BalanceCaptionLines(cuts[i].Script) };
+        return r;
+    }
+
+    private static string CollapseWhitespace(string s)
+    {
+        var sb = new StringBuilder(s.Length);
+        var space = false;
+        foreach (var ch in s)
+        {
+            if (char.IsWhiteSpace(ch)) { space = sb.Length > 0; continue; }
+            if (space) { sb.Append(' '); space = false; }
+            sb.Append(ch);
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>모션 자막 ASS 를 합본 옆(<see cref="KineticAssSuffix"/>)에 기록 — 자막이 없거나 실패하면 null(호출자는 SRT 번인으로 폴백).</summary>
+    private string? WriteKineticAss(IReadOnlyList<SubtitleCut> cuts, string outputPath)
+    {
+        string? font;
+        try { font = (SubtitleFontResolver ?? (static () => PromptFlowStudio.Services.Media.FontResolver.FindKoreanFont(bold: false)))(); }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("Stitch.SubtitleFont", ex); font = null; }
+        var body = BuildKineticAss(cuts, SubtitleFontFamilyFor(font));
+        if (body.Length == 0) return null;
+        var full = Path.ChangeExtension(Path.GetFullPath(outputPath), null) + KineticAssSuffix;
+        var tmp = full + ".tmp";
+        try
+        {
+            File.WriteAllText(tmp, body, new UTF8Encoding(false));
+            File.Move(tmp, full, overwrite: true);
+            return full;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            Program.Log("Stitch.KineticAss", ex);
+            TryDelete(tmp);
+            return null;
+        }
+    }
 }

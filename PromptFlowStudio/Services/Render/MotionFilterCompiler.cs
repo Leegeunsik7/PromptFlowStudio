@@ -14,6 +14,11 @@ public readonly record struct StillMotionStyle(bool Dynamic, bool Handheld)
 {
     /// <summary>🧊 2.5D 전경-배경 이중 레이어 패럴랙스(패럴랙스·오빗 프리셋만) — 배경은 느리게·얕게 흐리고 피사체 영역은 더 빠르게 민다. false = 종전 단일 레이어.</summary>
     public bool DualLayer { get; init; }
+    /// <summary>
+    /// 🧠 실제 깊이 맵 마스크 소스 체인(<see cref="IDepthMaskProvider"/> 결과 · 무라벨 · 캔버스 크기 회색조 1프레임 — 흰색 = 전경).
+    /// null = 기하학적 타원 마스크(종전 그래프와 문자열까지 동일). 이중 레이어가 걸리는 컷에서만 쓰인다.
+    /// </summary>
+    public string? DepthMaskChain { get; init; }
     public static StillMotionStyle Classic => default;
     public static StillMotionStyle Cinematic => new(true, true);
 }
@@ -534,7 +539,7 @@ public static class MotionFilterCompiler
             x = "clip(" + x + "+iw*" + Num(HandheldAmpX) + "*(sin(2*PI*on/" + Num(HandheldPeriodX1 * fps) + ")+0.5*sin(2*PI*on/" + Num(HandheldPeriodX2 * fps) + "+1.3)),0,iw-iw/zoom)";
             y = "clip(" + y + "+ih*" + Num(HandheldAmpY) + "*(sin(2*PI*on/" + Num(HandheldPeriodY1 * fps) + "+0.7)+0.5*sin(2*PI*on/" + Num(HandheldPeriodY2 * fps) + "+2.1)),0,ih-ih/zoom)";
         }
-        if (dual) return CompileDualLayer(z, x, y, p, n, width & ~1, height & ~1, fps, fx, fy);
+        if (dual) return CompileDualLayer(z, x, y, p, n, width & ~1, height & ~1, fps, fx, fy, style.DepthMaskChain);
         var f = new StringBuilder(z.Length + x.Length + y.Length + 160);
         f.Append("zoompan=z='").Append(z).Append("':x='").Append(x).Append("':y='").Append(y).Append("':d=").Append(n).Append(":s=")
          .Append((width & ~1).ToString(Inv)).Append('x').Append((height & ~1).ToString(Inv)).Append(":fps=").Append(Num(fps));
@@ -587,22 +592,37 @@ public static class MotionFilterCompiler
     /// [배경] 원래 궤적 + 얕은 <c>gblur</c>(피사계 심도) / [전경] 같은 궤적 × 컷 전체 추가 배율 → 저해상도 타원 마스크(<c>alphamerge</c>)로 전경을 배경 위에 합성.
     /// 같은 x/y 식이 줌에 비례해 이동량이 달라지므로 피사체가 배경보다 빠르게 움직여 깊이감이 생긴다. GPU·VRAM 미사용.
     /// </summary>
-    private static string CompileDualLayer(string z, string x, string y, string p, string n, int w, int h, double fps, double fx, double fy)
+    private static string CompileDualLayer(string z, string x, string y, string p, string n, int w, int h, double fps, double fx, double fy, string? depthMaskChain = null)
     {
         var size = w.ToString(Inv) + "x" + h.ToString(Inv);
         var tailFps = ":fps=" + Num(fps);
         int mw = Math.Max(16, (w / DualMaskDownscale) & ~1), mh = Math.Max(16, (h / DualMaskDownscale) & ~1);
         var frames = int.Parse(n, Inv);
-        var sb = new StringBuilder(z.Length * 2 + x.Length * 2 + y.Length * 2 + 640);
+        var fgZoom = "(" + z + ")*(1+" + Num(DualLayerFgPush) + "*" + p + ")";
+        var sb = new StringBuilder(z.Length * 3 + x.Length * 3 + y.Length * 3 + 640 + (depthMaskChain?.Length ?? 0));
         sb.Append("split=2[pdb][pdf];[pdb]zoompan=z='").Append(z).Append("':x='").Append(x).Append("':y='").Append(y)
           .Append("':d=").Append(n).Append(":s=").Append(size).Append(tailFps).Append(",gblur=sigma=").Append(Num(DualLayerBgBlurSigma)).Append(":steps=1,setsar=1,format=yuv420p[pdbo];")
-          .Append("[pdf]zoompan=z='(").Append(z).Append(")*(1+").Append(Num(DualLayerFgPush)).Append('*').Append(p).Append(")':x='").Append(x).Append("':y='").Append(y)
-          .Append("':d=").Append(n).Append(":s=").Append(size).Append(tailFps).Append(",setsar=1,format=yuva420p[pdfo];")
-          .Append("color=c=black:s=").Append(mw.ToString(Inv)).Append('x').Append(mh.ToString(Inv)).Append(":r=").Append(Num(fps)).Append(":d=").Append(Num(frames / fps + 1))
-          .Append(",format=gray,geq=lum='").Append(DualLayerMaskExpr(fx, fy)).Append("',scale=").Append(w.ToString(Inv)).Append(':').Append(h.ToString(Inv)).Append(":flags=bicubic[pdm];")
-          .Append("[pdfo][pdm]alphamerge[pdfa];[pdbo][pdfa]overlay=0:0:shortest=1,setsar=1,format=yuv420p");
+          .Append("[pdf]zoompan=z='").Append(fgZoom).Append("':x='").Append(x).Append("':y='").Append(y)
+          .Append("':d=").Append(n).Append(":s=").Append(size).Append(tailFps).Append(",setsar=1,format=yuva420p[pdfo];");
+        if (string.IsNullOrWhiteSpace(depthMaskChain))
+        {
+            sb.Append("color=c=black:s=").Append(mw.ToString(Inv)).Append('x').Append(mh.ToString(Inv)).Append(":r=").Append(Num(fps)).Append(":d=").Append(Num(frames / fps + 1))
+              .Append(",format=gray,geq=lum='").Append(DualLayerMaskExpr(fx, fy)).Append("',scale=").Append(w.ToString(Inv)).Append(':').Append(h.ToString(Inv)).Append(":flags=bicubic[pdm];");
+        }
+        else
+        {
+            // 🧠 깊이 맵 마스크 — 캔버스 좌표 깊이 프레임을 전경과 '같은' zoompan 궤적으로 저해상도(1/12) 추적 → 페더 블러 → 업스케일.
+            //    마스크가 피사체 윤곽을 따라 함께 움직여 타원보다 정확하다. 저해상도 zoompan 이라 추가 비용은 타원 geq 와 같은 수준(VRAM 0).
+            sb.Append(depthMaskChain).Append(",format=gray,zoompan=z='").Append(fgZoom).Append("':x='").Append(x).Append("':y='").Append(y)
+              .Append("':d=").Append(n).Append(":s=").Append(mw.ToString(Inv)).Append('x').Append(mh.ToString(Inv)).Append(tailFps)
+              .Append(",format=gray,gblur=sigma=").Append(Num(DepthMaskFeatherSigma)).Append(":steps=1,scale=").Append(w.ToString(Inv)).Append(':').Append(h.ToString(Inv)).Append(":flags=bicubic[pdm];");
+        }
+        sb.Append("[pdfo][pdm]alphamerge[pdfa];[pdbo][pdfa]overlay=0:0:shortest=1,setsar=1,format=yuv420p");
         return sb.ToString();
     }
+
+    /// <summary>🧠 깊이 맵 마스크 페더 블러 시그마(저해상도 마스크 px) — 윤곽 경계를 부드럽게 해 이중 윤곽(고스트)을 숨긴다.</summary>
+    public const double DepthMaskFeatherSigma = 0.8;
 
     // ───────────── 🎞 시네마틱 마감 오버레이 — 비네팅 · 필름 그레인 · 컷 진입/이탈 라이트 릭 플래시(CPU 필터만 · VRAM 0) ─────────────
 
@@ -684,6 +704,16 @@ public static class MotionFilterCompiler
     /// 그래프 조각(라벨 <c>pb*</c>·<c>pa*</c>)을 포함할 수 있어 <c>-filter_complex</c> 체인 중간에 쓴다.
     /// </summary>
     public static string CompileCinematicOverlay(bool filmTexture, bool addVignette, bool lightLeak, double durationSec, int width, int height, bool atmosphere, bool bloom)
+        => CompileCinematicOverlay(filmTexture, addVignette, lightLeak, durationSec, width, height, atmosphere, bloom, subtleGrain: false);
+
+    /// <summary>🎞 미세 필름 그레인(🏢 기업 신뢰형 프리셋) — 기본 그레인(<c>c0s=5</c>)보다 약한 휘도 노이즈. 같은 필터라 부하 동일.</summary>
+    public const string FilmGrainSubtleFilter = "noise=c0s=3:c0f=t+u";
+
+    /// <summary>
+    /// <see cref="CompileCinematicOverlay(bool, bool, bool, double, int, int, bool, bool)"/> + 🎞 미세 그레인(<paramref name="subtleGrain"/>).
+    /// false 면 8인자 오버로드와 문자열까지 동일.
+    /// </summary>
+    public static string CompileCinematicOverlay(bool filmTexture, bool addVignette, bool lightLeak, double durationSec, int width, int height, bool atmosphere, bool bloom, bool subtleGrain)
     {
         var sb = new StringBuilder(320);
         var validDur = double.IsFinite(durationSec) && durationSec > 0;
@@ -723,7 +753,7 @@ public static class MotionFilterCompiler
         {
             if (addVignette) { if (sb.Length > 0) sb.Append(','); sb.Append(FilmVignetteFilter); }
             if (sb.Length > 0) sb.Append(',');
-            sb.Append(FilmGrainFilter);
+            sb.Append(subtleGrain ? FilmGrainSubtleFilter : FilmGrainFilter);
         }
         return sb.ToString();
     }

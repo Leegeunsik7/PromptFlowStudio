@@ -30,6 +30,19 @@
         <span class="pst-count" data-pst-count="1">@(Vm.Count) / @(PhotoStoryComposer.MaxPhotos)장</span>
     </div>
 
+    <div class="pst-presets" data-pst-presets="1">
+        <span class="pst-lab">🎛 원클릭 스타일</span>
+        @foreach (var sp in PhotoStoryStylePresets.All)
+        {
+            var preset = sp.Preset;
+            <button class="pst-segbtn @(Vm.ActiveStylePreset == preset ? "on" : "")" data-pst-style="@((int)preset)" disabled="@Vm.IsBusy" title="@sp.Hint" @onclick="() => Vm.ApplyStylePreset(preset)">@sp.Label</button>
+        }
+        @if (Vm.ActiveStylePreset == PhotoStoryStylePreset.Custom)
+        {
+            <span class="pst-hint">@(PhotoStoryStylePresets.LabelOf(PhotoStoryStylePreset.Custom))</span>
+        }
+    </div>
+
     <div class="pst-opts">
         <label class="pst-field wide">
             <span class="pst-lab">제목</span>
@@ -78,6 +91,7 @@
                 <label class="pst-check"><input type="checkbox" checked="@Vm.Project.CinematicGrade" disabled="@Vm.IsBusy" @onchange="e => { Vm.Project.CinematicGrade = e.Value is true; Vm.NotifyOptionsChanged(); }" /> 🎨 시네마틱 색보정</label>
                 <label class="pst-check" title="휩 팬 전환 포인트에 Openverse CC0/PDM 전환 효과음을 넣습니다(출처는 결과 폴더 credits.md)"><input type="checkbox" checked="@Vm.Project.TransitionSfx" disabled="@Vm.IsBusy" @onchange="e => { Vm.Project.TransitionSfx = e.Value is true; Vm.NotifyOptionsChanged(); }" /> 🔊 전환 효과음</label>
                 <label class="pst-check"><input type="checkbox" checked="@Vm.Project.BrandOutro" disabled="@Vm.IsBusy" @onchange="e => { Vm.Project.BrandOutro = e.Value is true; Vm.NotifyOptionsChanged(); }" /> 🏁 브랜드 아웃트로 1.5초</label>
+                <label class="pst-check" title="자막이 0.25초 부드럽게 페이드인하며 살짝 떠오르고, 긴 자막은 어절 단위로 균형 있게 두 줄로 나눕니다(마지막 줄에 한 단어만 남지 않게). 끄면 기존 고정 자막"><input type="checkbox" data-pst-kinetic="1" checked="@Vm.Project.KineticCaptions" disabled="@Vm.IsBusy" @onchange="e => { Vm.Project.KineticCaptions = e.Value is true; Vm.NotifyOptionsChanged(); }" /> 💬 모션 자막</label>
             </div>
         </div>
         <div class="pst-field">
@@ -233,6 +247,7 @@
     .pst-btn.big{padding:12px 22px; font-size:13.5px}
     .pst-btn.sm{padding:7px 12px; font-size:11.5px}
     .pst-btn.ghost{background:none}
+    .pst-presets{display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:10px 16px; border-radius:14px; border:1px solid var(--line); background:var(--card)}
     .pst-opts{display:grid; grid-template-columns:repeat(auto-fill,minmax(250px,1fr)); gap:12px; padding:16px; border-radius:16px; border:1px solid var(--line); background:var(--card)}
     .pst-field{display:flex; flex-direction:column; gap:6px; min-width:0}
     .pst-field.wide{grid-column:span 2}

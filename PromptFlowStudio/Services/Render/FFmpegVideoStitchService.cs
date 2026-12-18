@@ -777,13 +777,15 @@ public sealed partial class FFmpegVideoStitchService
 
         // 📝 자막 문구 확정(고유명사 사전 치환 + 한국어 의미 단위 2줄 줄바꿈 — 100% 로컬) → SRT · 번인 · BGM 덕킹 구간이 같은 문구를 공유
         var subCuts = subtitles is not null || burnSubtitles ? (SubtitlePostProcessorOverride ?? SubtitlePostProcessor.Shared).Apply(BuildSubtitleCuts(cuts, burnSubtitles)) : null;
+        // 💬 모션 자막 — 어절 단위 균형 2줄(외톨이 줄 방지). 번인 직전에 같은 문구로 ASS(페이드인 · 슬라이드업)를 만든다. OFF 면 종전과 동일.
+        if (KineticCaptions && subCuts is not null) subCuts = BalanceCaptionCuts(subCuts);
 
         var cropped = false;
         var wantFilter = !string.IsNullOrWhiteSpace(videoFilter);
         // ⚡ 단일 패스 마스터링 — 마스터 필터와 자막 번인이 둘 다 걸리면 `-vf "마스터 필터,subtitles=…"` 한 번의 인코딩으로 끝낸다
         //    (종전: 합본 전체를 두 번 연달아 재인코딩). 자막은 종전과 같이 마스터 필터 '뒤' 해상도에 그려진다. 실패하면 아래 종전 2패스가 그대로 돈다.
         string? srt = null;
-        bool srtWritten = false, burned = false, singlePass = false;
+        bool srtWritten = false, burned = false, singlePass = false, kineticBurned = false;
         if (SinglePassMastering && wantFilter && burnSubtitles && !r.IsVirtual && r.OutputPath is not null)
         {
             var srtPath = SubtitleGeneratorService.SrtPathFor(Path.GetFullPath(outputPath));
@@ -792,7 +794,11 @@ public sealed partial class FFmpegVideoStitchService
             srtWritten = true;
             if (srt is not null)
             {
-                singlePass = cropped = burned = await ApplyFilterAndBurnAsync(r.OutputPath, BuildMasteringVideoFilter(videoFilter, await IsTurboUpscaleAsync(r.OutputPath, videoFilter, ct).ConfigureAwait(false)), srt, ct).ConfigureAwait(false);
+                var master = BuildMasteringVideoFilter(videoFilter, await IsTurboUpscaleAsync(r.OutputPath, videoFilter, ct).ConfigureAwait(false));
+                var ass = KineticCaptions && subCuts is not null ? WriteKineticAss(subCuts, outputPath) : null;   // 💬 실패 = null → SRT
+                try { singlePass = cropped = burned = await ApplyFilterAndBurnAsync(r.OutputPath, master, ass ?? srt, ct).ConfigureAwait(false); }
+                finally { if (ass is not null) TryDelete(ass); }
+                kineticBurned = burned && ass is not null;
                 if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
             }
         }
@@ -873,7 +879,14 @@ public sealed partial class FFmpegVideoStitchService
             else if (r.IsVirtual || r.OutputPath is null) burnSkip = "ffmpeg 부재 — .srt 만 기록";
             else
             {
-                burned = await BurnSubtitlesAsync(r.OutputPath, srt, ct).ConfigureAwait(false);
+                var ass = KineticCaptions && subCuts is not null ? WriteKineticAss(subCuts, outputPath) : null;   // 💬 모션 자막 ASS(실패 = null → SRT)
+                if (ass is not null)
+                {
+                    try { burned = kineticBurned = await BurnSubtitlesAsync(r.OutputPath, ass, ct).ConfigureAwait(false); }
+                    finally { TryDelete(ass); }
+                    if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
+                }
+                if (!burned) burned = await BurnSubtitlesAsync(r.OutputPath, srt, ct).ConfigureAwait(false);   // 종전 고정 자막(모션 자막 실패 시 폴백)
                 if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
                 if (!burned) burnSkip = "ffmpeg 자막 번인 실패";
             }
@@ -921,7 +934,7 @@ public sealed partial class FFmpegVideoStitchService
         if (bgmMixed) msg += " · BGM 믹싱(" + StitchBgm.ClampVolume(bgm!.VolumePct).ToString(System.Globalization.CultureInfo.InvariantCulture) + "%)";
         else if (bgmSkip is not null) msg += " · BGM 생략(" + bgmSkip + ")";
         if (bgmMixed && _lastBgmMastered) msg += duck.Length > 0 ? " · 🎚 BGM 덕킹 −8dB + 리미터" : " · 🎚 마스터 리미터";
-        if (burned) msg += singlePass ? " · 📝 자막 번인(⚡ 마스터 필터와 단일 패스)" : " · 📝 자막 번인";
+        if (burned) msg += (singlePass ? " · 📝 자막 번인(⚡ 마스터 필터와 단일 패스)" : " · 📝 자막 번인") + (kineticBurned ? " · 💬 모션 자막" : "");
         else if (burnSkip is not null) msg += " · 자막 번인 생략(" + burnSkip + ")";
         if (srt is not null) msg += " · 자막 " + Path.GetFileName(srt);
         if (synced > 0) msg += " · ⏱ ffprobe 싱크 보정 " + synced.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷";
@@ -1083,7 +1096,9 @@ public sealed partial class FFmpegVideoStitchService
         f.Append("subtitles=filename=").Append(EscapeFilterPath(srtPath)).Append(":charenc=UTF-8");
         var fontDir = string.IsNullOrWhiteSpace(fontPath) ? null : Path.GetDirectoryName(fontPath);
         if (!string.IsNullOrEmpty(fontDir)) f.Append(":fontsdir=").Append(EscapeFilterPath(fontDir));
-        f.Append(":force_style='").Append(BuildSubtitleForceStyle(SubtitleFontFamilyFor(fontPath))).Append('\'');
+        // 💬 모션 자막 ASS 는 같은 스타일을 파일 안에 담고 있다 — force_style 은 SRT(고정 자막)에만
+        if (!srtPath.EndsWith(".ass", StringComparison.OrdinalIgnoreCase))
+            f.Append(":force_style='").Append(BuildSubtitleForceStyle(SubtitleFontFamilyFor(fontPath))).Append('\'');
         return new[]
         {
             "-y", "-hide_banner", "-loglevel", "error", "-i", videoPath, "-vf", f.ToString(),

@@ -276,6 +276,22 @@ public sealed class PhotoStoryViewModel : IDisposable
         return true;
     }
 
+    /// <summary>🎛 현재 토글 조합과 일치하는 원클릭 스타일 프리셋(없으면 사용자 지정).</summary>
+    public PhotoStoryStylePreset ActiveStylePreset => PhotoStoryStylePresets.Detect(Project);
+
+    /// <summary>🎛 원클릭 시네마틱 스타일 프리셋 적용 — 룩 토글 + (프리셋별) 사진 컷 모션을 한 번에. 실행 취소 1단계.</summary>
+    public bool ApplyStylePreset(PhotoStoryStylePreset preset)
+    {
+        if (IsBusy || preset == PhotoStoryStylePreset.Custom) return false;
+        var moved = PhotoStoryStylePresets.Apply(Project, preset);
+        Commit();
+        SetStatus(PhotoStoryStylePresets.LabelOf(preset) + " 스타일 적용"
+                  + (moved > 0 ? " · 사진 컷 모션 " + moved.ToString(CultureInfo.InvariantCulture) + "장 조정" : "")
+                  + " · 예상 " + EstimatedSeconds.ToString("0.0", CultureInfo.InvariantCulture) + "초");
+        Raise();
+        return true;
+    }
+
     /// <summary>화면에서 프로젝트 옵션(BGM·세로·아웃트로 등)을 바꾼 뒤 호출 — 값 정리 + 알림.</summary>
     public void NotifyOptionsChanged()
     {
