@@ -1,20 +1,18 @@
-# STATUS (2026-12-19) 🔬 포토 스토리 7차 — 세그먼트 캐시 인코더 구분 · 사전 분석 영구 메모 · 업스케일 꼬리 실측
+# STATUS (2026-12-19) ⚡ 포토 스토리 8차 — 색 균형 colorbalance → lutrgb 비트 동일 치환 · 1080p cas 대안 실측(미채택)
 ## 기준
-- `master` eda728c(origin/master·main push 완료) 위 커밋 · push 미실행(결과 확인 후 결정)
+- `master` c8bac58(origin/master·main push 완료) 위 커밋 8106e37 · push 미실행(결과 확인 후 결정)
 ## 변경
-- 🎛 `GpuEncodeRunner.PlanAsync`(RunAsync 와 같은 NVENC 치환 · 길이 라우팅, 카운터 불변) → 세그먼트 키 = 실행 계획 인자(`pfs-seg-v2` · v1 폐기) · 보관은 실제 비트스트림 인코더(x264 SEI 표식)가 계획과 같을 때만(폴백 결과 오표기 차단)
-- 🔎 피사체 · 색조 분석 결과를 컷 캐시 폴더에 `ana_<종류>_<해시(pfs-ana-v1+소스 지문)>.json` 영구 메모(재시작 뒤 캐시 적중 재렌더 = 분석 ffmpeg 16회 → 0회) · `Trim` 상한 포함
-- Bench5: NVENC 감지 1회 선행(앱과 동일 — 렌더마다 새 감지기면 캐시 적중에서 ≈1.5초 왜곡) · 화질 기준본 = eda728c 체인 고정
-## 실측(8컷 자막 · NVENC · BGM · 5회 중앙값 · eda728c 워크트리와 2쌍 교차 · 같은 하네스)
-| | 첫 렌더 | 캐시 적중 재렌더 | 적중 시 분석 끝 | SSIM | PSNR | 프레임 |
+- 🎨 `SceneColorHarmonizer.BuildBalanceShift`: colorbalance(s=m=h=v) = 채널별 `clip(x+round(0.7·v·maxval))`(전체 RGB 큐브 16.7M색 실측 · 채널 간 의존 0) → `lutrgb=r=val+round(k*maxval)…`
+- 비트 동일: ±0.100 전 201값 × rgb24 · yuv420p 왕복 + 커브 · 밴딩 제거 문맥 · 컷 출력 PSNR ∞ · 신규 실 ffmpeg 가드(프레임 MD5 44건)
+- 미채택: lut3d .cube(17/33 사면체 · 컷 CPU 더 높음 · PSNR 50.7dB 보간 오차) · colorchannelmixer/eq(채널 상수 이동 표현 불가)
+- Bench5 `CutFrom/CutTo` 컷 그래프 치환 변형(cas720_25/30 · unsharp5 · casY_usC)
+## 실측(8컷 자막 · NVENC · BGM · 5회 중앙값 · c8bac58 워크트리와 2쌍 교차 · 같은 하네스)
+| | 첫 렌더 | 캐시 적중 재렌더 | 컷 1개 CPU(단일 스레드) | SSIM | PSNR | 프레임 |
 |---|---|---|---|---|---|---|
-| eda728c | 12.81s / 12.44s | 5.33s / 5.20s | 0.50~0.52s | 0.9701 | 44.70 | 569/569 균일 |
-| 7차 | 12.52s / 13.06s(컷 경로 동일 · 차이는 부하 잡음) | **3.66s / 4.12s** | **0.09~0.11s** | 0.9701 | 44.70 | 569/569 균일 |
-- 업스케일 꼬리 분해(단일 스레드 · 5회): 꼬리 1.84s = lanczos 0.23s(13%) + 1080p cas ≈1.6s(87%) — 꼬리는 컷 CPU 의 ≈30%(6차 54~58% 는 묶음 제거 측정)
-- 미채택: 스케일러 교체(bicubic/bilinear/spline/lanczos2/zscale spline16 · 꼬리 −7~+9% · 윤곽 −1~14%) · cas 휘도 전용(컷 CPU 5.14→4.68s −9% · 휘도 비트 동일 · E2E PSNR 44.31 < 44.70)
-- curves+비네팅: YUV↔RGB 왕복은 1회(eq→colorbalance 진입 · vignette→gradfun 복귀)뿐 · colorbalance/curves 가 RGB 전용이라 필수 · 변환 비용 ≤0.27s/컷 — 다음 병목은 colorbalance 자체(≈1.3s/컷)
+| 7차 | 12.67s / 13.09s | 4.65s / 3.03s | 5.56 · 6.77 · 6.75s | 0.9701 | 44.70 | 569/569 균일 |
+| 8차 | **10.74s / 10.63s** | 3.11s / 3.11s(컷 미실행 · 차이는 부하 잡음) | **3.86 · 3.44 · 4.27s** | 0.9701 | 44.70 | 569/569 균일 |
+- 1080p cas 대안(E2E · 3회): cas 720p 0.25 → PSNR 44.49(컷 CPU −0.66s · 윤곽 동등) · 0.30 = 44.51 · unsharp 5×5 = 44.28(사진 윤곽 −5%) · 휘도 cas+색차 unsharp = 44.54 → 전부 44.70 미달 · 종전 유지
 ## 검증
-- Release `-warnaserror` **0W/0E** · 포토 스토리 · 합본 · GPU 관련 352/352 PASS(실 ffmpeg · 신규 7차 10건 · 화질 가드 · 569 프레임 포함)
-- 전체 xUnit **2,464/2,464 PASS**(실 ffmpeg · 16분)
+- Release `-warnaserror` **0W/0E** · 전체 xUnit **2,468/2,468 PASS**(실 ffmpeg · 21분 · 화질 가드 · 569 프레임 포함)
 ## 미검증
 - MAUI 빌드 미실행(BCL 만 사용)
