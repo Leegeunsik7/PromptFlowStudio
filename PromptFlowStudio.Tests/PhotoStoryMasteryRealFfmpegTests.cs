@@ -244,7 +244,7 @@ public sealed class PhotoStoryMasteryRealFfmpegTests : IDisposable
         Assert.True(stats[3]!.Value.R - stats[3]!.Value.B > stats[0]!.Value.R - stats[0]!.Value.B + 0.05, "붉은 컷 채널 편차 측정 이상");
         var filters = SceneColorHarmonizer.Harmonize(stats);
         Assert.Contains("eq=gamma=", filters[1]);
-        Assert.Contains("colorbalance=", filters[3]);
+        Assert.Contains("lutrgb=", filters[3]);
         Assert.Empty(Directory.GetFiles(_dir, "*" + SceneColorHarmonizer.RgbSuffix));
 
         async Task<SceneToneStats[]> RenderAndMeasureAsync(bool harmonize, string name)

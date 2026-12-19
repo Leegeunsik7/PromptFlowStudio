@@ -27,7 +27,7 @@ public readonly record struct SceneToneCorrection(double Gamma, double Contrast,
 ///   ① 각 컷을 FFmpeg 로 64×64 RGB 원시 프레임으로 줄여(디코딩만 위임) 평균 휘도 · 대비 · RGB 채널 편차 · 채도를 BCL 로 계산
 ///   ② 기준 톤 = 전체 컷의 '중앙값'(한두 장의 극단적인 컷이 기준을 끌고 가지 않는다)
 ///   ③ 각 컷을 기준 톤 쪽으로 <see cref="Strength"/> 만큼만 당기고(완전 일치가 아니라 '부드럽게'), 항목별 안전 상한으로 과보정을 막는다
-///   ④ <c>eq=gamma:contrast:saturation</c> + <c>colorbalance</c>(세 톤 영역 균일) 필터 문자열로 컴파일(기준에 이미 가까운 컷은 null — 필터 없음)
+///   ④ <c>eq=gamma:contrast:saturation</c> + 색 균형(<c>colorbalance</c> 세 톤 영역 균일과 비트 동일한 <c>lutrgb</c> 채널 이동) 필터 문자열로 컴파일(기준에 이미 가까운 컷은 null — 필터 없음)
 /// </summary>
 public static class SceneColorHarmonizer
 {
@@ -177,7 +177,7 @@ public static class SceneColorHarmonizer
 
     private static double Round3(double v) => Math.Round(v, 3, MidpointRounding.AwayFromZero);
 
-    /// <summary>보정값 → FFmpeg 필터(<c>eq=…[,colorbalance=…]</c>). 보정이 없으면 null.</summary>
+    /// <summary>보정값 → FFmpeg 필터(<c>eq=…[,lutrgb=…]</c> — 색 균형은 <see cref="BuildBalanceShift"/>). 보정이 없으면 null.</summary>
     public static string? BuildFilter(SceneToneCorrection c)
     {
         if (c.IsIdentity) return null;
@@ -193,13 +193,38 @@ public static class SceneColorHarmonizer
         if (c.Red != 0 || c.Green != 0 || c.Blue != 0)
         {
             if (sb.Length > 0) sb.Append(',');
-            // 암부(s) · 중간(m) · 명부(h) 세 영역에 같은 값 = 채널 전체의 균일 이동(평균 색 편차 보정)
-            string r = c.Red.ToString("0.###", Inv), g = c.Green.ToString("0.###", Inv), b = c.Blue.ToString("0.###", Inv);
-            sb.Append("colorbalance=rs=").Append(r).Append(":gs=").Append(g).Append(":bs=").Append(b)
-              .Append(":rm=").Append(r).Append(":gm=").Append(g).Append(":bm=").Append(b)
-              .Append(":rh=").Append(r).Append(":gh=").Append(g).Append(":bh=").Append(b);
+            sb.Append(BuildBalanceShift(c.Red, c.Green, c.Blue));
         }
         return sb.Length == 0 ? null : sb.ToString();
+    }
+
+    /// <summary>
+    /// <c>colorbalance</c> 세 영역(s · m · h) 균일 값 v 의 실제 효과 = 채널별 정수 이동 <c>clip(x + round(0.7·v·maxval))</c>
+    /// (톤 가중치 s+m+h 가 모든 밝기에서 합 1 · 내부 배율 0.7 — FFmpeg 9.0.2 전체 RGB 큐브 16.7M색 실측 · 채널 간 의존 0).
+    /// </summary>
+    public const decimal ColorBalanceShiftScale = 0.7m;
+
+    /// <summary>
+    /// ⚡ 8차 — 색 균형 이동을 <c>lutrgb</c>(채널별 1D 룩업 · 바이트 조회)로 컴파일. 종전 <c>colorbalance=rs=v:…:bh=v</c>(픽셀마다 부동소수 연산)와
+    /// 출력 비트 동일(±0.100 전 201값 × rgb24 · yuv420p 왕복 + 커브 · 밴딩 제거 문맥 실측 · 컷 출력 PSNR ∞)하면서 컷 CPU(단일 스레드) 5.56 → 3.86초.
+    /// 3D LUT(<c>lut3d</c> .cube 17/33 · 사면체)는 더 느리고(컷 CPU 동일~+8%) 보간 오차(PSNR 50.7dB)로 미채택. <c>colorchannelmixer</c> · <c>eq</c> 는 채널별 상수 이동을 표현할 수 없다.
+    /// 식은 비트 깊이 무관(<c>maxval</c>) · 쉼표 없음(필터 그래프 이스케이프 불필요). 이동 0 채널은 생략(기본 = 항등).
+    /// </summary>
+    public static string BuildBalanceShift(double red, double green, double blue)
+    {
+        var sb = new StringBuilder(64).Append("lutrgb");
+        var n = 0;
+        AppendShift(sb, 'r', red, ref n);
+        AppendShift(sb, 'g', green, ref n);
+        AppendShift(sb, 'b', blue, ref n);
+        return sb.ToString();
+
+        static void AppendShift(StringBuilder sb, char ch, double v, ref int n)
+        {
+            if (v == 0) return;
+            var k = Math.Round((decimal)v, 3, MidpointRounding.AwayFromZero) * ColorBalanceShiftScale;   // 종전 문자열과 같은 3자리 값 기준
+            sb.Append(n++ == 0 ? '=' : ':').Append(ch).Append("=val+round(").Append(k.ToString("0.####", Inv)).Append("*maxval)");
+        }
     }
 
     /// <summary>

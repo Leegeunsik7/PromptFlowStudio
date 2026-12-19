@@ -489,7 +489,11 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
     }
 
     /// <summary>5차 벤치 변형 — 실행 경계 인자 치환(번인 필터 스레드 · 그레인 문자열 · 컷 프리셋/스레드) + 컷 동시 렌더 상한.</summary>
-    private sealed record V5(string Name, int BurnFilterThreads = 0, string? Noise = null, string? CutPreset = null, int CutThreads = 0, int CutFilterThreads = 0, int CutLimit = 0, int BurnThreads = 0, bool NoLayer = false);
+    private sealed record V5(string Name, int BurnFilterThreads = 0, string? Noise = null, string? CutPreset = null, int CutThreads = 0, int CutFilterThreads = 0, int CutLimit = 0, int BurnThreads = 0, bool NoLayer = false,
+                             string? CutFrom = null, string? CutTo = null);
+
+    /// <summary>8차 스틸 업스케일 마감 선예도 대안 — 종전 1080p cas 0.50 꼬리 문자열.</summary>
+    private const string StillTail = ",scale=1920:1080:flags=lanczos," + PhotoStoryComposer.StillUpscaleSharpenFilter;
 
     private static readonly V5[] V5Catalog =
     {
@@ -504,6 +508,11 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
         new("par3", CutLimit: 3), new("par6", CutLimit: 6), new("par8", CutLimit: 8),
         new("par8_th2", CutThreads: 2, CutLimit: 8), new("par8_ft2", CutFilterThreads: 2, CutLimit: 8),
         new("par8_th2_ft2", CutThreads: 2, CutFilterThreads: 2, CutLimit: 8),
+        // 🔬 8차 — 1080p cas 대안: ① cas 를 720p 로 옮긴 뒤 lanczos ② 고속 unsharp ③ 휘도 cas + 색차 unsharp
+        new("cas720_25", CutFrom: StillTail, CutTo: ",cas=strength=0.25,scale=1920:1080:flags=lanczos"),
+        new("cas720_30", CutFrom: StillTail, CutTo: ",cas=strength=0.30,scale=1920:1080:flags=lanczos"),
+        new("unsharp5", CutFrom: StillTail, CutTo: ",scale=1920:1080:flags=lanczos,unsharp=5:5:0.35:3:3:0.3"),
+        new("casY_usC", CutFrom: StillTail, CutTo: StillTail + ":planes=1,unsharp=3:3:0:3:3:0.3"),
     };
 
     private static string StageOf(string output)
@@ -525,6 +534,11 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
         {
             if (v.Noise is not null && a[i] is "-vf" or "-filter_complex") a[i + 1] = a[i + 1].Replace(Grain, v.Noise, StringComparison.Ordinal);
             if (stage == "cut" && v.CutPreset is not null && a[i] == "-preset" && a[i + 1] == PhotoStoryRenderProfile.IntermediatePreset) a[i + 1] = v.CutPreset;
+            if (stage == "cut" && v.CutFrom is not null && a[i] == "-filter_complex")
+            {
+                Assert.Contains(v.CutFrom, a[i + 1], StringComparison.Ordinal);   // 치환 대상이 없으면 변형이 앱과 같은 그래프를 잰다
+                a[i + 1] = a[i + 1].Replace(v.CutFrom, v.CutTo, StringComparison.Ordinal);
+            }
         }
         if (stage == "cut" && v.CutThreads > 0) a.Insert(a.Count - 1, "-threads");
         if (stage == "cut" && v.CutThreads > 0) a.Insert(a.Count - 1, v.CutThreads.ToString(Inv));

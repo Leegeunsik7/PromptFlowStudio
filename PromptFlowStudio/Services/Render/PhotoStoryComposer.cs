@@ -690,6 +690,8 @@ public static class PhotoStoryComposer
     /// 🔬 7차 실측(미채택): 업스케일 꼬리 단일 스레드 CPU 1.84초 = lanczos 0.23(13%) + 1080p cas ≈1.6(87%) — 병목은 스케일러가 아니라 cas.
     /// 스케일러 교체(bicubic · bilinear · spline · lanczos2 · zscale spline16)는 꼬리 −7%~+9%(잡음 수준)에 윤곽 −1~14%.
     /// <c>planes=1</c>(휘도만)은 꼬리 −32% · 휘도 비트 동일이지만 E2E(종전 무손실 기준본 대비) PSNR 44.70 → 44.31dB 로 기준 미달.
+    /// 🔬 8차 실측(미채택 · 8컷 NVENC BGM 3회 · 같은 기준본): cas 720p 이동(0.25 → lanczos) 컷 CPU −0.66초 · 윤곽(격자 93.3 / 사진 13.00 vs 91.3 / 12.93) 동등이나 E2E PSNR 44.49 ·
+    /// 0.30 = 44.51 · unsharp 5×5(0.35/0.3) 컷 CPU −0.88초 · 사진 윤곽 −5% · PSNR 44.28 · 휘도 cas + 색차 unsharp = SSIM 0.9703 · PSNR 44.54 — 모두 44.70 미달.
     /// </summary>
     public const string StillUpscaleSharpenFilter = "cas=strength=0.50";
 

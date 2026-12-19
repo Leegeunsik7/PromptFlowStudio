@@ -545,10 +545,11 @@ public sealed class PhotoStoryMasteryTests : IDisposable
         {
             CultureInfo.CurrentCulture = new CultureInfo("de-DE");   // 소수점 쉼표 문화권에서도 필터 문자열은 점
             // 색 균형은 암부·중간·명부 세 영역에 같은 값(중간 톤만 걸면 FFmpeg 실측상 평균 색조가 움직이지 않는다)
-            Assert.Equal("eq=gamma=1.25:saturation=1.1,colorbalance=rs=-0.07:gs=0:bs=0.065:rm=-0.07:gm=0:bm=0.065:rh=-0.07:gh=0:bh=0.065", SceneColorHarmonizer.BuildFilter(new SceneToneCorrection(1.25, 1, 1.1, -0.07, 0, 0.065)));
+            // ⚡ 8차: colorbalance(세 영역 균일 v) = 채널별 clip(x+round(0.7·v·maxval)) → lutrgb(비트 동일 · 실측은 PhotoStoryEighthPassTests)
+            Assert.Equal("eq=gamma=1.25:saturation=1.1,lutrgb=r=val+round(-0.049*maxval):b=val+round(0.0455*maxval)", SceneColorHarmonizer.BuildFilter(new SceneToneCorrection(1.25, 1, 1.1, -0.07, 0, 0.065)));
             Assert.Equal("eq=contrast=0.95", SceneColorHarmonizer.BuildFilter(new SceneToneCorrection(1, 0.95, 1, 0, 0, 0)));
             Assert.Equal("eq=gamma=0.9:contrast=1.05:saturation=0.92", SceneColorHarmonizer.BuildFilter(new SceneToneCorrection(0.9, 1.05, 0.92, 0, 0, 0)));
-            Assert.Equal("colorbalance=rs=0:gs=0.02:bs=0:rm=0:gm=0.02:bm=0:rh=0:gh=0.02:bh=0", SceneColorHarmonizer.BuildFilter(new SceneToneCorrection(1, 1, 1, 0, 0.02, 0)));
+            Assert.Equal("lutrgb=g=val+round(0.014*maxval)", SceneColorHarmonizer.BuildFilter(new SceneToneCorrection(1, 1, 1, 0, 0.02, 0)));
             Assert.Null(SceneColorHarmonizer.BuildFilter(SceneToneCorrection.Identity));
         }
         finally { CultureInfo.CurrentCulture = saved; }
