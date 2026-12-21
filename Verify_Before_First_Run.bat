@@ -3,6 +3,8 @@ rem ============================================================================
 rem  PromptFlow Studio - first GPU render pre-flight smoke (~3 s, read-only)
 rem   [1] Release exe present   [2] comfy_wan_cli.py present + --turbo support
 rem   [3] ffmpeg h264_nvenc real 1-second hardware encode (output discarded)
+rem   [4] photo story default still tail: 720p cas=strength=0.25 then lanczos 1080p
+rem       (1 frame, output discarded) + libass "subtitles" filter for motion captions
 rem  Exit code = number of FAIL items (0 = ready). WARN does not fail.
 rem  Overrides: PFS_WAN_CLI = cli script path, PFS_FFMPEG = ffmpeg.exe path
 rem ============================================================================
@@ -60,6 +62,22 @@ if not defined FF (
         set /a FAILS+=1
     ) else (
         echo  [OK  ] 3. ffmpeg NVENC  : h264_nvenc 1 s 720p hardware encode passed ^(!FF!^)
+    )
+)
+
+rem ---- [4] photo story still tail + caption filter ------------------------------
+if defined FF (
+    "!FF!" -hide_banner -loglevel error -f lavfi -i "testsrc2=size=1280x720:rate=30" -frames:v 1 -vf "cas=strength=0.25,scale=1920:1080:flags=lanczos" -f null - >nul 2>&1
+    if errorlevel 1 (
+        echo  [FAIL] 4. Still tail    : cas=strength=0.25,scale=1920:1080:flags=lanczos failed ^(ffmpeg too old - cas needs 5.0+^)
+        set /a FAILS+=1
+    ) else (
+        "!FF!" -hide_banner -filters 2>nul | findstr /r /c:" subtitles " >nul 2>&1
+        if errorlevel 1 (
+            echo  [WARN] 4. Still tail    : 720p cas -^> lanczos 1080p OK, but no libass "subtitles" filter ^(captions will not burn - delivery gate reports it^)
+        ) else (
+            echo  [OK  ] 4. Still tail    : 720p cas 0.25 -^> lanczos 1080p + libass subtitles
+        )
     )
 )
 
