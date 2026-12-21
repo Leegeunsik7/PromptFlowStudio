@@ -927,9 +927,12 @@ public sealed partial class FFmpegVideoStitchService
         }
         // 🏁 선택형 브랜드 엔딩 아웃트로(1.5초 다크 네이비 카드) — 자막 번인 '이후' 마지막 컷 뒤에 덧붙임. 실패는 원본 유지.
         var appended = false;
+        var outroOutcome = BrandOutroOutcome.Failed;
+        var outroTimeout = OutroTimeout ?? DefaultOutroTimeout(TotalDurationOf(cuts));
         if (outro is not null && r.OutputPath is not null)
         {
-            appended = await AppendBrandOutroAsync(r.OutputPath, outro, muxed || clipMixed, ct).ConfigureAwait(false);
+            outroOutcome = await AppendBrandOutroAsync(r.OutputPath, outro, muxed || clipMixed, outroTimeout, ct).ConfigureAwait(false);
+            appended = outroOutcome == BrandOutroOutcome.Appended;
             if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
             if (bgm is not null && bgmSkip is null)
             {
@@ -973,7 +976,7 @@ public sealed partial class FFmpegVideoStitchService
         if (srt is not null) msg += " · 자막 " + Path.GetFileName(srt);
         if (synced > 0) msg += " · ⏱ ffprobe 싱크 보정 " + synced.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷";
 
-        if (outro is not null) msg += appended ? (bgmMixed ? " · 🏁 브랜드 아웃트로 1.5초(BGM 연장·페이드아웃)" : " · 🏁 브랜드 아웃트로 1.5초") : " · 브랜드 아웃트로 생략(ffmpeg 합성 실패)";
+        if (outro is not null) msg += OutroMessageOf(outroOutcome, bgmMixed, outroTimeout);
         return r with { Message = msg, SubtitlePath = srt, AudioMuxed = muxed, BgmMixed = bgmMixed, SubtitlesBurned = burned, SfxMixed = sfxMixed, OutroAppended = appended, ClipAudioMixed = clipMixed };
     }
 

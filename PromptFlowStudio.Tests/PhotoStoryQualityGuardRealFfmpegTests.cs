@@ -137,7 +137,7 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
     private static async Task<(PhotoStoryResult Result, double Seconds)> RenderAsync(string ff, PhotoStoryProject project, string output, GpuEncodeRunner gpu,
                                                                                      PhotoStoryRenderProfile profile, bool intermediate, StringBuilder? diag, bool lossless = false,
                                                                                      StitchBgm? bgm = null, bool baseline = false, int cutLimit = 0, string? cacheDir = null, bool atmosphereLayers = true,
-                                                                                     Action<string, string, double, double>? span = null, Stopwatch? clock = null)
+                                                                                     Action<string, string, double, double>? span = null, Stopwatch? clock = null, TimeSpan? outroTimeout = null)
     {
         // ⏱ 비-ffmpeg 단계 타임라인(프로브 · 라우드니스 · 분석 · 진행 보고) — span(단계, 이름, 시작초, 끝초). 없으면 그대로 통과.
         async Task<T> Timed<T>(string stage, string name, Func<Task<T>> body)
@@ -189,6 +189,7 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
         })
         {
             BrandOutroProvider = () => outro,
+            OutroTimeout = outroTimeout,
             SegmentEncodePlanner = (e, a, c) => gpu.PlanAsync(e, lossless ? Lossless(a) : a, c),   // 앱 기본 실행기와 같은 인코더별 세그먼트 캐시 키
             ParallelAudioMastering = !baseline,   // baseline = dceaeaa 동작(BGM 직렬 믹스)
             DurationProber = async (f, v, c) => await Timed("x:dur", Path.GetFileName(v), async () => (await MediaProbeCache.Shared.GetAsync(f, v, c))?.DurationSec),
@@ -1262,6 +1263,73 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
             Assert.False(File.Exists(output + ".outro2.txt"));
         }
         finally { Directory.Delete(blocker, recursive: true); }
+    }
+
+    /// <summary>
+    /// 🧯 17차 — 손상 로고 PNG 로 아웃트로 ffmpeg 가 멈추던 문제(<c>-loop 1</c> 입력이 디코드 실패로 끝나지 않음 · 실측 15초 타임아웃까지 무한 대기) 차단 실측.
+    /// "text": 헤더 검사로 사전 차단(아웃트로 ffmpeg 미실행). "idat": 헤더는 정상(시그니처 · IHDR · IEND)이나 IDAT 가 손상돼 검사를 통과 →
+    /// 실제 ffmpeg 가 멈추고 아웃트로 타임아웃(8초)이 프로세스를 종료. 두 경우 모두 본편 569 프레임 유지 · '⚠ 브랜드 아웃트로 누락' 납품 불가 ·
+    /// 요약 순서(판정 → ♻ → 🎞 → 🧠) 각 1회 · 임시 산출물(.outro.mp4 · 문구 파일) 없음.
+    /// </summary>
+    [Theory]
+    [InlineData("text")]
+    [InlineData("idat")]
+    public async Task RealFfmpeg_Hybrid_CorruptLogo_OutroGuarded_NoHang_Frames569_OutroMissing(string kind)
+    {
+        var ff = Ffmpeg();
+        if (ff is null || !File.Exists(Ffprobe(ff))) return;
+        var project = await MakeOutroProjectAsync(ff, "ai17" + kind + "_");
+        var logo = Path.Combine(_dir, "logo17_" + kind + ".png");
+        if (kind == "text") File.WriteAllText(logo, "not a png");
+        else
+        {
+            var good = Path.Combine(_dir, "logo17_good.png");
+            var mk = await RunAsync(ff, ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=0xFF6A00:s=64x64", "-frames:v", "1", good]);
+            Assert.True(mk.Code == 0, mk.Err);
+            var g = File.ReadAllBytes(good);
+            var bad = new byte[40];
+            var idat = new List<byte> { 0, 0, 0, (byte)bad.Length, (byte)'I', (byte)'D', (byte)'A', (byte)'T' };
+            idat.AddRange(bad);
+            idat.AddRange(new byte[4]);   // CRC(무의미)
+            File.WriteAllBytes(logo, [.. g.AsSpan(0, 33).ToArray(), .. idat, .. g.AsSpan(g.Length - 12).ToArray()]);
+        }
+        Assert.Equal(kind == "idat", BrandOutro.IsLogoFileValid(logo));               // text = 사전 차단 · idat = 검사 통과(타임아웃이 막는다)
+        project.OutroLogoPath = logo;
+
+        var output = Path.Combine(_dir, "cl17" + kind + ".mp4");
+        var timeout = TimeSpan.FromSeconds(8);
+        var (res, sec) = await RenderAsync(ff, project, output, AppGpu(ff, enabled: true), PhotoStoryRenderProfile.MasterFor(project), intermediate: true, null,
+                                           cacheDir: Path.Combine(_dir, "cl17cache" + kind), outroTimeout: timeout);
+        Assert.True(res.Ok, res.Message);                                                                     // 부분 구제 — 본편은 살린다
+        var d = res.Delivery;
+        Assert.NotNull(d);
+        Assert.False(d!.IsDeliverable, res.Message);
+        Assert.Equal(PhotoStoryDeliveryIssue.OutroMissing, d.Issues);
+
+        var frames = await CountFramesAsync(ff, output);
+        var (distinct, uniform) = await PtsIntegrityAsync(ff, output);
+        _output.WriteLine("cl17" + kind + " frames=" + frames.ToString(Inv) + " uniform=" + uniform + " render=" + sec.ToString("0.00", Inv) + "s summary=" + d.SummaryKo);
+        Assert.Equal(ExpectedFrames, frames);
+        Assert.Equal(frames, distinct);
+        Assert.True(uniform, "cl17 PTS 간격 불균일");
+        var frameNote = "🎞 프레임 " + ExpectedFrames.ToString(Inv) + "/" + ExpectedFrames.ToString(Inv) + " 균일";
+        Assert.Equal(frameNote, d.FrameNoteKo);
+        Assert.Equal("♻ 캐시 적중 0/8컷 · 재렌더 8/8컷(적중률 0%)", d.CacheNoteKo);
+        Assert.Equal(OutroDepthNote, d.DepthNoteKo);
+        const string verdict = "⚠ 납품 전 확인 필요 — 브랜드 아웃트로 누락";
+        Assert.Equal(verdict + " · " + d.CacheNoteKo + " · " + d.FrameNoteKo + " · " + d.DepthNoteKo, d.SummaryKo);
+        Assert.EndsWith(" · " + d.SummaryKo, res.Message, StringComparison.Ordinal);
+        var skip = kind == "text" ? "브랜드 아웃트로 생략(로고 이미지 손상 — 합성 사전 차단)" : "브랜드 아웃트로 생략(합성 시간 초과 8초)";
+        foreach (var note in new[] { verdict, d.CacheNoteKo, d.FrameNoteKo, d.DepthNoteKo, skip }) Assert.Equal(1, Count(res.Message, note));
+        Assert.Equal(0, Count(res.Message, "ffmpeg 합성 실패"));
+        Assert.Equal(0, Count(res.Message, "🏁 브랜드 아웃트로 1.5초"));
+        Assert.Equal(0, Count(res.Message, "✅ 납품 검수 통과"));
+        Assert.Contains("📝 자막 번인", res.Message, StringComparison.Ordinal);
+        Assert.Contains("🧠 깊이 맵 2.5D 1컷", res.Message, StringComparison.Ordinal);
+
+        Assert.False(File.Exists(output + FFmpegVideoStitchService.OutroTempSuffix));                         // 🧯 잔여물 없음
+        Assert.False(File.Exists(output + ".outro1.txt"));
+        Assert.False(File.Exists(output + ".outro2.txt"));
     }
 
     /// <summary>15·16차 공용 — mp4 2컷 + 스틸 6컷 · 자막 · 깊이 맵(정상 1 · 손상 1) · 듀얼 레이어 · 브랜드 아웃트로 요청.</summary>
