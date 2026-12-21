@@ -117,7 +117,7 @@ public sealed class PhotoStoryFourteenthPassTests : IDisposable
         Assert.Equal("♻ 캐시 적중 3/5컷 · 재렌더 2/5컷(적중률 60%)", r.CacheNoteKo);
         Assert.EndsWith(" · " + r.CacheNoteKo, r.SummaryKo, StringComparison.Ordinal);
         Assert.Same(r, PhotoStoryDeliveryGate.WithCacheNote(r, true, 5, 5));                                     // 두 번 불러도 1회
-        Assert.False(Reused.IsMatch(r.SummaryKo));                                                                // 렌더 문구 파서(♻ 컷 캐시 N컷 재사용)와 겹치지 않음
+        Assert.DoesNotMatch(Reused, r.SummaryKo);                                                        // 렌더 문구 파서(♻ 컷 캐시 N컷 재사용)와 겹치지 않음
         Assert.Equal("♻ 캐시 적중 0/8컷 · 재렌더 8/8컷(적중률 0%)", PhotoStoryDeliveryGate.WithCacheNote(Pass(), true, 0, 8).CacheNoteKo);
         Assert.Equal("♻ 캐시 적중 8/8컷 · 재렌더 0/8컷(적중률 100%)", PhotoStoryDeliveryGate.WithCacheNote(Pass(), true, 9, 8).CacheNoteKo);   // 과대 집계 = 전체로 자름
         Assert.Equal("♻ 캐시 적중 1/8컷 · 재렌더 7/8컷(적중률 13%)", PhotoStoryDeliveryGate.WithCacheNote(Pass(), true, 1, 8).CacheNoteKo);  // 12.5 → 13(반올림 고정)
