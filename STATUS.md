@@ -1,20 +1,22 @@
-# STATUS (2026-12-21) ⚡ 포토 스토리 9차 — 스틸 선예도 720p cas 0.25 → lanczos(1080p 직접 렌더 기준 재평가)
+# STATUS (2026-12-21) 🛡 포토 스토리 10차 — 측정 출처 고정 · 납품 게이트/첫 실행 점검 9차 기본값 정합
 ## 기준
-- `master` 2e342b9 위 코드 커밋 0c6af16 · push 미실행
-## 변경
-- 🖼 `PhotoStoryComposer.BuildUpscaleTail`: 스틸 컷 = `cas=0.25`(720p) → `scale…lanczos`(신규 `StillPreUpscaleSharpenFilter`) · 영상 카드 종전(업스케일 → cas 0.35)
-- 8차 비교의 한계(기준본 자체가 1080p cas 0.50) → 기준본을 1080p 직접 렌더(무손실 · 다운스케일 없음)로 교체한 Bench9(`PFS_QG_BENCH9`=1)
-- 🔬 미채택(주석 기록): curves+색 이동 단일 lutrgb 합성(비트 동일 · 컷 CPU −0.8% = 잡음) · vignette YUV 이동(PSNR 39.3dB)
-## 실측
-| 1080p 직접 렌더 대비(Bench9 · 8컷 569프레임) | 8차(1080p cas 0.50) | 9차(720p cas 0.25) |
+- 0c6af16 · eb21993 → origin/master · origin/main push 완료 · `artifacts/pfs9` 삭제
+## 대표 수치(Bench5 앱 경로 · 자막 8컷 NVENC · 8차 2e342b9 ↔ 9차 eb21993 교차 5쌍 · 각 N=5 중앙값)
+| 지표 | 8차 | 9차 |
 |---|---|---|
-| 사진 SSIM / PSNR / 중앙 SSIM / 윤곽 | 0.9646 / 37.28 / 0.9576 / 10.68 | **0.9671 / 37.34 / 0.9599 / 10.70**(원본 9.48) |
-| 가는 격자 SSIM / PSNR / 윤곽 | 0.7229 / 23.66 / 107.1 | **0.7263 / 23.66 / 108.8**(원본 127.0) |
-| 컷 1개 CPU(단일 스레드) | 4.28s | **3.24s(−1.04)** |
-- 화질 가드(이번 전체 실행 · 단발): 첫 렌더 7.21s(자막 · NVENC) / 8.87s(자막 · x264) · 캐시 적중 7.42 → 2.69s(SSIM 1.0000)
-- 고속 경로 SSIM 0.9726(기준선 0.9693 · 하한 통과) · 6조합 전부 569/569 프레임 · PTS 균일
+| 첫 렌더 중앙값(5회) | 7.91s (7.11–8.65) | **7.55s** (6.83–7.82) |
+| 캐시 적중 재렌더 중앙값(5회 · 컷 렌더 0회) | 3.05s (2.33–4.36) | **2.22s** (1.99–3.17) |
+| SSIM / PSNR(같은 체인 무손실 기준본 = 파이프라인 손실) | 0.9701 / 44.70 | **0.9726 / 45.03** |
+| 프레임 · PTS | 569 · 균일(5/5) | 569 · 균일(5/5) |
+- 쌍별 첫 렌더 차(9−8): −1.02 · −1.08 · +0.40 · −1.66 · +0.44 → 중앙값 −1.02s(5쌍 중 3쌍 단축 · 잡음 큼)
+- ⚠ 측정 중 외부 프로세스 부하(측정 직전 CPU 40–90%) — 교차 순서로 편향만 상쇄 · 절대값은 부하 의존
+- 출처 구분: 9차 STATUS의 첫 렌더 7.21s = 전체 실행 가드 **1회** · Bench9 SSIM 0.9671 = 1080p 직접 렌더 대비(원본 충실도 · 1회 · 기준본 다름)
+- Bench5 메시지 "전환 효과음 누락" = 하네스가 효과음 클립을 넘기지 않음(게이트 정상 동작 · 회귀 아님)
+## 변경
+- `Verify_Before_First_Run.bat` [4]: 720p 1프레임 `cas=strength=0.25,scale=1920:1080:flags=lanczos`(실패 = FAIL) + libass `subtitles`(없음 = WARN)
+- `PhotoStoryTenthPassTests`: 배치↔앱 꼬리 그래프 동기화 · 캐시 적중 + 모션 자막 번인 전부 실패 → `SubtitlesMissing`(영상 보존) · ASS만 실패 → SRT 폴백 통과 · 실 ffmpeg 1080p/libass
 ## 검증
-- 정식 `bin/Release` `-warnaserror` **0W/0E** · 전체 xUnit(실 ffmpeg) **2,473/2,473 PASS**(17분)
-- 1차 전체 실행 2,470/2,473: 부하 민감 3건(RenderQueue 취소 타임아웃 · LiveCommerce 틱 · OmniChannel 파서 할당) — 단독 3/3 · 재실행 전량 통과 · 9차 변경 무관
+- Release `-warnaserror` **0W/0E** · PhotoStory/DeliveryGate/Guardrails 218/218 · 전체 xUnit(실 ffmpeg) **2,475/2,476**
+- 실패 1 = `GovernanceOptTests.ProcessRunner_LaunchExternalAsync`(cmd.exe 실행) — 이 세션에서 cmd.exe 생성 자체가 거부됨(셸 직접 실행도 Permission denied · ACL 정상) · 변경 무관 · 일반 셸 재확인 필요
 ## 미검증
-- MAUI 빌드 미실행 · 첫 렌더 5회 중앙값 하네스 미실행(위 수치는 가드 단발)
+- `Verify_Before_First_Run.bat` 직접 실행(동일 사유) · MAUI 빌드
