@@ -1,16 +1,19 @@
-# STATUS (2026-12-21) ♻ 포토 스토리 13차 — 내용 변경 1컷 캐시 예측 · 노트/칩 일관성 회귀
+# STATUS (2026-12-21) 🛡 포토 스토리 14차 — 납품 요약 캐시 비율·프레임 균일성 · 색조 의존 예측 경계
 ## 기준
-- 38bf7a3(origin/master · origin/main push 완료) → 8642682(코드·테스트) · push 전(결과 확인 후 진행)
+- 32d613a(origin/master · origin/main push 완료) → 6f10d19(코드·테스트) · push 전(결과 확인 후 진행)
 ## 변경
-- 🔮 `SceneColorHarmonizer.HarmonizeWithOneUnknown`: 색조 미지 컷 1개 → 기준 중앙값을 알려진 이웃 순서 통계 구간으로 한정, 구간 양 끝(±1e-9)에서 보정값 동일 + 대비·채도 문턱 비교차일 때만 확정
-- ♻ `PredictCutCacheAsync`: 미지 1컷 = 확정 컷만 키 조회(나머지 재렌더) · 미지 2컷 이상 = 종전 보수 0 유지 · ffmpeg 무실행
-- 유지: `720p cas 0.25 → lanczos 1080p` · 모션 자막 · 569 프레임 · 납품 게이트 규칙 · `DepthNoteKo` 형식
+- 🛡 `PhotoStoryDeliveryGate`: `WithCacheNote`(♻ 캐시 적중 a/n컷 · 재렌더 b/n컷(적중률 %)) · `WithFrameNote`(🎞 프레임 569/569 균일 / ⚠ 불일치·PTS 불균일) · `ExpectedFrames` · `ParsePacketPts`
+- `ProbeFileAsync`: ffprobe 패킷 PTS(디코딩 없음)로 프레임 수·균일성 실측 — 실패 시 문구만 생략
+- 요약 순서 고정: 판정 → 캐시 비율 → 프레임 → 🧠 깊이 맵 사유(맨 끝) · 각 1회 · 문구는 정보(납품 판정 규칙 불변)
+- 유지: `720p cas 0.25 → lanczos 1080p` · 모션 자막 · 569 프레임 · 납품 게이트 규칙 · 미지 2컷 이상 = 보수 0 예측
 ## 검증
-- Release `-warnaserror` **0W/0E** · 전체 xUnit(실 ffmpeg `PFS_FFMPEG`) **2,519/2,519**
-- 신규 13차 8건: 무작위 3,000회 대조(확정 필터 = 실제 Harmonize, 미지 값 null·극단·무작위) · 하이브리드 내용 변경 예측 4 = 실제 4(12차 0) · mp4 내용 변경 · 2컷 변경 보수 0 ≤ 실제 3
-- 노트/칩: Undo/Redo 칩 대기→확정 수치 = 직접 예측 · 사이드카 삭제/복원 노트 잔존 없음 · mp4 2 + 스틸 3 노트 마스터 문구·납품 요약·프리뷰 각 1회
-- `PhotoStoryQualityGuardRealFfmpegTests` 16/16(실 ffmpeg)
+- Release `-warnaserror` **0W/0E** · 전체 xUnit(실 ffmpeg `PFS_FFMPEG`) **2,533/2,533**(약 16분)
+- 신규 14차: 순수 게이트(프레임 이론식·PTS 파서·문구·순서) · mp4 2 + 스틸 3 + 깊이 맵 요약 각 1회(첫 0/5 → 5/5 → 4/5) · 프리뷰 비율/프레임 문구 없음
+- 예측 경계: 1컷 변경이 기준을 움직이는 4구성 · 2컷 변경(색조 ON = 0, 기준 이동 시 실제도 감소) · 색조 OFF 2컷 변경 = 정확 예측 · 무작위 24회 과대 예측 0
+- `PhotoStoryQualityGuardRealFfmpegTests` 17/17 — 신규 실측: 요약 🎞 569/569 균일 = 독립 ffprobe · ♻ 0/8 → 8/8
+- 기존 2건(`♻` 부재로 재사용 없음 판정) → `재사용` 부재 + 비율 문구 존재로 좁힘
 ## 알려진 격차
-- 미지 컷의 값에 따라 기준이 실제로 움직이는 구성은 여전히 과소 예측(과대 예측 없음, 테스트 고정)
-## 미검증
-- MAUI: Android SDK 미설치(XA5300) · iOS 워크로드 없음(NETSDK1147) → 빌드 불가 · 화면 칩 실 앱 육안 확인
+- 미지 컷 값에 따라 기준이 움직이는 구성은 여전히 과소 예측(과대 예측 0, 테스트 고정)
+- 아웃트로 붙은 납품본의 이론 프레임(+36)은 실 ffmpeg 미실측(불일치 시 ⚠ 문구만 · 판정 불변)
+## 환경 제약
+- MAUI: Android SDK 미설치(XA5300) · iOS 워크로드 없음(NETSDK1147) → 이 PC 빌드 불가(재시도 안 함) · 칩/요약 실 앱 육안 확인 미실시
