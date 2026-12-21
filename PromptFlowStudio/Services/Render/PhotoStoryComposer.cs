@@ -1485,7 +1485,8 @@ public sealed class PhotoStoryService
 
     /// <summary>
     /// ♻ 렌더 전 컷 캐시 예측 — 렌더와 같은 조립기로 컷별 키를 계산해 캐시 항목이 있는지 센다. ffmpeg 를 돌리지 않는다:
-    /// 🎯 피사체 · 🎨 색조 분석은 메모/디스크 캐시만 엿보고(없으면 그 컷 = 재렌더 예상 · 색조는 전체 컷 기준이라 하나라도 없으면 전부),
+    /// 🎯 피사체 · 🎨 색조 분석은 메모/디스크 캐시만 엿보고(없으면 그 컷 = 재렌더 예상 · 색조는 전체 컷 기준이라 2컷 이상 없으면 전부 · 1컷만 없으면 그 값과 무관하게 보정이 확정되는 컷만 적중 후보 —
+    /// <see cref="SceneColorHarmonizer.HarmonizeWithOneUnknown"/>),
     /// 🎬 영상 컷 해상도는 공유 프로브 캐시(<see cref="MediaProbeCache"/> — 렌더와 같은 항목을 미리 채우는 선예열 · 중복 실행 없음),
     /// 🧠 깊이 맵은 사이드카 · 타원 공급자만 조회(외부 모델 공급자 = 무거울 수 있어 그 컷은 재렌더 예상).
     /// </summary>
@@ -1501,14 +1502,23 @@ public sealed class PhotoStoryService
         var (w, h) = profile.Size(project.Vertical);
         var (look, cutProfile) = CutSettings(project, profile);
 
-        // 🎨 색조 — 렌더와 같은 조건에서만 분석기가 있다 · 하나라도 캐시에 없으면 전체 보정값이 달라질 수 있어 전부 재렌더 예상
+        // 🎨 색조 — 렌더와 같은 조건에서만 분석기가 있다 · 2컷 이상 캐시에 없으면 전체 보정값이 달라질 수 있어 전부 재렌더 예상
         var toneOn = project.AutoColorHarmonize && n >= 2 && (ToneAnalyzer is not null || _defaultRunner);
         var tones = new SceneToneStats?[n];
-        var toneMissing = false;
-        for (var i = 0; i < n && toneOn && !toneMissing; i++)
-            toneMissing = !TryPeekTone(cards[i].ImagePath, out tones[i]);
-        if (toneMissing) return new PhotoStoryCachePlan(n, 0, n, true, 0);
-        var toneFilters = SceneColorHarmonizer.Harmonize(tones);
+        var toneMissing = 0;
+        var missingAt = -1;
+        for (var i = 0; i < n && toneOn && toneMissing < 2; i++)
+            if (!TryPeekTone(cards[i].ImagePath, out tones[i])) { toneMissing++; missingAt = i; }
+        if (toneMissing >= 2) return new PhotoStoryCachePlan(n, 0, n, true, 0);
+        // 🔮 13차 — 1컷만 모르면(내용이 바뀐 소스) 그 값과 무관하게 보정 필터가 확정되는 컷만 키를 계산 · 나머지(그 컷 포함)는 재렌더로 센다(과대 예측 없음)
+        bool[]? toneDetermined = null;
+        string?[] toneFilters;
+        if (toneMissing == 1)
+        {
+            toneDetermined = new bool[n];
+            toneFilters = SceneColorHarmonizer.HarmonizeWithOneUnknown(tones, missingAt, toneDetermined);
+        }
+        else toneFilters = SceneColorHarmonizer.Harmonize(tones);
 
         var focalOn = project.SubjectFraming && (FocalAnalyzer is not null || _defaultRunner);
         var hasVideo = false;
@@ -1522,6 +1532,7 @@ public sealed class PhotoStoryService
         for (var i = 0; i < n; i++)
         {
             ct.ThrowIfCancellationRequested();
+            if (toneDetermined is not null && !toneDetermined[i]) continue;   // 색조 미확정 컷 = 재렌더(종전 보수 규칙 · Unknown 미집계)
             var media = Path.GetFullPath(cards[i].ImagePath);
             var focalMiss = false;
             var depthMiss = false;

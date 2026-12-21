@@ -244,6 +244,80 @@ public static class SceneColorHarmonizer
         return filters;
     }
 
+    /// <summary>판정 구간 여유 — 부동소수 오차(≈1e-16)보다 충분히 크고 보정값 3자리 반올림보다 충분히 작다.</summary>
+    private const double BoundEps = 1e-9;
+
+    /// <summary>
+    /// 🔮 13차 — 컷 1개(<paramref name="unknown"/>)의 색조 통계를 아직 모를 때(내용이 바뀐 소스 · 분석 전) 나머지 컷의 보정 필터가 그 값과 무관하게 정해지는지 판정한다.
+    ///   ▸ 모르는 컷의 값이 무엇이든(분석 실패 = null 포함) 기준 톤의 항목별 중앙값은 알려진 값의 이웃 순서 통계 구간 안에 있다 → 구간 양 끝(± <see cref="BoundEps"/>)에서
+    ///     <see cref="Correct"/> 결과가 같고, 대비 · 채도 적용 문턱(0.01 · <see cref="NeutralSaturation"/>)을 구간이 가로지르지 않으면(보정 함수가 항목별 단조) 구간 전체에서 같다.
+    ///   ▸ 확정된 컷만 <paramref name="determined"/>[i] = true · 필터 값(null = 보정 없음). 모르는 컷 · 확정 불가 컷 = false(호출자는 재렌더로 센다 — 과대 예측 없음).
+    /// </summary>
+    public static string?[] HarmonizeWithOneUnknown(IReadOnlyList<SceneToneStats?> scenes, int unknown, bool[] determined)
+    {
+        ArgumentNullException.ThrowIfNull(scenes);
+        ArgumentNullException.ThrowIfNull(determined);
+        var n = scenes.Count;
+        if ((uint)unknown >= (uint)n) throw new ArgumentOutOfRangeException(nameof(unknown));
+        if (determined.Length < n) throw new ArgumentException("판정 배열이 컷 수보다 짧다", nameof(determined));
+        Array.Clear(determined, 0, n);
+        var filters = new string?[n];
+        var all = new List<SceneToneStats>(n);
+        var colored = new List<SceneToneStats>(n);
+        for (var i = 0; i < n; i++)
+        {
+            if (i == unknown || scenes[i] is not { } s) continue;
+            all.Add(s);
+            if (!s.IsNeutral) colored.Add(s);
+        }
+        // 측정 없는 알려진 컷 = 기준과 무관하게 보정 없음(Harmonize 와 같은 규칙)
+        for (var i = 0; i < n; i++) if (i != unknown && scenes[i] is null) determined[i] = true;
+        if (all.Count < 2) return filters;     // 측정 0장 = 측정된 컷 없음 · 1장 = 모르는 값 유무로 기준 생성 여부가 갈려 확정 불가
+
+        var buf = new double[n];
+        var (lumaLo, lumaHi) = MedianBounds(all, buf, static s => s.Luma);
+        var (conLo, conHi) = MedianBounds(all, buf, static s => s.Contrast);
+        var chromaKnown = colored.Count >= 2;   // 유채색 1장 이하 = 모르는 컷이 유채색이면 색 기준이 그 값 쪽으로 끌려간다
+        double crLo = 0, crHi = 0, cgLo = 0, cgHi = 0, cbLo = 0, cbHi = 0, satLo = 0, satHi = 0;
+        if (chromaKnown)
+        {
+            (crLo, crHi) = MedianBounds(colored, buf, static s => s.R - s.Luma);
+            (cgLo, cgHi) = MedianBounds(colored, buf, static s => s.G - s.Luma);
+            (cbLo, cbHi) = MedianBounds(colored, buf, static s => s.B - s.Luma);
+            (satLo, satHi) = MedianBounds(colored, buf, static s => s.Saturation);
+        }
+        double lL = lumaLo - BoundEps, lH = lumaHi + BoundEps;
+        var lo = new SceneToneStats(lL, conLo - BoundEps, lL + (crLo - BoundEps), lL + (cgLo - BoundEps), lL + (cbLo - BoundEps), satLo - BoundEps);
+        var hi = new SceneToneStats(lH, conHi + BoundEps, lH + (crHi + BoundEps), lH + (cgHi + BoundEps), lH + (cbHi + BoundEps), satHi + BoundEps);
+        var contrastStraddles = !(lo.Contrast > 0.01 || hi.Contrast <= 0.01);
+        var satStraddles = !(lo.Saturation > NeutralSaturation || hi.Saturation <= NeutralSaturation);
+
+        for (var i = 0; i < n; i++)
+        {
+            if (i == unknown || scenes[i] is not { } s) continue;
+            if (!s.IsNeutral && (!chromaKnown || satStraddles)) continue;   // 유채색 컷의 채도 · 색 균형이 미지 값에 달림
+            if (s.Contrast > 0.01 && contrastStraddles) continue;          // 대비 문턱을 가로지르면 단조성이 깨진다
+            var a = Correct(s, lo);
+            if (a != Correct(s, hi)) continue;
+            filters[i] = BuildFilter(a);
+            determined[i] = true;
+        }
+        return filters;
+    }
+
+    /// <summary>
+    /// 알려진 값 c개 + 모르는 값 1개(없을 수도 있음)의 중앙값이 놓일 수 있는 구간 — <see cref="Median"/> 과 같은 식(정렬 후 가운데 · 짝수면 두 값 평균).
+    /// c 짝수(2m): [y(m−1), y(m)] · c 홀수(2m+1): [(y(m−1)+y(m))/2, (y(m)+y(m+1))/2] (0부터 센 순서 통계). c ≥ 2.
+    /// </summary>
+    private static (double Lo, double Hi) MedianBounds(List<SceneToneStats> list, double[] buffer, Func<SceneToneStats, double> pick)
+    {
+        var c = list.Count;
+        for (var i = 0; i < c; i++) buffer[i] = pick(list[i]);
+        Array.Sort(buffer, 0, c);
+        var m = c / 2;
+        return (c & 1) == 0 ? (buffer[m - 1], buffer[m]) : ((buffer[m - 1] + buffer[m]) / 2, (buffer[m] + buffer[m + 1]) / 2);
+    }
+
     /// <summary>
     /// 미디어 파일(사진 · 동영상) → 색조 통계. FFmpeg 로 RGB 프레임을 <paramref name="tempDir"/> 에 뽑아 <see cref="Measure"/> 에 넘긴다.
     /// 실패는 null(그 컷은 보정 없음). 임시 파일은 항상 삭제. 취소만 전파.
