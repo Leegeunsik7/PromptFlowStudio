@@ -296,6 +296,17 @@ public sealed record PhotoStoryRenderProfile(string Label, int LongEdge, int Sho
 /// <summary>합성 진행 상황 — 단계 설명 · 완료/전체 사진 수.</summary>
 public readonly record struct PhotoStoryProgress(string Stage, int Done, int Total);
 
+/// <summary>
+/// ♻ 렌더 전 컷 캐시 예측 — 전체 · 적중 예상 · 재렌더 예상 컷 수(<see cref="Unknown"/> = 그중 분석 캐시가 없어 판단 불가로 재렌더에 센 컷) · 캐시 켜짐 여부.
+/// </summary>
+public readonly record struct PhotoStoryCachePlan(int Total, int Hits, int Misses, bool Enabled, int Unknown)
+{
+    /// <summary>화면 표시 문구 — 캐시 꺼짐 · 컷 없음 = 빈 문자열.</summary>
+    public string Summary => !Enabled || Total == 0 ? ""
+        : Hits == Total ? "♻ 전체 " + Total.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷 캐시 적중 예상"
+        : "♻ 캐시 적중 예상 " + Hits.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷 · 재렌더 " + Misses.ToString(System.Globalization.CultureInfo.InvariantCulture) + "컷";
+}
+
 /// <summary>합성 결과 — 실패 시 <see cref="OutputPath"/> null · <see cref="Message"/> 에 사유.</summary>
 public sealed record PhotoStoryResult(bool Ok, string? OutputPath, string Message, int Photos, double ElapsedSec)
 {
@@ -807,7 +818,7 @@ public static class PhotoStoryComposer
         var key = NormalizeMotionKey(motionKey);
         var style = look.MotionStyle;
         if (!string.IsNullOrWhiteSpace(depthMapPath) && look.DualLayer && MotionFilterCompiler.IsDualLayerKey(key))
-            style = style with { DepthMaskChain = DepthMaskChain.Build(depthMapPath, w, h, fill, tracked ? focal.X : 0.5, tracked ? focal.Y : 0.5) };
+            style = style with { DepthMaskChain = DepthMaskChain.Build(depthMapPath, w, h, fill, tracked ? focal.X : 0.5, tracked ? focal.Y : 0.5, imagePath) };   // 📐 비율 불일치 = 원본 비율로 정규화
         var motion = MotionFilterCompiler.CompileStill(key, w, h, MotionFilterCompiler.StandardFps, d, cx, cy, style);
         if (motion is null) return null;
         var frames = MotionFilterCompiler.StillFrameCount(d, MotionFilterCompiler.StandardFps).ToString(Inv);
@@ -1090,10 +1101,24 @@ public sealed class PhotoStoryService
         try
         {
             var path = await provider.TryGetDepthMapAsync(ffmpeg, imagePath, workDir, ct).ConfigureAwait(false);
-            return !string.IsNullOrWhiteSpace(path) && File.Exists(path) ? Path.GetFullPath(path) : null;
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
+            // 🛡 헤더 사전 검사 — 손상 · 미지원(APNG · CMYK · 12비트) · 비정상 크기 깊이 맵은 ffmpeg 에 넘기지 않고 타원 폴백(컷 렌더 실패 → 렌더 전체 실패 방지)
+            if (!DepthMapInspector.TryInspect(path, out _)) { Program.Log("PhotoStory.DepthMask", new InvalidDataException("깊이 맵 거부(헤더 검사 실패) — 타원 폴백: " + Path.GetFileName(path))); return null; }
+            if (PhotoStoryCutCache.ContentFingerprint(path) is { } dfp && s_badDepthMaps.ContainsKey(dfp)) return null;   // 이 프로세스에서 ffmpeg 가 이미 실패한 내용
+            return Path.GetFullPath(path);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("PhotoStory.DepthMask", ex); return null; }   // 공급자 예외 격리
+    }
+
+    /// <summary>🛡 ffmpeg 가 디코딩에 실패한 깊이 맵 내용 지문(프로세스 수명 · 상한 256) — 헤더는 정상이지만 본문이 손상된 파일을 매 렌더 다시 시도하지 않는다. 내용이 바뀌면 지문이 달라져 다시 시도.</summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> s_badDepthMaps = new(StringComparer.Ordinal);
+
+    private static void MarkBadDepthMap(string path)
+    {
+        if (PhotoStoryCutCache.ContentFingerprint(path) is not { } dfp) return;
+        if (s_badDepthMaps.Count >= 256) s_badDepthMaps.Clear();
+        s_badDepthMaps[dfp] = 0;
     }
 
     // ♻ 캐시가 켜져 있을 때만 쓰는 분석 결과 메모(소스 지문 → 피사체 좌표 / 색조 통계) — 자막·BGM만 바꾼 재렌더링에서 분석 ffmpeg 호출도 건너뛴다.
@@ -1263,10 +1288,41 @@ public sealed class PhotoStoryService
             if (fp is not null && _focalMemo.TryGetValue(fp, out var hit)) return hit;
             // 🔎 영구 메모(컷 캐시 폴더) — 앱 재시작 뒤 캐시 적중 재렌더도 분석 ffmpeg 생략
             if (fp is not null && PhotoStoryCutCache.TryReadAnalysis<SubjectFocalPoint>(cacheDir, "focal", fp, out var disk)) { Remember(_focalMemo, fp, disk); return disk; }
-            var r = await analyzer(ff, media, dir, c).ConfigureAwait(false);
-            if (r is { } v && fp is not null) { Remember(_focalMemo, fp, v); PhotoStoryCutCache.StoreAnalysis(cacheDir, "focal", fp, v); }
-            return r;
+            if (fp is null) return await analyzer(ff, media, dir, c).ConfigureAwait(false);
+            // 🔁 같은 사진이 여러 컷에 있으면(또는 동시 호출) 분석 ffmpeg 를 1번만 — 나머지는 진행 중 결과를 기다린다
+            return await SingleFlightAsync(_focalInflight, fp, async () =>
+            {
+                var r = await analyzer(ff, media, dir, c).ConfigureAwait(false);
+                if (r is { } v) { Remember(_focalMemo, fp, v); PhotoStoryCutCache.StoreAnalysis(cacheDir, "focal", fp, v); }
+                return r;
+            }).ConfigureAwait(false);
         };
+    }
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Task<SubjectFocalPoint?>> _focalInflight = new(StringComparer.Ordinal);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Task<SceneToneStats?>> _toneInflight = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// 🔁 키별 단일 실행 — 같은 키가 진행 중이면 그 결과를 기다리고, 아니면 <paramref name="body"/> 를 실행해 결과를 공유한다.
+    /// 소유자 실패·취소 = 소유자에게만 전파, 대기자는 null(호출자 폴백: 정중앙 / 보정 없음) — 관찰되지 않은 예외를 남기지 않는다.
+    /// </summary>
+    internal static async Task<T?> SingleFlightAsync<T>(System.Collections.Concurrent.ConcurrentDictionary<string, Task<T?>> inflight, string key, Func<Task<T?>> body) where T : struct
+    {
+        var tcs = new TaskCompletionSource<T?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var running = inflight.GetOrAdd(key, tcs.Task);
+        if (!ReferenceEquals(running, tcs.Task)) return await running.ConfigureAwait(false);
+        try
+        {
+            var r = await body().ConfigureAwait(false);
+            tcs.TrySetResult(r);
+            return r;
+        }
+        catch
+        {
+            tcs.TrySetResult(null);
+            throw;
+        }
+        finally { inflight.TryRemove(new KeyValuePair<string, Task<T?>>(key, tcs.Task)); }
     }
 
     /// <summary>♻ 캐시가 켜져 있으면 색조 분석을 소스 지문으로 메모.</summary>
@@ -1278,9 +1334,13 @@ public sealed class PhotoStoryService
             var fp = PhotoStoryCutCache.SourceFingerprint(media);
             if (fp is not null && _toneMemo.TryGetValue(fp, out var hit)) return hit;
             if (fp is not null && PhotoStoryCutCache.TryReadAnalysis<SceneToneStats>(cacheDir, "tone", fp, out var disk)) { Remember(_toneMemo, fp, disk); return disk; }
-            var r = await analyzer(ff, media, dir, c).ConfigureAwait(false);
-            if (r is { } v && fp is not null) { Remember(_toneMemo, fp, v); PhotoStoryCutCache.StoreAnalysis(cacheDir, "tone", fp, v); }
-            return r;
+            if (fp is null) return await analyzer(ff, media, dir, c).ConfigureAwait(false);
+            return await SingleFlightAsync(_toneInflight, fp, async () =>
+            {
+                var r = await analyzer(ff, media, dir, c).ConfigureAwait(false);
+                if (r is { } v) { Remember(_toneMemo, fp, v); PhotoStoryCutCache.StoreAnalysis(cacheDir, "tone", fp, v); }
+                return r;
+            }).ConfigureAwait(false);
         };
     }
 
@@ -1302,6 +1362,127 @@ public sealed class PhotoStoryService
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("PhotoStory.VideoProbe", ex); return false; }   // 실측 실패 = 기본 cas 0.35
+    }
+
+    /// <summary>컷 1개 렌더 계획 — 인자(null = 조립 실패) · 실제 쓴 깊이 맵 · 피사체 추적 여부.</summary>
+    private readonly record struct CutPlan(string[]? Args, string? DepthMap, bool FocalTracked);
+
+    /// <summary>🎬 룩 + ⚡ 컷 프로파일 — 자막 번인이 있으면 중간 컷은 속도 우선 인코딩 · 그레인은 번인 패스로(렌더와 예측이 같은 값을 쓰게 한 곳에서 계산).</summary>
+    private (PhotoStoryLook Look, PhotoStoryRenderProfile CutProfile) CutSettings(PhotoStoryProject project, PhotoStoryRenderProfile profile)
+    {
+        var look = PhotoStoryLook.From(project);
+        var intermediateCuts = IntermediateCutEncoding && PhotoStoryComposer.HasAnyCaption(project.Cards ?? new());
+        var cutProfile = intermediateCuts ? profile.AsIntermediate() : profile;
+        // 🎞 컷이 납품본에 복사되지 않고 번인 패스에서 전부 재인코딩될 때만 그레인을 그 패스로 미룬다(자막 없음 = 컷 그대로 납품 → 컷에 그레인 유지)
+        if (intermediateCuts && GrainAtBurnPass) look = look with { GrainAtMaster = true };
+        return (look, cutProfile);
+    }
+
+    /// <summary>컷 인자 조립(렌더 · 캐시 예측 공용) — 분석 결과는 주입 함수로 받는다(렌더 = 실제 분석 · 예측 = 캐시 엿보기).</summary>
+    private static async Task<CutPlan> BuildCutPlanAsync(PhotoStoryProject project, IReadOnlyList<PhotoStoryCard> cards, int i, string media, int w, int h,
+                                                         PhotoStoryRenderProfile profile, PhotoStoryRenderProfile cutProfile, PhotoStoryLook look, string? toneFilter, string clipPath,
+                                                         Func<string, Task<SubjectFocalPoint>> focalAsync, Func<string, Task<string?>> depthAsync, Func<string, Task<bool>> lowResAsync)
+    {
+        if (cards[i].IsVideo)
+        {
+            var lowRes = !profile.FastPreview && await lowResAsync(media).ConfigureAwait(false);
+            return new CutPlan(PhotoStoryComposer.BuildVideoClipArgs(media, cards[i].DurationSec, w, h, project.CinematicGrade, clipPath, cutProfile, project.FillFrame, toneFilter, lowRes, look), null, false);
+        }
+        var focal = await focalAsync(media).ConfigureAwait(false);
+        var tracked = focal.Confidence > 0 && focal.Aspect > 0 && !focal.IsCenter;
+        var motionKey = PhotoStoryComposer.InCutMotionKey(cards, i);
+        var depthMap = look.DualLayer && MotionFilterCompiler.IsDualLayerKey(motionKey) ? await depthAsync(media).ConfigureAwait(false) : null;
+        var args = PhotoStoryComposer.BuildStillClipArgs(media, motionKey, cards[i].DurationSec, w, h, project.CinematicGrade, clipPath, cutProfile, project.FillFrame, focal, toneFilter, look, depthMap);
+        return new CutPlan(args, depthMap, tracked);
+    }
+
+    /// <summary>♻ 컷 캐시 키 — 소스 지문 + (깊이 맵을 쓴 컷이면) 깊이 맵 내용 해시 + 렌더 인자. 지문을 못 구하면 null(캐시 안 함).</summary>
+    internal static string? CutCacheKey(string media, string? depthMap, IReadOnlyList<string> args, string clipPath)
+    {
+        if (PhotoStoryCutCache.SourceFingerprint(media) is not { } fp) return null;
+        if (depthMap is null) return PhotoStoryCutCache.ComputeKey(fp, args, media, clipPath);
+        return PhotoStoryCutCache.ContentFingerprint(depthMap) is { } dfp ? PhotoStoryCutCache.ComputeKey(fp + "|depth:" + dfp, args, media, clipPath) : null;
+    }
+
+    /// <summary>
+    /// ♻ 렌더 전 컷 캐시 예측 — 렌더와 같은 조립기로 컷별 키를 계산해 캐시 항목이 있는지 센다. ffmpeg 를 돌리지 않는다:
+    /// 🎯 피사체 · 🎨 색조 분석은 메모/디스크 캐시만 엿보고(없으면 그 컷 = 재렌더 예상 · 색조는 전체 컷 기준이라 하나라도 없으면 전부),
+    /// 🎬 영상 컷 해상도는 공유 프로브 캐시(<see cref="MediaProbeCache"/> — 렌더와 같은 항목을 미리 채우는 선예열 · 중복 실행 없음),
+    /// 🧠 깊이 맵은 사이드카 · 타원 공급자만 조회(외부 모델 공급자 = 무거울 수 있어 그 컷은 재렌더 예상).
+    /// </summary>
+    public async Task<PhotoStoryCachePlan> PredictCutCacheAsync(PhotoStoryProject project, PhotoStoryRenderProfile profile, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(project);
+        ArgumentNullException.ThrowIfNull(profile);
+        var cards = project.Cards ?? new();
+        var n = cards.Count;
+        var cacheDir = CutCacheDir;
+        if (n == 0 || cacheDir is null || PhotoStoryComposer.Validate(cards) is not null) return new PhotoStoryCachePlan(n, 0, n, cacheDir is not null, 0);
+        var ffmpeg = SafeResolve() ?? "ffmpeg";
+        var (w, h) = profile.Size(project.Vertical);
+        var (look, cutProfile) = CutSettings(project, profile);
+
+        // 🎨 색조 — 렌더와 같은 조건에서만 분석기가 있다 · 하나라도 캐시에 없으면 전체 보정값이 달라질 수 있어 전부 재렌더 예상
+        var toneOn = project.AutoColorHarmonize && n >= 2 && (ToneAnalyzer is not null || _defaultRunner);
+        var tones = new SceneToneStats?[n];
+        var toneMissing = false;
+        for (var i = 0; i < n && toneOn && !toneMissing; i++)
+            toneMissing = !TryPeekTone(cards[i].ImagePath, out tones[i]);
+        if (toneMissing) return new PhotoStoryCachePlan(n, 0, n, true, 0);
+        var toneFilters = SceneColorHarmonizer.Harmonize(tones);
+
+        var focalOn = project.SubjectFraming && (FocalAnalyzer is not null || _defaultRunner);
+        var hasVideo = false;
+        for (var i = 0; i < n && !hasVideo; i++) hasVideo = cards[i].IsVideo;
+        var videoProber = !hasVideo ? null
+            : VideoSourceProber ?? (_defaultRunner ? static async (ff, media, c) => (await MediaProbeCache.Shared.GetAsync(ff, media, c).ConfigureAwait(false))?.Probe : null);
+        var depthPeek = DepthMaskProvider is null or SidecarDepthMapProvider or EllipseDepthMaskProvider;
+        var clip = Path.Combine(Path.GetTempPath(), "pfs-predict", "photo_00.mp4");   // 출력 경로 자리는 키에서 <out> 표지로 바뀐다
+
+        int hits = 0, unknown = 0;
+        for (var i = 0; i < n; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var media = Path.GetFullPath(cards[i].ImagePath);
+            var focalMiss = false;
+            var depthMiss = false;
+            var plan = await BuildCutPlanAsync(project, cards, i, media, w, h, profile, cutProfile, look, toneFilters[i], clip,
+                m =>
+                {
+                    if (!focalOn) return Task.FromResult(SubjectFocalPoint.Center);
+                    if (TryPeekFocal(m, out var f)) return Task.FromResult(f ?? SubjectFocalPoint.Center);
+                    focalMiss = true;
+                    return Task.FromResult(SubjectFocalPoint.Center);
+                },
+                async m =>
+                {
+                    if (!depthPeek) { depthMiss = true; return null; }
+                    return await SafeDepthMapAsync(ffmpeg, m, Path.GetTempPath(), ct).ConfigureAwait(false);
+                },
+                m => SafeLowResVideoAsync(videoProber, cards[i], ffmpeg, m, ct)).ConfigureAwait(false);
+            if (focalMiss || depthMiss) { unknown++; continue; }
+            if (plan.Args is not null && CutCacheKey(media, plan.DepthMap, plan.Args, clip) is { } key && File.Exists(PhotoStoryCutCache.EntryPath(cacheDir, key))) hits++;
+        }
+        return new PhotoStoryCachePlan(n, hits, n - hits, true, unknown);
+    }
+
+    /// <summary>🎯 피사체 분석 캐시 엿보기(메모 → 디스크) — 있으면 true(값 null = 분석기가 결과 없음을 돌려준 적 없음 · 항상 값).</summary>
+    private bool TryPeekFocal(string media, out SubjectFocalPoint? value)
+    {
+        value = null;
+        if (CutCacheDir is not { } dir || PhotoStoryCutCache.SourceFingerprint(media) is not { } fp) return false;
+        if (_focalMemo.TryGetValue(fp, out var hit)) { value = hit; return true; }
+        if (PhotoStoryCutCache.TryReadAnalysis<SubjectFocalPoint>(dir, "focal", fp, out var disk)) { value = disk; return true; }
+        return false;
+    }
+
+    private bool TryPeekTone(string imagePath, out SceneToneStats? value)
+    {
+        value = null;
+        if (CutCacheDir is not { } dir || PhotoStoryCutCache.SourceFingerprint(Path.GetFullPath(imagePath)) is not { } fp) return false;
+        if (_toneMemo.TryGetValue(fp, out var hit)) { value = hit; return true; }
+        if (PhotoStoryCutCache.TryReadAnalysis<SceneToneStats>(dir, "tone", fp, out var disk)) { value = disk; return true; }
+        return false;
     }
 
     private string? SafeResolve()
@@ -1411,12 +1592,7 @@ public sealed class PhotoStoryService
 
             // ① 컷별 클립 제한 병렬 렌더(SemaphoreSlim) — state[0] = 🗂 프로브 메타 재사용 컷 수 · state[1] = 첫 실패 번호(-1 = 없음) · state[2] = 완료 수 · state[3] = 피사체 추적 장수 · state[4] = ♻ 캐시 적중 수
             //    · state[5] = 🧠 깊이 맵 마스크 컷 수
-            var look = PhotoStoryLook.From(project);   // 🎬 순수 로컬 시네마틱 룩(CPU 필터만)
-            // ⚡ 자막 번인 = 합본 전체가 1회 재인코딩 → 중간 컷은 속도 우선 인코딩(자막 없으면 컷이 납품본에 그대로 복사되므로 종전 값)
-            var intermediateCuts = IntermediateCutEncoding && PhotoStoryComposer.HasAnyCaption(cards);
-            var cutProfile = intermediateCuts ? profile.AsIntermediate() : profile;
-            // 🎞 컷이 납품본에 복사되지 않고 번인 패스에서 전부 재인코딩될 때만 그레인을 그 패스로 미룬다(자막 없음 = 컷 그대로 납품 → 컷에 그레인 유지)
-            if (intermediateCuts && GrainAtBurnPass) look = look with { GrainAtMaster = true };
+            var (look, cutProfile) = CutSettings(project, profile);   // 🎬 순수 로컬 시네마틱 룩 + ⚡ 중간 컷 프로파일(예측과 같은 계산)
             var cutKeys = new string?[n];   // 🗂 프로브 메타를 보관할 캐시 키(새로 저장한 컷 · 메타 없던 적중 컷)
             var contentKeys = new string?[n];   // ♻ 클립 내용 = 캐시 항목과 같은 바이트임이 확인된 컷의 키(적중 복원 · 저장 성공) → 합본 세그먼트 캐시 입력 키
             var state = new[] { 0, -1, 0, 0, 0, 0 };
@@ -1436,29 +1612,18 @@ public sealed class PhotoStoryService
                     try
                     {
                         var media = Path.GetFullPath(cards[i].ImagePath);
-                        string[]? args;
-                        string? depthMap = null;
-                        if (cards[i].IsVideo)
-                        {
-                            var lowRes = !profile.FastPreview && await SafeLowResVideoAsync(videoProber, cards[i], ffmpeg, media, ct).ConfigureAwait(false);   // 🎬 ≤768×432 AI 영상 = cas 0.48
-                            args = PhotoStoryComposer.BuildVideoClipArgs(media, cards[i].DurationSec, w, h, project.CinematicGrade, clips[i], cutProfile, project.FillFrame, toneFilters[i], lowRes, look);   // 🎬 스트림 정규화 + 🎞 오버레이
-                        }
-                        else
-                        {
-                            var focal = await SafeFocalAsync(focalAnalyzer, ffmpeg, media, workDir, ct).ConfigureAwait(false);   // 🎯 피사체 중심(실패 = 정중앙)
-                            if (focal.Confidence > 0 && focal.Aspect > 0 && !focal.IsCenter) Interlocked.Increment(ref state[3]);
-                            var motionKey = PhotoStoryComposer.InCutMotionKey(cards, i);
-                            depthMap = look.DualLayer && MotionFilterCompiler.IsDualLayerKey(motionKey)
-                                ? await SafeDepthMapAsync(ffmpeg, media, workDir, ct).ConfigureAwait(false) : null;   // 🧠 깊이 맵(없으면 타원 폴백)
-                            if (depthMap is not null) Interlocked.Increment(ref state[5]);
-                            args = PhotoStoryComposer.BuildStillClipArgs(media, motionKey,
-                                cards[i].DurationSec, w, h, project.CinematicGrade, clips[i], cutProfile, project.FillFrame, focal, toneFilters[i], look, depthMap);   // 🎥 다이내믹 · 🤲 핸드헬드 · 🎞 오버레이
-                        }
+                        // 🎬 영상: 스트림 정규화(≤768×432 AI 영상 = cas 0.48) · 🖼 사진: 🎯 피사체 중심 + 🧠 깊이 맵(없으면 타원) + 🎥 모션 — 예측(PredictCutCacheAsync)과 같은 조립기
+                        var focalAsync = (Func<string, Task<SubjectFocalPoint>>)(m => SafeFocalAsync(focalAnalyzer, ffmpeg, m, workDir, ct));
+                        var depthAsync = (Func<string, Task<string?>>)(m => SafeDepthMapAsync(ffmpeg, m, workDir, ct));
+                        var lowResAsync = (Func<string, Task<bool>>)(m => SafeLowResVideoAsync(videoProber, cards[i], ffmpeg, m, ct));
+                        var plan = await BuildCutPlanAsync(project, cards, i, media, w, h, profile, cutProfile, look, toneFilters[i], clips[i], focalAsync, depthAsync, lowResAsync).ConfigureAwait(false);
+                        var args = plan.Args;
+                        var depthMap = plan.DepthMap;
+                        if (plan.FocalTracked) Interlocked.Increment(ref state[3]);
+                        if (depthMap is not null) Interlocked.Increment(ref state[5]);
                         // ♻ 컷 캐시 — (소스 지문 + 렌더 인자) 키 적중이면 ffmpeg 생략. 자막·BGM·아웃트로는 인자에 없어 그것만 바꾼 재렌더링은 전부 적중.
-                        //    🧠 깊이 맵을 쓴 컷은 깊이 맵 지문도 키에 합친다(같은 경로의 깊이 맵을 다시 만들어도 낡은 컷을 재사용하지 않게).
-                        var key = args is not null && cacheDir is not null && PhotoStoryCutCache.SourceFingerprint(media) is { } fp
-                                  && (depthMap is null || PhotoStoryCutCache.SourceFingerprint(depthMap) is not null)
-                            ? PhotoStoryCutCache.ComputeKey(depthMap is null ? fp : fp + "|" + PhotoStoryCutCache.SourceFingerprint(depthMap), args, media, clips[i]) : null;
+                        //    🧠 깊이 맵을 쓴 컷은 깊이 맵 내용 해시도 키에 합친다(같은 경로 · 같은 크기 · 같은 시각으로 덮어써도 낡은 컷을 재사용하지 않게).
+                        var key = args is not null && cacheDir is not null ? CutCacheKey(media, depthMap, args, clips[i]) : null;
                         if (key is not null && PhotoStoryCutCache.TryRestore(cacheDir!, key, clips[i]))
                         {
                             ok = true;
@@ -1472,6 +1637,29 @@ public sealed class PhotoStoryService
                         {
                             var runArgs = args is not null && atmosphere is not null ? await atmosphere.RewriteAsync(args).ConfigureAwait(false) : args;   // 🌫 키는 원본 인자 · 실행은 선렌더 레이어
                             ok = runArgs is not null && await _run(ffmpeg, runArgs, ct).ConfigureAwait(false) && File.Exists(clips[i]) && new FileInfo(clips[i]).Length > 0;
+                            if (!ok && depthMap is not null && !ct.IsCancellationRequested)
+                            {
+                                // 🛡 깊이 맵 컷 실패(헤더는 통과했지만 디코딩 불가 등) → 그 컷만 타원 마스크로 1회 재시도(렌더 전체 실패 방지 · 키도 타원 인자 기준)
+                                Program.Log("PhotoStory.DepthMask", new InvalidDataException("깊이 맵 컷 렌더 실패 — 타원 폴백 재시도: " + Path.GetFileName(depthMap)));
+                                Interlocked.Decrement(ref state[5]);
+                                MarkBadDepthMap(depthMap);   // 같은 내용이면 다음 렌더 · 예측도 곧바로 타원(실패할 ffmpeg 재실행 없음)
+                                depthMap = null;
+                                var ellipse = await BuildCutPlanAsync(project, cards, i, media, w, h, profile, cutProfile, look, toneFilters[i], clips[i],
+                                    focalAsync, static _ => Task.FromResult<string?>(null), lowResAsync).ConfigureAwait(false);
+                                key = ellipse.Args is not null && cacheDir is not null ? CutCacheKey(media, null, ellipse.Args, clips[i]) : null;
+                                if (key is not null && PhotoStoryCutCache.TryRestore(cacheDir!, key, clips[i]))
+                                {
+                                    ok = true;   // 타원 컷이 이미 캐시에 있다
+                                    contentKeys[i] = cutKeys[i] = key;
+                                    Interlocked.Increment(ref state[4]);
+                                    key = null;  // 다시 저장하지 않음
+                                }
+                                else
+                                {
+                                    runArgs = ellipse.Args is not null && atmosphere is not null ? await atmosphere.RewriteAsync(ellipse.Args).ConfigureAwait(false) : ellipse.Args;
+                                    ok = runArgs is not null && await _run(ffmpeg, runArgs, ct).ConfigureAwait(false) && File.Exists(clips[i]) && new FileInfo(clips[i]).Length > 0;
+                                }
+                            }
                             if (ok && key is not null && PhotoStoryCutCache.Store(cacheDir!, key, clips[i])) cutKeys[i] = contentKeys[i] = key;   // 저장 실패는 격리(렌더 결과 유지)
                         }
                     }

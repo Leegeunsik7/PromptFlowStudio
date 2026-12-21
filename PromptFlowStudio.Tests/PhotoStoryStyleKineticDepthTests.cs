@@ -372,7 +372,8 @@ public sealed class PhotoStoryStyleKineticDepthTests : IDisposable
     [Fact]
     public async Task Render_ProviderPlugsIn_DualCutsOnly_ThrowingProviderFallsBackToEllipse()
     {
-        var depth = Media("any.depth.png", "d");
+        var depth = Path.Combine(_dir, "any.depth.png");
+        File.WriteAllBytes(depth, PhotoStoryEleventhPassTests.Png(64, 36));   // 11차 — 헤더 검사를 통과하는 PNG(텍스트 파일은 타원 폴백)
         var provider = new FixedDepth(depth);
         var calls = new List<string[]>();
         var r = await new PhotoStoryService(() => "ffmpeg", Recorder(calls), Stitcher(Recorder(calls))) { DepthMaskProvider = provider }

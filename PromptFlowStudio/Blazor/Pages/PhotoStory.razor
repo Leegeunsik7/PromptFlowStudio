@@ -200,6 +200,10 @@
             @if (Vm.Count > 0)
             {
                 <span class="pst-plan">예상 @(Vm.EstimatedSeconds.ToString("0.0", CultureInfo.InvariantCulture))초 · 휩 팬 전환 @(Vm.WhipTransitionCount)곳</span>
+                @if (!Vm.IsBusy && Vm.CachePlanSummary is { Length: > 0 } cachePlan)
+                {
+                    <span class="pst-plan" data-pst-cacheplan="1" title="렌더 전에 컷 캐시를 조회한 예측 — 적중 컷은 ffmpeg 렌더 없이 재사용됩니다(분석 캐시가 없는 컷은 재렌더로 셉니다)">@(cachePlan)</span>
+                }
             }
             @if (Vm.LastOutputPath is { } done && !Vm.IsBusy)
             {
@@ -339,6 +343,7 @@
         Vm.Changed += OnVmChanged;
         _ffmpegOk = Vm.IsFfmpegAvailable;
         WarmThumbnails();
+        if (Vm.Count > 0) _ = Vm.RefreshCachePlanAsync();   // ♻ 화면 진입 = 지금 구성의 캐시 적중 예측(결과는 Changed 로 다시 그림 · 예외 없음)
     }
 
     // ViewModel 알림은 합성 중 백그라운드 스레드에서 온다 → 렌더러 스레드로 마샬링

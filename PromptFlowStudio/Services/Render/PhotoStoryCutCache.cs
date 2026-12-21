@@ -44,6 +44,32 @@ public static class PhotoStoryCutCache
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException) { return null; }
     }
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> s_contentMemo = new(StringComparer.Ordinal);
+    /// <summary>내용 해시 대상 파일 상한(바이트) — 깊이 맵은 보통 수백 KB · 초과 = 해시 생략(null → 캐시 안 함).</summary>
+    public const long MaxContentHashBytes = 64L * 1024 * 1024;
+
+    /// <summary>
+    /// 내용 지문 — <c>sha256:{앞 32자}|{크기}</c>(🧠 깊이 맵 등 작은 부속 입력용). 같은 지문(<see cref="SourceFingerprint"/>)이면 메모를 재사용해 다시 읽지 않는다.
+    /// 같은 내용을 다시 내보내 수정 시각만 바뀐 깊이 맵은 같은 키(불필요한 재렌더 없음) · 내용이 바뀌면 다른 키. 없음 · 읽기 실패 · 상한 초과 = null.
+    /// </summary>
+    public static string? ContentFingerprint(string? path)
+    {
+        if (SourceFingerprint(path) is not { } fp) return null;
+        if (s_contentMemo.TryGetValue(fp, out var hit)) return hit;
+        try
+        {
+            using var fs = new FileStream(Path.GetFullPath(path!), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 81920, FileOptions.SequentialScan);
+            if (fs.Length > MaxContentHashBytes) return null;
+            var len = fs.Length;
+            var hex = Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+            var value = "sha256:" + hex[..32] + "|" + len.ToString(CultureInfo.InvariantCulture);
+            if (s_contentMemo.Count >= 1024) s_contentMemo.Clear();
+            s_contentMemo[fp] = value;
+            return value;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException) { return null; }
+    }
+
     /// <summary>
     /// 캐시 키(SHA-256 16진 64자) — 스키마 + 소스 지문 + 렌더 인자. 인자 중 입력/출력 경로 자리는 고정 표지로 바꿔(작업 폴더 이름은 매번 다르다) 같은 렌더면 같은 키가 된다.
     /// </summary>

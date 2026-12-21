@@ -907,4 +907,70 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
         _output.WriteLine("cache-hit vs first ssim=" + ssim.ToString("0.0000", Inv) + " first=" + r1.Seconds.ToString("0.00", Inv) + "s hit=" + r2.Seconds.ToString("0.00", Inv) + "s");
         Assert.True(ssim >= 0.999, "캐시 적중 재렌더 SSIM " + ssim.ToString("0.0000", Inv) + " < 0.999");
     }
+
+    /// <summary>
+    /// 🧠 11차 — AI 비디오(.mp4 2컷) + 스틸 6컷 하이브리드 · 자막 번인 · 깊이 맵 사이드카 2종(1:1 비율 불일치 = 정규화 · 손상 파일 = 헤더 검사 거부 → 타원)에서도
+    /// 프레임 569 · PTS 균일 · 납품 검수 통과(자막 번인 누락 없음). 렌더 전 캐시 예측 = 첫 렌더 0컷 → 재렌더 8컷 적중.
+    /// </summary>
+    [Fact]
+    public async Task RealFfmpeg_HybridVideoStill_DepthSidecars_FramesPtsAndCaptionsIntact()
+    {
+        var ff = Ffmpeg();
+        if (ff is null || !File.Exists(Ffprobe(ff))) return;
+        var project = await MakeProjectAsync(ff, captions: true);
+        project.DualLayerParallax = true;
+        var whips = PhotoStoryComposer.WhipCutIndices(project.Cards);
+        // 🎬 AI 비디오 2컷(768×432 · 24fps · 3초)
+        foreach (var k in new[] { 1, 5 })
+        {
+            var clip = Path.Combine(_dir, "ai_" + k.ToString(Inv) + ".mp4");
+            var mk = await RunAsync(ff, ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=768x432:rate=24:duration=3",
+                                         "-vf", "hue=h=" + (k * 50).ToString(Inv), "-c:v", "libx264", "-pix_fmt", "yuv420p", clip]);
+            Assert.True(mk.Code == 0, mk.Err);
+            project.Cards[k].ImagePath = clip;
+        }
+        // 🧠 패럴랙스 스틸 2컷(휩 팬 경계 제외) — 하나는 1:1 깊이 맵(4:3 사진과 비율 불일치), 하나는 헤더만 정상인 손상 PNG
+        var targets = new List<int>();
+        for (var k = 0; k < project.Cards.Count && targets.Count < 2; k++)
+            if (!project.Cards[k].IsVideo && Array.IndexOf(whips, k) < 0 && Array.IndexOf(whips, k - 1) < 0 && Array.IndexOf(whips, k + 1) < 0) targets.Add(k);
+        Assert.Equal(2, targets.Count);
+        foreach (var k in targets) project.Cards[k].MotionKey = "parallax";
+        Assert.Equal(whips, PhotoStoryComposer.WhipCutIndices(project.Cards));   // 전제 — 휩 팬 배치 불변(이론 프레임 569 유지)
+        var square = Path.ChangeExtension(project.Cards[targets[0]].ImagePath, null) + ".depth.png";
+        var mkd = await RunAsync(ff, ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=512x512",
+                                      "-vf", "drawbox=x=128:y=128:w=256:h=256:color=white:t=fill,format=gray", "-frames:v", "1", square]);
+        Assert.True(mkd.Code == 0, mkd.Err);
+        // 손상 사이드카(이름만 png) = 헤더 검사에서 거부 → 타원. ※ 헤더만 정상인 손상 PNG 는 ffmpeg 9 가 실패 없이 디코딩해(실측) ffmpeg 실패 → 타원 재시도 경로는 주입 실행기 테스트가 맡는다
+        File.WriteAllText(Path.ChangeExtension(project.Cards[targets[1]].ImagePath, null) + ".depth.png", "not a png");
+        project.TransitionSfx = false;   // 하네스는 효과음 클립을 넘기지 않는다(10차 확인) — 납품 검수는 자막·BGM 등 나머지로 판정
+
+        var cacheDir = Path.Combine(_dir, "hybridcache");
+        var profile = PhotoStoryRenderProfile.MasterFor(project);
+        var output = Path.Combine(_dir, "hybrid.mp4");
+        var (res, sec) = await RenderAsync(ff, project, output, AppGpu(ff, enabled: true), profile, intermediate: true, null, cacheDir: cacheDir);
+        Assert.True(res.Ok, res.Message);
+        Assert.True(res.Message.Contains("🧠 깊이 맵 2.5D 1컷", StringComparison.Ordinal), res.Message);   // 정규화 컷만 깊이 마스크 · 손상 컷 = 타원 재시도
+        Assert.Contains("📝 자막 번인", res.Message, StringComparison.Ordinal);
+        Assert.NotNull(res.Delivery);
+        Assert.True(res.Delivery!.IsDeliverable, res.Message);
+        var frames = await CountFramesAsync(ff, output);
+        var (distinct, uniform) = await PtsIntegrityAsync(ff, output);
+        _output.WriteLine("hybrid frames=" + frames.ToString(Inv) + " distinct=" + distinct.ToString(Inv) + " uniform=" + uniform + " render=" + sec.ToString("0.00", Inv) + "s");
+        Assert.Equal(ExpectedFrames, frames);
+        Assert.Equal(frames, distinct);
+        Assert.True(uniform, "하이브리드 PTS 간격 불균일");
+
+        // ♻ 렌더 전 예측 = 실제 재렌더 적중(앱과 같은 서비스 구성 · 분석 캐시는 첫 렌더가 채움)
+        var predictor = new PhotoStoryService(() => ff, (_, _, _) => Task.FromResult(false), null)
+        {
+            CutCacheDir = cacheDir,
+            FocalAnalyzer = (f, img, dir, c) => ImageFocalPointAnalyzer.AnalyzeFileAsync(f, img, dir, c),
+            ToneAnalyzer = (f, media, dir, c) => SceneColorHarmonizer.AnalyzeFileAsync(f, media, dir, c),   // 영상 실측기는 렌더 하네스처럼 끔(같은 인자)
+        };
+        var plan = await predictor.PredictCutCacheAsync(project, profile);
+        Assert.Equal(new PhotoStoryCachePlan(8, 8, 0, true, 0), plan);
+        var (res2, _) = await RenderAsync(ff, project, Path.Combine(_dir, "hybrid2.mp4"), AppGpu(ff, enabled: true), profile, intermediate: true, null, cacheDir: cacheDir);
+        Assert.True(res2.Ok, res2.Message);
+        Assert.Contains("♻ 컷 캐시 8컷 재사용", res2.Message, StringComparison.Ordinal);
+    }
 }

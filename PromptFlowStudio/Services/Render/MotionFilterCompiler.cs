@@ -610,7 +610,7 @@ public static class MotionFilterCompiler
           .Append("':d=").Append(n).Append(":s=").Append(size).Append(tailFps).Append(",gblur=sigma=").Append(Num(DualLayerBgBlurSigma)).Append(":steps=1,setsar=1,format=yuv420p[pdbo];")
           .Append("[pdf]zoompan=z='").Append(fgZoom).Append("':x='").Append(x).Append("':y='").Append(y)
           .Append("':d=").Append(n).Append(":s=").Append(size).Append(tailFps).Append(",setsar=1,format=yuva420p[pdfo];");
-        if (string.IsNullOrWhiteSpace(depthMaskChain))
+        if (!IsSafeDepthMaskChain(depthMaskChain))   // 🛡 없음 · 그래프를 깨는 체인(라벨 · 체인 구분자 노출) = 타원 폴백
         {
             sb.Append("color=c=black:s=").Append(mw.ToString(Inv)).Append('x').Append(mh.ToString(Inv)).Append(":r=").Append(Num(fps)).Append(":d=").Append(Num(frames / fps + 1))
               .Append(",format=gray,geq=lum='").Append(DualLayerMaskExpr(fx, fy)).Append("',scale=").Append(w.ToString(Inv)).Append(':').Append(h.ToString(Inv)).Append(":flags=bicubic[pdm];");
@@ -625,6 +625,25 @@ public static class MotionFilterCompiler
         }
         sb.Append("[pdfo][pdm]alphamerge[pdfa];[pdbo][pdfa]overlay=0:0:shortest=1,setsar=1,format=yuv420p");
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// 🛡 깊이 마스크 소스 체인 안전 검사 — <c>movie=</c> 로 시작하는 무라벨 단일 체인만 통과. 따옴표 밖의 <c>[ ] ;</c>(라벨 · 체인 구분자)나
+    /// 닫히지 않은 따옴표는 이중 레이어 그래프 전체를 깨므로 거부(= 타원 폴백). 따옴표 안(이스케이프된 경로의 대괄호 등)은 허용.
+    /// </summary>
+    public static bool IsSafeDepthMaskChain(string? chain)
+    {
+        if (string.IsNullOrWhiteSpace(chain) || !chain.StartsWith("movie=", StringComparison.Ordinal)) return false;
+        var quoted = false;
+        for (var i = 0; i < chain.Length; i++)
+        {
+            var c = chain[i];
+            if (c == '\'') { quoted = !quoted; continue; }
+            if (quoted) continue;              // 따옴표 안 = 백슬래시까지 문자 그대로(필터그래프 1단계 규칙)
+            if (c == '\\') { i++; continue; }  // 따옴표 밖 = 다음 1글자 이스케이프
+            if (c is '[' or ']' or ';') return false;
+        }
+        return !quoted;
     }
 
     /// <summary>🧠 깊이 맵 마스크 페더 블러 시그마(저해상도 마스크 px) — 윤곽 경계를 부드럽게 해 이중 윤곽(고스트)을 숨긴다.</summary>

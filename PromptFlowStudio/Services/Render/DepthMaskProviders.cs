@@ -76,14 +76,178 @@ public static class DepthMaskChain
     /// 해상도는 출력 크기(1배)면 충분하다 — 이후 zoompan 이 1/12 저해상도로 추적한다. 경로는 필터그래프 2단계 이스케이프.
     /// </summary>
     public static string Build(string depthMapPath, int width, int height, bool fill, double focalX, double focalY)
+        => Build(depthMapPath, width, height, fill, focalX, focalY, null);
+
+    /// <summary>
+    /// <see cref="Build(string, int, int, bool, double, double)"/> + 📐 해상도 정규화 — 깊이 맵과 원본 사진(<paramref name="sourceImagePath"/>)의 헤더를 읽어
+    /// 가로세로 비율이 다르면(1% 초과 · 90° 회전 비율은 같은 것으로 본다) 깊이 맵을 먼저 원본 비율로 늘려 사진과 같은 기하로 놓는다(마스크가 피사체에서 어긋나지 않게).
+    /// 헤더를 못 읽으면(미지원 형식 · 없음) 정규화 없이 종전 체인과 문자열까지 동일.
+    /// </summary>
+    public static string Build(string depthMapPath, int width, int height, bool fill, double focalX, double focalY, string? sourceImagePath)
     {
         ArgumentNullException.ThrowIfNull(depthMapPath);
         int w = Math.Max(16, width & ~1), h = Math.Max(16, height & ~1);
         var ws = w.ToString(Inv);
         var hs = h.ToString(Inv);
         var head = "movie=filename=" + FFmpegVideoStitchService.EscapeFilterPath(depthMapPath) + ",format=gray,";
+        if (sourceImagePath is not null && AspectNormalizeSize(depthMapPath, sourceImagePath) is { } norm)
+            head += "scale=" + norm.Width.ToString(Inv) + ":" + norm.Height.ToString(Inv) + ":flags=bilinear,setsar=1,";
         return fill
             ? head + "scale=" + ws + ":" + hs + ":force_original_aspect_ratio=increase:flags=bilinear," + MotionFilterCompiler.CompileFocalCrop(w, h, focalX, focalY) + ",setsar=1"
             : head + "scale=" + ws + ":" + hs + ":force_original_aspect_ratio=decrease:flags=bilinear,pad=" + ws + ":" + hs + ":(ow-iw)/2:(oh-ih)/2:color=black,setsar=1";
+    }
+
+    /// <summary>비율 불일치 허용 오차(상대) — 이하이면 같은 비율(정규화 없음).</summary>
+    public const double AspectTolerance = 0.01;
+
+    /// <summary>
+    /// 깊이 맵을 원본 사진 비율로 늘릴 크기(짝수 · 깊이 맵 가로 유지) — 비율이 같거나(회전 포함) 어느 한쪽 헤더를 못 읽으면 null.
+    /// </summary>
+    public static (int Width, int Height)? AspectNormalizeSize(string depthMapPath, string sourceImagePath)
+    {
+        if (!DepthMapInspector.TryInspect(depthMapPath, out var d) || !DepthMapInspector.TryReadSize(sourceImagePath, out var sw, out var sh)) return null;
+        return AspectNormalizeSize(d.Width, d.Height, sw, sh);
+    }
+
+    /// <summary><see cref="AspectNormalizeSize(string, string)"/> 의 순수 계산.</summary>
+    public static (int Width, int Height)? AspectNormalizeSize(int depthWidth, int depthHeight, int sourceWidth, int sourceHeight)
+    {
+        if (depthWidth <= 0 || depthHeight <= 0 || sourceWidth <= 0 || sourceHeight <= 0) return null;
+        double da = (double)depthWidth / depthHeight, sa = (double)sourceWidth / sourceHeight;
+        if (Math.Abs(da - sa) / sa <= AspectTolerance || Math.Abs(da - 1 / sa) * sa <= AspectTolerance) return null;   // 같은 비율 · EXIF 90° 회전 비율
+        var tw = Math.Max(16, depthWidth & ~1);
+        var th = Math.Max(16, (int)Math.Round(tw / sa / 2, MidpointRounding.AwayFromZero) * 2);   // 가장 가까운 짝수
+        return (tw, th);
+    }
+}
+
+/// <summary>깊이 맵 헤더 요약 — 크기 · 형식(png/jpeg) · 채널 수.</summary>
+public readonly record struct DepthMapInfo(int Width, int Height, string Format, int Channels);
+
+/// <summary>
+/// 🛡 깊이 맵 사전 검사(BCL 헤더 파싱 · 디코딩 없음) — ffmpeg <c>movie=</c> 가 컷 렌더 중에 실패해 렌더 전체가 깨지지 않도록 렌더 전에 거른다.
+/// 통과: PNG(회색 · RGB · 팔레트 · 회색+알파 · RGBA · 1~16비트, 정지 영상) · JPEG(8비트 · 1/3채널). 거부: 시그니처 불일치 · 손상 헤더 · APNG(다중 프레임) ·
+/// CMYK/YCCK JPEG(4채널 — 반전 위험) · 12비트 JPEG · 한 변 <see cref="MinSide"/> 미만 또는 <see cref="MaxSide"/> 초과. 예외를 던지지 않는다(거부 = false → 타원 폴백).
+/// </summary>
+public static class DepthMapInspector
+{
+    public const int MinSide = 8;
+    public const int MaxSide = 16384;
+    /// <summary>JPEG SOF 탐색 상한(바이트) — EXIF 썸네일이 큰 파일도 SOF 는 보통 이 안에 있다.</summary>
+    public const int MaxHeaderScanBytes = 1024 * 1024;
+
+    /// <summary>깊이 맵으로 쓸 수 있으면 true + 헤더 요약.</summary>
+    public static bool TryInspect(string? path, out DepthMapInfo info)
+    {
+        info = default;
+        if (!TryReadHeader(path, out var head)) return false;
+        if (!TryParse(head, out info)) return false;
+        return info.Width >= MinSide && info.Height >= MinSide && info.Width <= MaxSide && info.Height <= MaxSide;
+    }
+
+    /// <summary>원본 사진 크기(PNG · JPEG 헤더) — 다른 형식 · 실패 = false(정규화 생략).</summary>
+    public static bool TryReadSize(string? path, out int width, out int height)
+    {
+        width = height = 0;
+        if (!TryReadHeader(path, out var head) || !TryParse(head, out var info, strict: false)) return false;
+        (width, height) = (info.Width, info.Height);
+        return width > 0 && height > 0;
+    }
+
+    private static bool TryReadHeader(string? path, out ReadOnlyMemory<byte> head)
+    {
+        head = default;
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.SequentialScan);
+            var buf = new byte[(int)Math.Min(fs.Length, MaxHeaderScanBytes)];
+            var read = 0;
+            while (read < buf.Length)
+            {
+                var r = fs.Read(buf, read, buf.Length - read);
+                if (r <= 0) break;
+                read += r;
+            }
+            head = buf.AsMemory(0, read);
+            return read >= 8;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException) { return false; }
+    }
+
+    /// <summary>헤더 바이트 파싱(테스트 노출) — <paramref name="strict"/> = 깊이 맵 규칙(APNG · CMYK · 12비트 거부).</summary>
+    public static bool TryParse(ReadOnlyMemory<byte> data, out DepthMapInfo info, bool strict = true)
+    {
+        info = default;
+        var b = data.Span;
+        if (b.Length >= 33 && b[0] == 0x89 && b[1] == (byte)'P' && b[2] == (byte)'N' && b[3] == (byte)'G' && b[4] == 0x0D && b[5] == 0x0A && b[6] == 0x1A && b[7] == 0x0A)
+            return TryParsePng(b, strict, out info);
+        if (b.Length >= 4 && b[0] == 0xFF && b[1] == 0xD8)
+            return TryParseJpeg(b, strict, out info);
+        return false;
+    }
+
+    private static int BE32(ReadOnlySpan<byte> b, int o) => (b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3];
+    private static int BE16(ReadOnlySpan<byte> b, int o) => (b[o] << 8) | b[o + 1];
+
+    private static bool TryParsePng(ReadOnlySpan<byte> b, bool strict, out DepthMapInfo info)
+    {
+        info = default;
+        if (BE32(b, 8) != 13 || b[12] != (byte)'I' || b[13] != (byte)'H' || b[14] != (byte)'D' || b[15] != (byte)'R') return false;
+        int w = BE32(b, 16), h = BE32(b, 20), depth = b[24], color = b[25];
+        var channels = color switch { 0 => 1, 2 => 3, 3 => 1, 4 => 2, 6 => 4, _ => 0 };
+        if (w <= 0 || h <= 0 || channels == 0) return false;
+        var depthOk = color switch
+        {
+            0 => depth is 1 or 2 or 4 or 8 or 16,
+            3 => depth is 1 or 2 or 4 or 8,
+            _ => depth is 8 or 16,
+        };
+        if (!depthOk) return false;
+        if (strict)
+        {
+            // APNG(acTL 이 IDAT 앞) = 다중 프레임 → zoompan 이 프레임 수를 틀리게 낸다
+            var o = 33;
+            while (o + 8 <= b.Length)
+            {
+                var len = BE32(b, o);
+                if (len < 0) return false;
+                if (b[o + 4] == (byte)'a' && b[o + 5] == (byte)'c' && b[o + 6] == (byte)'T' && b[o + 7] == (byte)'L') return false;
+                if (b[o + 4] == (byte)'I' && b[o + 5] == (byte)'D' && b[o + 6] == (byte)'A' && b[o + 7] == (byte)'T') break;
+                var next = (long)o + 12 + len;
+                if (next > int.MaxValue) break;
+                o = (int)next;
+            }
+        }
+        info = new DepthMapInfo(w, h, "png", channels);
+        return true;
+    }
+
+    private static bool TryParseJpeg(ReadOnlySpan<byte> b, bool strict, out DepthMapInfo info)
+    {
+        info = default;
+        var o = 2;
+        while (o + 4 <= b.Length)
+        {
+            if (b[o] != 0xFF) return false;
+            var m = b[o + 1];
+            if (m == 0xFF) { o++; continue; }   // 채움 바이트
+            if (m is 0xD8 or 0x01 || (m >= 0xD0 && m <= 0xD7)) { o += 2; continue; }   // 길이 없는 마커
+            if (m == 0xD9 || m == 0xDA) return false;   // SOF 전에 EOI/SOS = 손상
+            var len = BE16(b, o + 2);
+            if (len < 2) return false;
+            var isSof = m is >= 0xC0 and <= 0xCF && m is not (0xC4 or 0xC8 or 0xCC);
+            if (isSof)
+            {
+                if (o + 10 > b.Length) return false;
+                int precision = b[o + 4], h = BE16(b, o + 5), w = BE16(b, o + 7), nc = b[o + 9];
+                if (w <= 0 || h <= 0 || nc is not (1 or 3 or 4)) return false;
+                if (strict && (precision != 8 || nc == 4)) return false;
+                info = new DepthMapInfo(w, h, "jpeg", nc);
+                return true;
+            }
+            o += 2 + len;
+        }
+        return false;
     }
 }

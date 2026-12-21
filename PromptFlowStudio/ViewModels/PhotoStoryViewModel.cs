@@ -76,7 +76,80 @@ public sealed class PhotoStoryViewModel : IDisposable
     /// </summary>
     private void Commit()
     {
-        lock (_gate) _history.Commit(PhotoStoryComposer.Snapshot(Project));
+        var snapshot = PhotoStoryComposer.Snapshot(Project);
+        lock (_gate) _history.Commit(snapshot);
+        ScheduleCachePlan(snapshot);
+    }
+
+    // ───────────── ♻ 렌더 전 컷 캐시 예측(디바운스 · 단일 실행) ─────────────
+
+    private CancellationTokenSource? _planCts;
+    private int _planGeneration;
+    private string? _plannedSnapshot;
+
+    /// <summary>편집이 몰릴 때 예측을 미루는 시간 — 마지막 편집 뒤 이만큼 조용하면 1번만 계산한다.</summary>
+    public static readonly TimeSpan CachePlanDebounce = TimeSpan.FromMilliseconds(250);
+
+    /// <summary>♻ 마지막 예측(캐시 적중/재렌더 예상 컷 수) — 캐시 꺼짐 · 계산 전 = null.</summary>
+    public PhotoStoryCachePlan? CachePlan { get; private set; }
+
+    /// <summary>화면 표시 문구(없으면 빈 문자열).</summary>
+    public string CachePlanSummary => CachePlan is { } p ? p.Summary : "";
+
+    /// <summary>구성이 바뀐 확정 시점마다 예측 예약 — 캐시가 꺼진 서비스 · 같은 구성 재확정은 건너뛴다(중복 계산 없음).</summary>
+    private void ScheduleCachePlan(string snapshot)
+    {
+        if (_service.CutCacheDir is null) return;
+        lock (_gate) if (IsBusy || string.Equals(_plannedSnapshot, snapshot, StringComparison.Ordinal)) return;   // 렌더 중 = 렌더가 끝난 뒤 다시 계산
+        _ = RefreshCachePlanAsync(snapshot, CachePlanDebounce);
+    }
+
+    /// <summary>
+    /// ♻ 지금 구성의 컷 캐시 예측을 다시 계산(테스트 · 화면 진입). 새 호출이 진행 중인 이전 계산을 취소하고, 늦게 끝난 이전 결과는 버린다(세대 번호).
+    /// 예외를 던지지 않는다(실패 · 취소 = null · 이전 값 유지).
+    /// </summary>
+    public Task<PhotoStoryCachePlan?> RefreshCachePlanAsync() => RefreshCachePlanAsync(PhotoStoryComposer.Snapshot(Project), TimeSpan.Zero);
+
+    private async Task<PhotoStoryCachePlan?> RefreshCachePlanAsync(string snapshot, TimeSpan debounce)
+    {
+        CancellationTokenSource cts;
+        int gen;
+        lock (_gate)
+        {
+            if (_disposed) return null;
+            try { _planCts?.Cancel(); }
+            catch (ObjectDisposedException) { }
+            _planCts = cts = new CancellationTokenSource();
+            gen = ++_planGeneration;
+            _plannedSnapshot = snapshot;
+        }
+        try
+        {
+            if (debounce > TimeSpan.Zero) await Task.Delay(debounce, cts.Token).ConfigureAwait(false);
+            if (PhotoStoryComposer.RestoreSnapshot(snapshot) is not { } project) return null;   // 확정 스냅샷 기준(화면 스레드가 고치는 Project 를 동시에 읽지 않는다)
+            var plan = await _service.PredictCutCacheAsync(project, PhotoStoryRenderProfile.MasterFor(project), cts.Token).ConfigureAwait(false);
+            bool changed;
+            lock (_gate)
+            {
+                if (_disposed || gen != _planGeneration) return null;
+                changed = CachePlan != plan;
+                CachePlan = plan;
+            }
+            if (changed) Raise();
+            return plan;
+        }
+        catch (OperationCanceledException) { return null; }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Program.Log("PhotoStoryViewModel.CachePlan", ex);   // 예측 실패는 렌더와 무관 — 표시만 생략
+            lock (_gate) if (gen == _planGeneration) _plannedSnapshot = null;
+            return null;
+        }
+        finally
+        {
+            lock (_gate) if (ReferenceEquals(_planCts, cts)) _planCts = null;
+            cts.Dispose();
+        }
     }
 
     /// <summary>↩ 실행 취소(Ctrl+Z) — 합성 중이거나 되돌릴 단계가 없으면 false.</summary>
@@ -443,6 +516,9 @@ public sealed class PhotoStoryViewModel : IDisposable
         // 🛡 요청한 요소(BGM · 자막 · 아웃트로 · 효과음 · 원본 오디오)가 빠진 완성본은 성공이어도 경고색으로 — 납품 전에 반드시 눈에 띄게
         SetStatus(result.Message, error: !result.Ok || result.Delivery is { IsDeliverable: false });
         Raise();
+        // ♻ 렌더가 캐시를 채웠다 — 같은 구성이라도 예측을 다시(다음 렌더의 적중 예상 갱신)
+        lock (_gate) _plannedSnapshot = null;
+        ScheduleCachePlan(PhotoStoryComposer.Snapshot(Project));
         return result;
     }
 
@@ -463,6 +539,8 @@ public sealed class PhotoStoryViewModel : IDisposable
             if (_disposed) return;
             _disposed = true;
             try { _cts?.Cancel(); }
+            catch (ObjectDisposedException) { }
+            try { _planCts?.Cancel(); }   // ♻ 예측 계산 취소(소유 태스크가 finally 에서 Dispose)
             catch (ObjectDisposedException) { }
         }
         Changed = null;
