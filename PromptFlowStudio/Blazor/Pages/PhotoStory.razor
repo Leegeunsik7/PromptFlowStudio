@@ -200,9 +200,11 @@
             @if (Vm.Count > 0)
             {
                 <span class="pst-plan">예상 @(Vm.EstimatedSeconds.ToString("0.0", CultureInfo.InvariantCulture))초 · 휩 팬 전환 @(Vm.WhipTransitionCount)곳</span>
-                @if (!Vm.IsBusy && Vm.CachePlanSummary is { Length: > 0 } cachePlan)
+                @if (!Vm.IsBusy && Vm.CachePlanDisplay is { Length: > 0 } cachePlan)
                 {
-                    <span class="pst-plan" data-pst-cacheplan="1" title="렌더 전에 컷 캐시를 조회한 예측 — 적중 컷은 ffmpeg 렌더 없이 재사용됩니다(분석 캐시가 없는 컷은 재렌더로 셉니다)">@(cachePlan)</span>
+                    var planReady = Vm.CachePlanState == PhotoStoryCachePlanState.Ready;
+                    <span class="pst-plan@(planReady ? "" : " pst-plan-pending")" data-pst-cacheplan="1" data-pst-cacheplan-state="@(planReady ? "ready" : "pending")" aria-live="polite"
+                          title="@(planReady ? "렌더 전에 컷 캐시를 조회한 예측 — 적중 컷은 ffmpeg 렌더 없이 재사용됩니다(분석 캐시가 없는 컷은 재렌더로 셉니다)" : "편집 내용을 반영해 캐시 적중을 다시 계산하고 있습니다 — 직전 구성의 수치는 숨겼습니다")">@(cachePlan)</span>
                 }
             }
             @if (Vm.LastOutputPath is { } done && !Vm.IsBusy)
@@ -286,6 +288,7 @@
     .pst-clab{font:700 11px var(--mono); color:var(--text-muted)}
     .pst-foot{display:flex; flex-direction:column; gap:9px; padding:16px; border-radius:16px; border:1px solid var(--line); background:var(--card)}
     .pst-plan{font:700 12px var(--mono); color:#7dd3fc}
+    .pst-plan-pending{color:#94a3b8; font-weight:600; font-style:italic}
     .pst-prog{height:8px; border-radius:4px; background:var(--card-2); border:1px solid var(--line); overflow:hidden}
     .pst-prog-bar{height:100%; background:linear-gradient(135deg,#0ea5e9,#6366f1); transition:width .2s}
     .pst-status{font-size:12.5px; color:#22c55e; line-height:1.6em; word-break:keep-all}

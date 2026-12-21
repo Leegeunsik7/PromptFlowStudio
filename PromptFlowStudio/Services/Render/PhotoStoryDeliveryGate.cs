@@ -40,6 +40,9 @@ public sealed record PhotoStoryDeliveryProbe(int Width, int Height, bool HasAudi
 public sealed record PhotoStoryDeliveryReport(bool Probed, PhotoStoryDeliveryIssue Issues, string SummaryKo)
 {
     public bool IsDeliverable => Issues == PhotoStoryDeliveryIssue.None;
+
+    /// <summary>🧠 깊이 맵 대체 · 보정 사유(정보 · 납품 가능 여부와 무관) — 없으면 빈 문자열. <see cref="SummaryKo"/> 끝에도 붙는다.</summary>
+    public string DepthNoteKo { get; init; } = "";
 }
 
 /// <summary>
@@ -121,7 +124,18 @@ public static class PhotoStoryDeliveryGate
         return "⚠ 납품 전 확인 필요 — " + sb.ToString();
     }
 
-    /// <summary>기본 실측 — <see cref="MediaProbeService"/>(ffprobe JSON → 실패 시 ffmpeg 배너). 실패는 null.</summary>
+    /// <summary>
+    /// 🧠 깊이 맵 진단을 납품 요약에 덧붙인다 — 결함(<see cref="PhotoStoryDeliveryReport.Issues"/>)은 그대로(타원 대체 컷도 정상 영상) · 사유만 남긴다.
+    /// 진단이 없거나 비어 있으면 같은 보고서를 그대로 돌려준다.
+    /// </summary>
+    public static PhotoStoryDeliveryReport WithDepthNote(PhotoStoryDeliveryReport report, DepthMaskDiagnostics? depth)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+        if (depth?.SummaryKo is not { Length: > 0 } note) return report;
+        return report with { DepthNoteKo = note, SummaryKo = report.SummaryKo + " · " + note };
+    }
+
+    /// <summary>기본 실측 —<see cref="MediaProbeService"/>(ffprobe JSON → 실패 시 ffmpeg 배너). 실패는 null.</summary>
     public static async Task<PhotoStoryDeliveryProbe?> ProbeFileAsync(string ffmpeg, string videoPath, CancellationToken ct = default)
     {
         var spec = await new MediaProbeService(() => ffmpeg).ProbeAsync(videoPath, ct).ConfigureAwait(false);

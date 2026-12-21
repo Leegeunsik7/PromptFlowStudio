@@ -121,6 +121,83 @@ public static class DepthMaskChain
     }
 }
 
+/// <summary>🧠 공급자가 깊이 맵을 줬는데 타원 마스크로 대체된 사유.</summary>
+public enum DepthMaskFallbackReason
+{
+    /// <summary>헤더 검사 실패(손상 · APNG · CMYK · 12비트 JPEG · 크기 범위 밖) — ffmpeg 에 넘기지 않음.</summary>
+    HeaderRejected = 0,
+    /// <summary>실패 기억 — 같은 내용을 ffmpeg 가 이미 디코딩하지 못했다(이 프로세스 또는 컷 캐시 폴더의 영구 표지).</summary>
+    KnownBadContent = 1,
+    /// <summary>이번 렌더에서 깊이 컷 ffmpeg 실패 → 그 컷만 타원으로 재시도.</summary>
+    CutRenderFailed = 2,
+}
+
+/// <summary>
+/// 🧠 렌더 1회의 깊이 맵 진단 집계(스레드 안전 · 컷 병렬 렌더에서 공유) — 타원 대체 사유별 컷 수 + 📐 비율 보정 컷 수.
+/// 납품 요약(<see cref="PhotoStoryDeliveryReport.DepthNoteKo"/>)과 렌더 결과 문구에 사유를 남긴다. 납품 가능 여부에는 영향 없음(영상은 정상).
+/// </summary>
+public sealed class DepthMaskDiagnostics
+{
+    private int _header, _knownBad, _cutFailed, _aspect;
+
+    public int HeaderRejected => Volatile.Read(ref _header);
+    public int KnownBadContent => Volatile.Read(ref _knownBad);
+    public int CutRenderFailed => Volatile.Read(ref _cutFailed);
+    /// <summary>깊이 맵을 원본 사진 비율로 늘려 쓴(실제로 깊이 마스크가 실린) 컷 수.</summary>
+    public int AspectNormalized => Volatile.Read(ref _aspect);
+    /// <summary>타원으로 대체된 컷 수(사유 합계).</summary>
+    public int EllipseFallbacks => HeaderRejected + KnownBadContent + CutRenderFailed;
+
+    public void Record(DepthMaskFallbackReason reason)
+    {
+        switch (reason)
+        {
+            case DepthMaskFallbackReason.HeaderRejected: Interlocked.Increment(ref _header); break;
+            case DepthMaskFallbackReason.KnownBadContent: Interlocked.Increment(ref _knownBad); break;
+            case DepthMaskFallbackReason.CutRenderFailed: Interlocked.Increment(ref _cutFailed); break;
+        }
+    }
+
+    public void RecordAspectNormalized() => Interlocked.Increment(ref _aspect);
+
+    /// <summary>비율 보정한 컷이 결국 타원으로 재시도된 경우 — 보정 집계에서 뺀다(실린 마스크 기준).</summary>
+    public void RetractAspectNormalized() => Interlocked.Decrement(ref _aspect);
+
+    /// <summary>사용자 문구 — 대체 · 보정이 없으면 빈 문자열.</summary>
+    public string SummaryKo
+    {
+        get
+        {
+            int hr = HeaderRejected, kb = KnownBadContent, cf = CutRenderFailed, an = AspectNormalized;
+            if (hr + kb + cf == 0 && an <= 0) return "";
+            var inv = CultureInfo.InvariantCulture;
+            var sb = new System.Text.StringBuilder(96);
+            if (hr + kb + cf > 0)
+            {
+                sb.Append("ℹ 깊이 맵 → 타원 마스크 대체 ").Append((hr + kb + cf).ToString(inv)).Append("컷(");
+                var first = true;
+                void Part(int count, string label)
+                {
+                    if (count <= 0) return;
+                    if (!first) sb.Append(" · ");
+                    sb.Append(label).Append(' ').Append(count.ToString(inv));
+                    first = false;
+                }
+                Part(hr, "헤더 검사 실패");
+                Part(kb, "실패 기억");
+                Part(cf, "컷 렌더 실패");
+                sb.Append(')');
+            }
+            if (an > 0)
+            {
+                if (sb.Length > 0) sb.Append(" · ");
+                sb.Append("📐 깊이 맵 비율 보정 ").Append(an.ToString(inv)).Append("컷");
+            }
+            return sb.ToString();
+        }
+    }
+}
+
 /// <summary>깊이 맵 헤더 요약 — 크기 · 형식(png/jpeg) · 채널 수.</summary>
 public readonly record struct DepthMapInfo(int Width, int Height, string Format, int Channels);
 

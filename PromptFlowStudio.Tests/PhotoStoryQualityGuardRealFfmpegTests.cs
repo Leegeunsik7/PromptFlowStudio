@@ -973,4 +973,95 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
         Assert.True(res2.Ok, res2.Message);
         Assert.Contains("♻ 컷 캐시 8컷 재사용", res2.Message, StringComparison.Ordinal);
     }
+
+    private static int ReusedCuts(PhotoStoryResult r)
+        => System.Text.RegularExpressions.Regex.Match(r.Message, @"♻ 컷 캐시 (\d+)컷 재사용") is { Success: true } m ? int.Parse(m.Groups[1].Value, Inv) : 0;
+
+    /// <summary>
+    /// 🧠 12차 — 11차 하이브리드(mp4 2컷 + 스틸 6컷 · 자막 번인 · 깊이 맵 사이드카: 1:1 = 비율 보정 · 손상 = 헤더 검사 거부) 위에서 무효화 경계를 실측:
+    /// ① 첫 렌더 납품 요약에 타원 대체 사유 · 비율 보정이 남는다 ② 깊이 맵 · 스틸 · mp4 를 같은 바이트로 재저장 → 예측 6컷 = 실제 재사용 6컷
+    /// ③ 비율 보정 사이드카 삭제 → 예측 7컷 = 실제 7컷. 매 렌더 프레임 569 · PTS 균일 · 납품 검수 통과(720p cas 0.25 → lanczos 1080p · 모션 자막 경로 그대로).
+    /// </summary>
+    [Fact]
+    public async Task RealFfmpeg_Hybrid_DepthResaveAndSidecarDelete_PredictionEqualsActual_FramesIntact()
+    {
+        var ff = Ffmpeg();
+        if (ff is null || !File.Exists(Ffprobe(ff))) return;
+        var project = await MakeProjectAsync(ff, captions: true);
+        project.DualLayerParallax = true;
+        project.TransitionSfx = false;   // 하네스는 효과음 클립을 넘기지 않는다(10차 확인)
+        var whips = PhotoStoryComposer.WhipCutIndices(project.Cards);
+        foreach (var k in new[] { 1, 5 })
+        {
+            var clip = Path.Combine(_dir, "ai12_" + k.ToString(Inv) + ".mp4");
+            var mk = await RunAsync(ff, ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=768x432:rate=24:duration=3",
+                                         "-vf", "hue=h=" + (k * 40).ToString(Inv), "-c:v", "libx264", "-pix_fmt", "yuv420p", clip]);
+            Assert.True(mk.Code == 0, mk.Err);
+            project.Cards[k].ImagePath = clip;
+        }
+        var targets = new List<int>();
+        for (var k = 0; k < project.Cards.Count && targets.Count < 2; k++)
+            if (!project.Cards[k].IsVideo && Array.IndexOf(whips, k) < 0 && Array.IndexOf(whips, k - 1) < 0 && Array.IndexOf(whips, k + 1) < 0) targets.Add(k);
+        Assert.Equal(2, targets.Count);
+        foreach (var k in targets) project.Cards[k].MotionKey = "parallax";
+        Assert.Equal(whips, PhotoStoryComposer.WhipCutIndices(project.Cards));   // 휩 팬 배치 불변(이론 프레임 569)
+        var square = Path.ChangeExtension(project.Cards[targets[0]].ImagePath, null) + ".depth.png";
+        var mkd = await RunAsync(ff, ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=512x512",
+                                      "-vf", "drawbox=x=96:y=160:w=320:h=224:color=white:t=fill,format=gray", "-frames:v", "1", square]);
+        Assert.True(mkd.Code == 0, mkd.Err);
+        File.WriteAllText(Path.ChangeExtension(project.Cards[targets[1]].ImagePath, null) + ".depth.png", "not a png");
+        var plainStill = -1;
+        for (var k = 0; k < project.Cards.Count && plainStill < 0; k++)
+            if (!project.Cards[k].IsVideo && !targets.Contains(k)) plainStill = k;
+        Assert.True(plainStill >= 0);
+
+        var cacheDir = Path.Combine(_dir, "boundarycache");
+        var profile = PhotoStoryRenderProfile.MasterFor(project);
+        var predictor = new PhotoStoryService(() => ff, (_, _, _) => Task.FromResult(false), null)
+        {
+            CutCacheDir = cacheDir,
+            FocalAnalyzer = (f, img, dir, c) => ImageFocalPointAnalyzer.AnalyzeFileAsync(f, img, dir, c),
+            ToneAnalyzer = (f, media, dir, c) => SceneColorHarmonizer.AnalyzeFileAsync(f, media, dir, c),
+        };
+
+        async Task<PhotoStoryResult> RenderChecked(string name, int expectReused)
+        {
+            var plan = await predictor.PredictCutCacheAsync(project, profile);
+            Assert.Equal(0, plan.Unknown);
+            Assert.Equal(expectReused, plan.Hits);
+            var output = Path.Combine(_dir, name + ".mp4");
+            var (res, sec) = await RenderAsync(ff, project, output, AppGpu(ff, enabled: true), profile, intermediate: true, null, cacheDir: cacheDir);
+            Assert.True(res.Ok, res.Message);
+            Assert.Equal(plan.Hits, ReusedCuts(res));                         // 예측 = 실제
+            Assert.Contains("📝 자막 번인", res.Message, StringComparison.Ordinal);
+            Assert.True(res.Delivery is { IsDeliverable: true }, res.Message);
+            var frames = await CountFramesAsync(ff, output);
+            var (distinct, uniform) = await PtsIntegrityAsync(ff, output);
+            _output.WriteLine(name + " predicted=" + plan.Hits.ToString(Inv) + " reused=" + ReusedCuts(res).ToString(Inv) + " frames=" + frames.ToString(Inv)
+                              + " distinct=" + distinct.ToString(Inv) + " uniform=" + uniform + " render=" + sec.ToString("0.00", Inv) + "s note=" + res.Delivery!.DepthNoteKo);
+            Assert.Equal(ExpectedFrames, frames);
+            Assert.Equal(frames, distinct);
+            Assert.True(uniform, name + " PTS 간격 불균일");
+            return res;
+        }
+
+        var first = await RenderChecked("b1", 0);
+        Assert.Contains("🧠 깊이 맵 2.5D 1컷", first.Message, StringComparison.Ordinal);
+        Assert.Equal("ℹ 깊이 맵 → 타원 마스크 대체 1컷(헤더 검사 실패 1) · 📐 깊이 맵 비율 보정 1컷", first.Delivery!.DepthNoteKo);
+
+        static void Resave(string path, int minutes)
+        {
+            File.WriteAllBytes(path, File.ReadAllBytes(path));
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(minutes));
+        }
+        Resave(square, 2);                                  // 깊이 맵 같은 바이트 = 내용 해시 같음 → 적중 유지
+        Resave(project.Cards[plainStill].ImagePath, 3);     // 스틸 같은 바이트 = 그 컷만 재렌더(색조 · 피사체는 재저장 별칭)
+        Resave(project.Cards[1].ImagePath, 4);              // 🎬 mp4 같은 바이트 = 그 컷만 재렌더
+        await RenderChecked("b2", 6);
+
+        File.Delete(square);                                // 비율 보정 사이드카 삭제 → 그 컷 = 타원 인자(처음 보는 키)
+        var third = await RenderChecked("b3", 7);
+        Assert.DoesNotContain("🧠", third.Message, StringComparison.Ordinal);
+        Assert.Equal("ℹ 깊이 맵 → 타원 마스크 대체 1컷(헤더 검사 실패 1)", third.Delivery!.DepthNoteKo);
+    }
 }

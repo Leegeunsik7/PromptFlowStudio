@@ -93,8 +93,36 @@ public sealed class PhotoStoryViewModel : IDisposable
     /// <summary>♻ 마지막 예측(캐시 적중/재렌더 예상 컷 수) — 캐시 꺼짐 · 계산 전 = null.</summary>
     public PhotoStoryCachePlan? CachePlan { get; private set; }
 
-    /// <summary>화면 표시 문구(없으면 빈 문자열).</summary>
+    /// <summary>마지막 확정 예측 문구(없으면 빈 문자열) — 편집 직후에도 직전 값을 그대로 돌려준다. 화면은 <see cref="CachePlanDisplay"/> 를 쓴다.</summary>
     public string CachePlanSummary => CachePlan is { } p ? p.Summary : "";
+
+    /// <summary>♻ 예측 표시 상태 — 없음 · 편집 대기(디바운스) · 계산 중 · 확정.</summary>
+    public PhotoStoryCachePlanState CachePlanState { get; private set; }
+
+    /// <summary>편집 대기 · 계산 중 표시 문구(숫자 없음 — 직전 확정 수치와 겹쳐 보이지 않게).</summary>
+    public const string CachePlanPendingText = "♻ 캐시 적중 예상 계산 중…";
+
+    /// <summary>
+    /// 화면 표시 문구 — 확정 = 예측 수치 · 대기/계산 중 = <see cref="CachePlanPendingText"/>(직전 구성의 수치는 숨긴다) · 없음 = 빈 문자열.
+    /// 한 시점에 둘 중 하나만 보인다.
+    /// </summary>
+    public string CachePlanDisplay => CachePlanState switch
+    {
+        PhotoStoryCachePlanState.Ready => CachePlanSummary,
+        PhotoStoryCachePlanState.Pending or PhotoStoryCachePlanState.Computing => CachePlanPendingText,
+        _ => "",
+    };
+
+    /// <summary>표시 상태 전환(같은 세대만) — 바뀌었으면 알림.</summary>
+    private void SetPlanState(int gen, PhotoStoryCachePlanState state)
+    {
+        lock (_gate)
+        {
+            if (_disposed || gen != _planGeneration || CachePlanState == state) return;
+            CachePlanState = state;
+        }
+        Raise();
+    }
 
     /// <summary>구성이 바뀐 확정 시점마다 예측 예약 — 캐시가 꺼진 서비스 · 같은 구성 재확정은 건너뛴다(중복 계산 없음).</summary>
     private void ScheduleCachePlan(string snapshot)
@@ -122,27 +150,37 @@ public sealed class PhotoStoryViewModel : IDisposable
             _planCts = cts = new CancellationTokenSource();
             gen = ++_planGeneration;
             _plannedSnapshot = snapshot;
+            // ⏳ 직전 확정 수치는 이 순간부터 낡은 값 — 대기(디바운스) 또는 계산 중으로 표시(알림은 편집 경로의 Raise · 계산 단계 전환에서)
+            CachePlanState = debounce > TimeSpan.Zero ? PhotoStoryCachePlanState.Pending : PhotoStoryCachePlanState.Computing;
         }
         try
         {
-            if (debounce > TimeSpan.Zero) await Task.Delay(debounce, cts.Token).ConfigureAwait(false);
-            if (PhotoStoryComposer.RestoreSnapshot(snapshot) is not { } project) return null;   // 확정 스냅샷 기준(화면 스레드가 고치는 Project 를 동시에 읽지 않는다)
+            if (debounce > TimeSpan.Zero)
+            {
+                await Task.Delay(debounce, cts.Token).ConfigureAwait(false);
+                SetPlanState(gen, PhotoStoryCachePlanState.Computing);
+            }
+            if (PhotoStoryComposer.RestoreSnapshot(snapshot) is not { } project)
+            {
+                SetPlanState(gen, PhotoStoryCachePlanState.None);
+                return null;   // 확정 스냅샷 기준(화면 스레드가 고치는 Project 를 동시에 읽지 않는다)
+            }
             var plan = await _service.PredictCutCacheAsync(project, PhotoStoryRenderProfile.MasterFor(project), cts.Token).ConfigureAwait(false);
-            bool changed;
             lock (_gate)
             {
                 if (_disposed || gen != _planGeneration) return null;
-                changed = CachePlan != plan;
                 CachePlan = plan;
+                CachePlanState = PhotoStoryCachePlanState.Ready;
             }
-            if (changed) Raise();
+            Raise();   // 계산 중 → 확정(수치가 같아도 표시 상태가 바뀐다)
             return plan;
         }
-        catch (OperationCanceledException) { return null; }
+        catch (OperationCanceledException) { return null; }   // 새 세대가 상태를 이미 가져갔다(또는 해제)
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             Program.Log("PhotoStoryViewModel.CachePlan", ex);   // 예측 실패는 렌더와 무관 — 표시만 생략
             lock (_gate) if (gen == _planGeneration) _plannedSnapshot = null;
+            SetPlanState(gen, PhotoStoryCachePlanState.None);
             return null;
         }
         finally
@@ -175,6 +213,7 @@ public sealed class PhotoStoryViewModel : IDisposable
         SetStatus(undo ? "↩ 실행 취소 — 남은 단계 " + left.ToString(inv) + "/" + PhotoStoryHistory.MaxSteps.ToString(inv)
                        : "↪ 다시 실행 — 남은 단계 " + left.ToString(inv));
         Raise();
+        ScheduleCachePlan(PhotoStoryComposer.Snapshot(Project));   // ♻ 되돌린 구성 기준으로 예측 갱신(직전 수치가 남지 않게)
         return true;
     }
 
