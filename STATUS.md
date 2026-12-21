@@ -1,18 +1,20 @@
-# STATUS (2026-12-19) ⚡ 포토 스토리 8차 — 색 균형 colorbalance → lutrgb 비트 동일 치환 · 1080p cas 대안 실측(미채택)
+# STATUS (2026-12-21) ⚡ 포토 스토리 9차 — 스틸 선예도 720p cas 0.25 → lanczos(1080p 직접 렌더 기준 재평가)
 ## 기준
-- `master` c8bac58(origin/master·main push 완료) 위 커밋 8106e37 · push 미실행(결과 확인 후 결정)
+- `master` 2e342b9 위 코드 커밋 0c6af16 · push 미실행
 ## 변경
-- 🎨 `SceneColorHarmonizer.BuildBalanceShift`: colorbalance(s=m=h=v) = 채널별 `clip(x+round(0.7·v·maxval))`(전체 RGB 큐브 16.7M색 실측 · 채널 간 의존 0) → `lutrgb=r=val+round(k*maxval)…`
-- 비트 동일: ±0.100 전 201값 × rgb24 · yuv420p 왕복 + 커브 · 밴딩 제거 문맥 · 컷 출력 PSNR ∞ · 신규 실 ffmpeg 가드(프레임 MD5 44건)
-- 미채택: lut3d .cube(17/33 사면체 · 컷 CPU 더 높음 · PSNR 50.7dB 보간 오차) · colorchannelmixer/eq(채널 상수 이동 표현 불가)
-- Bench5 `CutFrom/CutTo` 컷 그래프 치환 변형(cas720_25/30 · unsharp5 · casY_usC)
-## 실측(8컷 자막 · NVENC · BGM · 5회 중앙값 · c8bac58 워크트리와 2쌍 교차 · 같은 하네스)
-| | 첫 렌더 | 캐시 적중 재렌더 | 컷 1개 CPU(단일 스레드) | SSIM | PSNR | 프레임 |
-|---|---|---|---|---|---|---|
-| 7차 | 12.67s / 13.09s | 4.65s / 3.03s | 5.56 · 6.77 · 6.75s | 0.9701 | 44.70 | 569/569 균일 |
-| 8차 | **10.74s / 10.63s** | 3.11s / 3.11s(컷 미실행 · 차이는 부하 잡음) | **3.86 · 3.44 · 4.27s** | 0.9701 | 44.70 | 569/569 균일 |
-- 1080p cas 대안(E2E · 3회): cas 720p 0.25 → PSNR 44.49(컷 CPU −0.66s · 윤곽 동등) · 0.30 = 44.51 · unsharp 5×5 = 44.28(사진 윤곽 −5%) · 휘도 cas+색차 unsharp = 44.54 → 전부 44.70 미달 · 종전 유지
+- 🖼 `PhotoStoryComposer.BuildUpscaleTail`: 스틸 컷 = `cas=0.25`(720p) → `scale…lanczos`(신규 `StillPreUpscaleSharpenFilter`) · 영상 카드 종전(업스케일 → cas 0.35)
+- 8차 비교의 한계(기준본 자체가 1080p cas 0.50) → 기준본을 1080p 직접 렌더(무손실 · 다운스케일 없음)로 교체한 Bench9(`PFS_QG_BENCH9`=1)
+- 🔬 미채택(주석 기록): curves+색 이동 단일 lutrgb 합성(비트 동일 · 컷 CPU −0.8% = 잡음) · vignette YUV 이동(PSNR 39.3dB)
+## 실측
+| 1080p 직접 렌더 대비(Bench9 · 8컷 569프레임) | 8차(1080p cas 0.50) | 9차(720p cas 0.25) |
+|---|---|---|
+| 사진 SSIM / PSNR / 중앙 SSIM / 윤곽 | 0.9646 / 37.28 / 0.9576 / 10.68 | **0.9671 / 37.34 / 0.9599 / 10.70**(원본 9.48) |
+| 가는 격자 SSIM / PSNR / 윤곽 | 0.7229 / 23.66 / 107.1 | **0.7263 / 23.66 / 108.8**(원본 127.0) |
+| 컷 1개 CPU(단일 스레드) | 4.28s | **3.24s(−1.04)** |
+- 화질 가드(이번 전체 실행 · 단발): 첫 렌더 7.21s(자막 · NVENC) / 8.87s(자막 · x264) · 캐시 적중 7.42 → 2.69s(SSIM 1.0000)
+- 고속 경로 SSIM 0.9726(기준선 0.9693 · 하한 통과) · 6조합 전부 569/569 프레임 · PTS 균일
 ## 검증
-- Release `-warnaserror` **0W/0E** · 전체 xUnit **2,468/2,468 PASS**(실 ffmpeg · 21분 · 화질 가드 · 569 프레임 포함)
+- 정식 `bin/Release` `-warnaserror` **0W/0E** · 전체 xUnit(실 ffmpeg) **2,473/2,473 PASS**(17분)
+- 1차 전체 실행 2,470/2,473: 부하 민감 3건(RenderQueue 취소 타임아웃 · LiveCommerce 틱 · OmniChannel 파서 할당) — 단독 3/3 · 재실행 전량 통과 · 9차 변경 무관
 ## 미검증
-- MAUI 빌드 미실행(BCL 만 사용)
+- MAUI 빌드 미실행 · 첫 렌더 5회 중앙값 하네스 미실행(위 수치는 가드 단발)
