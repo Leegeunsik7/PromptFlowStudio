@@ -1064,4 +1064,80 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
         Assert.DoesNotContain("🧠", third.Message, StringComparison.Ordinal);
         Assert.Equal("ℹ 깊이 맵 → 타원 마스크 대체 1컷(헤더 검사 실패 1)", third.Delivery!.DepthNoteKo);
     }
+
+    private static int Count(string haystack, string needle)
+    {
+        var n = 0;
+        for (var at = haystack.IndexOf(needle, StringComparison.Ordinal); at >= 0; at = haystack.IndexOf(needle, at + needle.Length, StringComparison.Ordinal)) n++;
+        return n;
+    }
+
+    /// <summary>
+    /// 🛡 14차 — 실측 납품 요약: mp4 2컷 + 스틸 6컷 · 자막 번인 · 깊이 맵 사이드카(정상 1 · 손상 1)에서 앱 기본 실측기(<see cref="PhotoStoryDeliveryGate.ProbeFileAsync"/>)가
+    /// 🎞 프레임 569/569 균일(독립 ffprobe 실측과 일치) · ♻ 캐시 적중/재렌더 비율(첫 0/8 → 재렌더 8/8) · 🧠 대체 사유를 요약 · 마스터 문구에 각 1회 고정 순서로 남긴다.
+    /// 720p cas 0.25 → lanczos 1080p · 모션 자막 경로 그대로.
+    /// </summary>
+    [Fact]
+    public async Task RealFfmpeg_Hybrid_DeliverySummary_CacheRatioFramesDepth_EachOnce()
+    {
+        var ff = Ffmpeg();
+        if (ff is null || !File.Exists(Ffprobe(ff))) return;
+        var project = await MakeProjectAsync(ff, captions: true);
+        project.DualLayerParallax = true;
+        project.TransitionSfx = false;   // 하네스는 효과음 클립을 넘기지 않는다(10차 확인)
+        var whips = PhotoStoryComposer.WhipCutIndices(project.Cards);
+        foreach (var k in new[] { 1, 5 })
+        {
+            var clip = Path.Combine(_dir, "ai14_" + k.ToString(Inv) + ".mp4");
+            var mk = await RunAsync(ff, ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=768x432:rate=24:duration=3",
+                                         "-vf", "hue=h=" + (k * 30).ToString(Inv), "-c:v", "libx264", "-pix_fmt", "yuv420p", clip]);
+            Assert.True(mk.Code == 0, mk.Err);
+            project.Cards[k].ImagePath = clip;
+        }
+        var targets = new List<int>();
+        for (var k = 0; k < project.Cards.Count && targets.Count < 2; k++)
+            if (!project.Cards[k].IsVideo && Array.IndexOf(whips, k) < 0 && Array.IndexOf(whips, k - 1) < 0 && Array.IndexOf(whips, k + 1) < 0) targets.Add(k);
+        Assert.Equal(2, targets.Count);
+        foreach (var k in targets) project.Cards[k].MotionKey = "parallax";
+        Assert.Equal(whips, PhotoStoryComposer.WhipCutIndices(project.Cards));
+        var depth = Path.ChangeExtension(project.Cards[targets[0]].ImagePath, null) + ".depth.png";
+        var mkd = await RunAsync(ff, ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=640x480",
+                                      "-vf", "drawbox=x=160:y=120:w=320:h=240:color=white:t=fill,format=gray", "-frames:v", "1", depth]);   // 4:3 = 비율 보정 없음
+        Assert.True(mkd.Code == 0, mkd.Err);
+        File.WriteAllText(Path.ChangeExtension(project.Cards[targets[1]].ImagePath, null) + ".depth.png", "not a png");
+        Assert.Equal(ExpectedFrames, PhotoStoryDeliveryGate.ExpectedFrames(project.Cards, outroAppended: false));   // 이론식 = 가드 상수
+
+        var cacheDir = Path.Combine(_dir, "summarycache");
+        var profile = PhotoStoryRenderProfile.MasterFor(project);
+        const string depthNote = "ℹ 깊이 맵 → 타원 마스크 대체 1컷(헤더 검사 실패 1)";
+
+        async Task<PhotoStoryResult> RenderOnce(string name, int expectReused)
+        {
+            var output = Path.Combine(_dir, name + ".mp4");
+            var (res, sec) = await RenderAsync(ff, project, output, AppGpu(ff, enabled: true), profile, intermediate: true, null, cacheDir: cacheDir);
+            Assert.True(res.Ok, res.Message);
+            var d = res.Delivery;
+            Assert.NotNull(d);
+            Assert.True(d!.IsDeliverable, res.Message);
+            Assert.Equal(expectReused, ReusedCuts(res));
+            var frames = await CountFramesAsync(ff, output);
+            var (distinct, uniform) = await PtsIntegrityAsync(ff, output);
+            _output.WriteLine(name + " frames=" + frames.ToString(Inv) + " distinct=" + distinct.ToString(Inv) + " uniform=" + uniform + " render=" + sec.ToString("0.00", Inv) + "s summary=" + d.SummaryKo);
+            Assert.Equal(ExpectedFrames, frames);
+            Assert.Equal(frames, distinct);
+            Assert.True(uniform, name + " PTS 간격 불균일");
+            Assert.Equal("🎞 프레임 569/569 균일", d.FrameNoteKo);                     // 앱 실측기 = 독립 실측
+            var pct = (int)Math.Round(expectReused * 100.0 / 8, MidpointRounding.AwayFromZero);
+            Assert.Equal("♻ 캐시 적중 " + expectReused.ToString(Inv) + "/8컷 · 재렌더 " + (8 - expectReused).ToString(Inv) + "/8컷(적중률 " + pct.ToString(Inv) + "%)", d.CacheNoteKo);
+            Assert.Equal(depthNote, d.DepthNoteKo);
+            Assert.Equal("✅ 납품 검수 통과(요청 구성 · 완성 파일 실측 일치) · " + d.CacheNoteKo + " · " + d.FrameNoteKo + " · " + d.DepthNoteKo, d.SummaryKo);
+            foreach (var note in new[] { d.CacheNoteKo, d.FrameNoteKo, d.DepthNoteKo, "✅ 납품 검수 통과" }) Assert.Equal(1, Count(res.Message, note));
+            Assert.Contains("📝 자막 번인", res.Message, StringComparison.Ordinal);
+            Assert.Contains("🧠 깊이 맵 2.5D 1컷", res.Message, StringComparison.Ordinal);
+            return res;
+        }
+
+        await RenderOnce("s1", 0);
+        await RenderOnce("s2", 8);
+    }
 }

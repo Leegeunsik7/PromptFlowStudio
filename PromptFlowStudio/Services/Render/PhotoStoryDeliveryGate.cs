@@ -1,4 +1,6 @@
+using System.Globalization;
 using System.Text;
+using PromptFlowStudio.Services.Engines;   // SystemProcessRunner
 
 namespace PromptFlowStudio.Services.Render;
 
@@ -31,7 +33,13 @@ public enum PhotoStoryDeliveryIssue
 public sealed record PhotoStoryDeliveryExpectation(bool Bgm, bool Subtitles, bool Outro, bool TransitionSfx, bool ClipAudio, int Width, int Height, double DurationSec);
 
 /// <summary>완성 파일 실측(ffprobe) — 해상도 · 오디오 스트림 유무 · 길이(초).</summary>
-public sealed record PhotoStoryDeliveryProbe(int Width, int Height, bool HasAudio, double DurationSec);
+public sealed record PhotoStoryDeliveryProbe(int Width, int Height, bool HasAudio, double DurationSec)
+{
+    /// <summary>🎞 14차 — 영상 패킷의 서로 다른 PTS 수(= 실제 프레임 수). 0 = 실측 안 함(프레임 문구 생략).</summary>
+    public int Frames { get; init; }
+    /// <summary>🎞 정렬한 PTS 간격이 전부 같은지(CFR 균일) — <see cref="Frames"/> 가 0 이면 의미 없음.</summary>
+    public bool PtsUniform { get; init; }
+}
 
 /// <summary>
 /// 🛡 납품 검수 결과 — <see cref="Probed"/> = 완성 파일 실측까지 했는지(주입 실행기·프로브 없음이면 요청/적용 대조만).
@@ -43,6 +51,12 @@ public sealed record PhotoStoryDeliveryReport(bool Probed, PhotoStoryDeliveryIss
 
     /// <summary>🧠 깊이 맵 대체 · 보정 사유(정보 · 납품 가능 여부와 무관) — 없으면 빈 문자열. <see cref="SummaryKo"/> 끝에도 붙는다.</summary>
     public string DepthNoteKo { get; init; } = "";
+
+    /// <summary>♻ 14차 — 컷 캐시 적중/재렌더 비율(정보) — 캐시가 꺼져 있으면 빈 문자열.</summary>
+    public string CacheNoteKo { get; init; } = "";
+
+    /// <summary>🎞 14차 — 프레임 균일성(실측 프레임/이론 프레임 · PTS 균일, 정보) — 프레임을 실측하지 않았으면 빈 문자열.</summary>
+    public string FrameNoteKo { get; init; } = "";
 }
 
 /// <summary>
@@ -135,10 +149,103 @@ public static class PhotoStoryDeliveryGate
         return report with { DepthNoteKo = note, SummaryKo = report.SummaryKo + " · " + note };
     }
 
-    /// <summary>기본 실측 —<see cref="MediaProbeService"/>(ffprobe JSON → 실패 시 ffmpeg 배너). 실패는 null.</summary>
+    /// <summary>
+    /// 🎞 14차 — 본편(+ 실제로 붙은 아웃트로) 이론 프레임 수: 컷마다 <c>round(길이 × 24)</c> 합 − 휩 팬 전환마다 겹침 <c>round(0.30 × 24)</c> = 7프레임.
+    /// 8컷 × 3초 · 휩 팬 1곳 = 576 − 7 = 569(실 ffmpeg 회귀 가드와 같은 값). 카드가 없으면 0.
+    /// </summary>
+    public static int ExpectedFrames(IReadOnlyList<PhotoStoryCard> cards, bool outroAppended)
+    {
+        ArgumentNullException.ThrowIfNull(cards);
+        if (cards.Count == 0) return 0;
+        const int Fps = MotionFilterCompiler.StandardFps;
+        var frames = 0;
+        for (var i = 0; i < cards.Count; i++) frames += MotionFilterCompiler.StillFrameCount(PhotoStoryComposer.ClampDuration(cards[i].DurationSec), Fps);
+        frames -= PhotoStoryComposer.WhipCutIndices(cards).Length * MotionFilterCompiler.StillFrameCount(MotionFilterCompiler.WhipPanTransitionSec, Fps);
+        if (outroAppended) frames += MotionFilterCompiler.StillFrameCount(BrandOutro.DurationSec, Fps);
+        return Math.Max(0, frames);
+    }
+
+    /// <summary>
+    /// ♻ 14차 — 컷 캐시 적중/재렌더 비율을 납품 요약에 덧붙인다(정보 · 결함 불변). 캐시가 꺼져 있거나 컷이 없으면 그대로.
+    /// 문구: <c>♻ 캐시 적중 3/5컷 · 재렌더 2/5컷(적중률 60%)</c> — 렌더 문구의 <c>♻ 컷 캐시 N컷 재사용</c> 과 겹치지 않는 형식.
+    /// 이미 붙어 있으면(같은 보고서에 두 번 호출) 다시 붙이지 않는다.
+    /// </summary>
+    public static PhotoStoryDeliveryReport WithCacheNote(PhotoStoryDeliveryReport report, bool cacheEnabled, int reusedCuts, int totalCuts)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+        if (!cacheEnabled || totalCuts <= 0 || report.CacheNoteKo.Length > 0) return report;
+        var hits = Math.Clamp(reusedCuts, 0, totalCuts);
+        var inv = CultureInfo.InvariantCulture;
+        var total = totalCuts.ToString(inv);
+        var pct = (int)Math.Round(hits * 100.0 / totalCuts, MidpointRounding.AwayFromZero);
+        var note = "♻ 캐시 적중 " + hits.ToString(inv) + "/" + total + "컷 · 재렌더 " + (totalCuts - hits).ToString(inv) + "/" + total + "컷(적중률 " + pct.ToString(inv) + "%)";
+        return report with { CacheNoteKo = note, SummaryKo = report.SummaryKo + " · " + note };
+    }
+
+    /// <summary>
+    /// 🎞 14차 — 프레임 균일성(실측 프레임/이론 프레임 · PTS 간격)을 납품 요약에 덧붙인다(정보 · 결함 불변 — 길이 이탈은 종전 <see cref="PhotoStoryDeliveryIssue.DurationDrift"/> 가 판정).
+    /// 실측 프레임이 없거나(0) 이론값이 없으면 그대로. 일치 + 균일 = <c>🎞 프레임 569/569 균일</c>, 아니면 <c>⚠ 프레임 568/569 불일치 · PTS 불균일</c>.
+    /// </summary>
+    public static PhotoStoryDeliveryReport WithFrameNote(PhotoStoryDeliveryReport report, PhotoStoryDeliveryProbe? probe, int expectedFrames)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+        if (probe is not { Frames: > 0 } || expectedFrames <= 0 || report.FrameNoteKo.Length > 0) return report;
+        var inv = CultureInfo.InvariantCulture;
+        var counts = probe.Frames.ToString(inv) + "/" + expectedFrames.ToString(inv);
+        var match = probe.Frames == expectedFrames;
+        var note = match && probe.PtsUniform
+            ? "🎞 프레임 " + counts + " 균일"
+            : "⚠ 프레임 " + counts + (match ? "" : " 불일치") + (probe.PtsUniform ? "" : " · PTS 불균일");
+        return report with { FrameNoteKo = note, SummaryKo = report.SummaryKo + " · " + note };
+    }
+
+    /// <summary>
+    /// 🎞 ffprobe <c>packet=pts</c> CSV → (서로 다른 PTS 수, 정렬 후 간격이 전부 같은지). 숫자가 아닌 줄(N/A · 빈 줄)은 건너뛴다.
+    /// PTS 가 2개 미만이면 균일 판정 불가(false).
+    /// </summary>
+    public static (int Distinct, bool Uniform) ParsePacketPts(string? csv)
+    {
+        if (string.IsNullOrEmpty(csv)) return (0, false);
+        var set = new SortedSet<long>();
+        foreach (var raw in csv.Split('\n'))
+        {
+            var t = raw.Trim().TrimEnd(',');
+            if (long.TryParse(t, NumberStyles.Integer, CultureInfo.InvariantCulture, out var v)) set.Add(v);
+        }
+        var uniform = set.Count > 1;
+        long prev = long.MinValue, step = 0;
+        foreach (var v in set)
+        {
+            if (prev != long.MinValue)
+            {
+                var d = v - prev;
+                if (step == 0) step = d;
+                else if (d != step) { uniform = false; break; }
+            }
+            prev = v;
+        }
+        return (set.Count, uniform);
+    }
+
+    /// <summary>
+    /// 기본 실측 —<see cref="MediaProbeService"/>(ffprobe JSON → 실패 시 ffmpeg 배너). 실패는 null.
+    /// 🎞 14차 — ffprobe 패킷 PTS(디코딩 없음 · 헤더만)로 프레임 수 · 균일성도 잰다. 그 단계 실패는 <see cref="PhotoStoryDeliveryProbe.Frames"/> = 0(문구 생략 · 판정 불변).
+    /// </summary>
     public static async Task<PhotoStoryDeliveryProbe?> ProbeFileAsync(string ffmpeg, string videoPath, CancellationToken ct = default)
     {
         var spec = await new MediaProbeService(() => ffmpeg).ProbeAsync(videoPath, ct).ConfigureAwait(false);
-        return spec is null ? null : new PhotoStoryDeliveryProbe(spec.Width, spec.Height, spec.HasAudio, spec.DurationSec);
+        if (spec is null) return null;
+        var probe = new PhotoStoryDeliveryProbe(spec.Width, spec.Height, spec.HasAudio, spec.DurationSec);
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(20));
+            var r = await SystemProcessRunner.Shared.RunAsync(MediaProbeService.ResolveProbe(ffmpeg),
+                ["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts", "-of", "csv=p=0", videoPath], ct: cts.Token).ConfigureAwait(false);
+            if (r.Ok && ParsePacketPts(r.StdOut) is { Distinct: > 0 } pts) probe = probe with { Frames = pts.Distinct, PtsUniform = pts.Uniform };
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }   // 프레임 실측 시간 초과 = 문구 생략
+        catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException) { Program.Log("PhotoStory.FrameProbe", ex); }
+        return probe;
     }
 }

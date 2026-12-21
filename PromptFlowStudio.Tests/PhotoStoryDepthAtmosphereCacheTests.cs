@@ -306,7 +306,8 @@ public sealed class PhotoStoryDepthAtmosphereCacheTests : IDisposable
         Assert.Equal(4, calls.Count(IsClip));
         Assert.Equal(4, Directory.GetFiles(cache, "*.mp4").Length);
         Assert.Equal(4, focalCalls);
-        Assert.DoesNotContain("♻", r1.Message);
+        Assert.DoesNotContain("재사용", r1.Message);   // 14차 — 납품 요약의 '♻ 캐시 적중 0/4컷' 비율 문구는 재사용이 아님
+        Assert.Contains("♻ 캐시 적중 0/4컷", r1.Message);
 
         // 자막만 변경 → 컷 렌더 0회 · 피사체 분석 0회(메모) · 곧바로 합본/마스터링
         calls.Clear();

@@ -1850,7 +1850,11 @@ public sealed class PhotoStoryService
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
                 catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("PhotoStory.DeliveryProbe", ex); }   // 실측기 예외 = 읽을 수 없음
             }
-            var report = PhotoStoryDeliveryGate.WithDepthNote(PhotoStoryDeliveryGate.Evaluate(expected, r, probe, deliveryProber is not null), depthDiag);   // 🧠 타원 대체 · 비율 보정 사유(정보)
+            // 🛡 판정(결함) → ♻ 캐시 적중/재렌더 비율 → 🎞 프레임 균일성(실측 시) → 🧠 타원 대체 · 비율 보정 사유(정보 · 항상 맨 끝) — 각 1회
+            var report = PhotoStoryDeliveryGate.Evaluate(expected, r, probe, deliveryProber is not null);
+            report = PhotoStoryDeliveryGate.WithCacheNote(report, cacheDir is not null, state[4], n);
+            report = PhotoStoryDeliveryGate.WithFrameNote(report, probe, PhotoStoryDeliveryGate.ExpectedFrames(cards, r.OutroAppended));
+            report = PhotoStoryDeliveryGate.WithDepthNote(report, depthDiag);
             return new PhotoStoryResult(true, r.OutputPath, head + r.Message + tail + " · " + report.SummaryKo, n, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds) { Delivery = report };
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { return Fail("취소됨"); }

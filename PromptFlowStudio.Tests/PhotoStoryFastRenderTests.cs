@@ -232,7 +232,8 @@ public sealed class PhotoStoryFastRenderTests : IDisposable
         var r3 = await service.RenderWithProfileAsync(project, Path.Combine(_dir, "o3", "s_full.mp4"), null, null, PhotoStoryRenderProfile.MasterFor(project));
         Assert.True(r3.Ok, r3.Message);
         Assert.Equal(3, calls.Count(IsClip));
-        Assert.DoesNotContain("♻", r3.Message);
+        Assert.DoesNotContain("재사용", r3.Message);   // 14차 — 납품 요약의 '♻ 캐시 적중 0/3컷' 비율 문구는 재사용이 아님
+        Assert.Contains("♻ 캐시 적중 0/3컷", r3.Message);
         Assert.DoesNotContain("고속 렌더", r3.Message);
     }
 
