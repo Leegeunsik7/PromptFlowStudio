@@ -1152,32 +1152,7 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
     {
         var ff = Ffmpeg();
         if (ff is null || !File.Exists(Ffprobe(ff))) return;
-        var project = await MakeProjectAsync(ff, captions: true);
-        project.DualLayerParallax = true;
-        project.TransitionSfx = false;   // 하네스는 효과음 클립을 넘기지 않는다(10차 확인)
-        project.BrandOutro = true;
-        project.OutroCompany = "포토 스토리 가드";
-        project.OutroSlogan = "15차 아웃트로 실측";
-        var whips = PhotoStoryComposer.WhipCutIndices(project.Cards);
-        foreach (var k in new[] { 1, 5 })
-        {
-            var clip = Path.Combine(_dir, "ai15_" + k.ToString(Inv) + ".mp4");
-            var mk = await RunAsync(ff, ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=768x432:rate=24:duration=3",
-                                         "-vf", "hue=h=" + (k * 30).ToString(Inv), "-c:v", "libx264", "-pix_fmt", "yuv420p", clip]);
-            Assert.True(mk.Code == 0, mk.Err);
-            project.Cards[k].ImagePath = clip;
-        }
-        var targets = new List<int>();
-        for (var k = 0; k < project.Cards.Count && targets.Count < 2; k++)
-            if (!project.Cards[k].IsVideo && Array.IndexOf(whips, k) < 0 && Array.IndexOf(whips, k - 1) < 0 && Array.IndexOf(whips, k + 1) < 0) targets.Add(k);
-        Assert.Equal(2, targets.Count);
-        foreach (var k in targets) project.Cards[k].MotionKey = "parallax";
-        Assert.Equal(whips, PhotoStoryComposer.WhipCutIndices(project.Cards));
-        var depth = Path.ChangeExtension(project.Cards[targets[0]].ImagePath, null) + ".depth.png";
-        var mkd = await RunAsync(ff, ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=640x480",
-                                      "-vf", "drawbox=x=160:y=120:w=320:h=240:color=white:t=fill,format=gray", "-frames:v", "1", depth]);
-        Assert.True(mkd.Code == 0, mkd.Err);
-        File.WriteAllText(Path.ChangeExtension(project.Cards[targets[1]].ImagePath, null) + ".depth.png", "not a png");
+        var project = await MakeOutroProjectAsync(ff, "ai15_");
 
         const int OutroFrames = 36;                                                                              // 1.5초 × 24
         Assert.Equal(ExpectedFrames, PhotoStoryDeliveryGate.ExpectedFrames(project.Cards, outroAppended: false));   // 본편 569 불변
@@ -1186,7 +1161,6 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
 
         var cacheDir = Path.Combine(_dir, "outrocache");
         var profile = PhotoStoryRenderProfile.MasterFor(project);
-        const string depthNote = "ℹ 깊이 맵 → 타원 마스크 대체 1컷(헤더 검사 실패 1)";
         var frameNote = "🎞 프레임 " + withOutro.ToString(Inv) + "/" + withOutro.ToString(Inv) + " 균일";
 
         async Task RenderOnce(string name, int expectReused)
@@ -1209,7 +1183,7 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
             Assert.Equal(frameNote, d.FrameNoteKo);                                                               // 앱 실측기 = 독립 실측
             var pct = (int)Math.Round(expectReused * 100.0 / 8, MidpointRounding.AwayFromZero);
             Assert.Equal("♻ 캐시 적중 " + expectReused.ToString(Inv) + "/8컷 · 재렌더 " + (8 - expectReused).ToString(Inv) + "/8컷(적중률 " + pct.ToString(Inv) + "%)", d.CacheNoteKo);
-            Assert.Equal(depthNote, d.DepthNoteKo);
+            Assert.Equal(OutroDepthNote, d.DepthNoteKo);
             Assert.Equal("✅ 납품 검수 통과(요청 구성 · 완성 파일 실측 일치) · " + d.CacheNoteKo + " · " + d.FrameNoteKo + " · " + d.DepthNoteKo, d.SummaryKo);
             foreach (var note in new[] { d.CacheNoteKo, d.FrameNoteKo, d.DepthNoteKo, "✅ 납품 검수 통과", "🏁 브랜드 아웃트로" }) Assert.Equal(1, Count(res.Message, note));
             Assert.EndsWith(" · " + d.SummaryKo, res.Message, StringComparison.Ordinal);
@@ -1230,5 +1204,95 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
 
         await RenderOnce("o1", 0);
         await RenderOnce("o2", 8);
+    }
+
+    private const string OutroDepthNote = "ℹ 깊이 맵 → 타원 마스크 대체 1컷(헤더 검사 실패 1)";
+
+    /// <summary>
+    /// 🧯 16차 — 아웃트로 합성 실패 경로 실측: 15차와 같은 구성(mp4 2 + 스틸 6 · 자막 번인 · 깊이 맵 정상 1/손상 1 · 아웃트로 요청)에서
+    /// 아웃트로 임시 출력 자리(<c>출력.mp4.outro.mp4</c>)를 폴더로 막아 실제 ffmpeg 가 출력 열기에서 실패하게 한다(Permission denied · 즉시 종료 —
+    /// 주입 실행기 없이 진짜 실패). 본편은 부분 구제로 남고, 납품 판정은 '⚠ 브랜드 아웃트로 누락' 불가, 🎞 이론값은 실제로 붙은 구성(아웃트로 없음 569)
+    /// 기준이라 독립 ffprobe 실측 569 와 균일 일치. 요약 순서(판정 → ♻ → 🎞 → 🧠) · 각 1회 · 아웃트로 문구는 '생략' 1회만.
+    /// (폰트 누락 · 비폰트 파일은 ffmpeg 가 fontconfig 폴백으로 성공하고, 손상 로고 PNG 는 <c>-loop 1</c> 입력이 끝나지 않아 안전한 재현이 아니다.)
+    /// </summary>
+    [Fact]
+    public async Task RealFfmpeg_Hybrid_OutroAppendFails_OutroMissingVerdict_Frames569_SummaryOrder()
+    {
+        var ff = Ffmpeg();
+        if (ff is null || !File.Exists(Ffprobe(ff))) return;
+        var project = await MakeOutroProjectAsync(ff, "ai16_");
+        Assert.Equal(ExpectedFrames, PhotoStoryDeliveryGate.ExpectedFrames(project.Cards, outroAppended: false));
+
+        var output = Path.Combine(_dir, "of1.mp4");
+        var blocker = output + FFmpegVideoStitchService.OutroTempSuffix;
+        Directory.CreateDirectory(blocker);   // 정리 루틴(File.Exists 기준)은 폴더를 건드리지 않는다 → 아웃트로 ffmpeg 출력 열기 실패
+        try
+        {
+            var (res, sec) = await RenderAsync(ff, project, output, AppGpu(ff, enabled: true), PhotoStoryRenderProfile.MasterFor(project), intermediate: true, null,
+                                               cacheDir: Path.Combine(_dir, "outrofailcache"));
+            Assert.True(res.Ok, res.Message);                                                                     // 부분 구제 — 본편은 살린다
+            var d = res.Delivery;
+            Assert.NotNull(d);
+            Assert.False(d!.IsDeliverable, res.Message);
+            Assert.Equal(PhotoStoryDeliveryIssue.OutroMissing, d.Issues);
+
+            var frames = await CountFramesAsync(ff, output);
+            var (distinct, uniform) = await PtsIntegrityAsync(ff, output);
+            _output.WriteLine("of1 frames=" + frames.ToString(Inv) + " distinct=" + distinct.ToString(Inv) + " uniform=" + uniform + " render=" + sec.ToString("0.00", Inv) + "s summary=" + d.SummaryKo);
+            Assert.Equal(ExpectedFrames, frames);                                                                 // 독립 실측 = 아웃트로 없는 본편
+            Assert.Equal(frames, distinct);
+            Assert.True(uniform, "of1 PTS 간격 불균일");
+            var frameNote = "🎞 프레임 " + ExpectedFrames.ToString(Inv) + "/" + ExpectedFrames.ToString(Inv) + " 균일";
+            Assert.Equal(frameNote, d.FrameNoteKo);                                                               // 이론값 = 실제로 붙은 구성
+            Assert.Equal("♻ 캐시 적중 0/8컷 · 재렌더 8/8컷(적중률 0%)", d.CacheNoteKo);
+            Assert.Equal(OutroDepthNote, d.DepthNoteKo);
+            const string verdict = "⚠ 납품 전 확인 필요 — 브랜드 아웃트로 누락";
+            Assert.Equal(verdict + " · " + d.CacheNoteKo + " · " + d.FrameNoteKo + " · " + d.DepthNoteKo, d.SummaryKo);
+            Assert.EndsWith(" · " + d.SummaryKo, res.Message, StringComparison.Ordinal);
+            foreach (var note in new[] { verdict, d.CacheNoteKo, d.FrameNoteKo, d.DepthNoteKo, "브랜드 아웃트로 생략(ffmpeg 합성 실패)" }) Assert.Equal(1, Count(res.Message, note));
+            Assert.Equal(0, Count(res.Message, "🏁 브랜드 아웃트로 1.5초"));
+            Assert.Equal(0, Count(res.Message, "✅ 납품 검수 통과"));
+            Assert.Equal(0, Count(res.Message, "⚠ 프레임 "));
+            Assert.Contains("📝 자막 번인", res.Message, StringComparison.Ordinal);
+            Assert.Contains("🧠 깊이 맵 2.5D 1컷", res.Message, StringComparison.Ordinal);
+
+            // 🧯 잔여물 없음 — 막은 폴더는 비어 있고 아웃트로 문구 파일도 지워졌다
+            Assert.Empty(Directory.EnumerateFileSystemEntries(blocker));
+            Assert.False(File.Exists(output + ".outro1.txt"));
+            Assert.False(File.Exists(output + ".outro2.txt"));
+        }
+        finally { Directory.Delete(blocker, recursive: true); }
+    }
+
+    /// <summary>15·16차 공용 — mp4 2컷 + 스틸 6컷 · 자막 · 깊이 맵(정상 1 · 손상 1) · 듀얼 레이어 · 브랜드 아웃트로 요청.</summary>
+    private async Task<PhotoStoryProject> MakeOutroProjectAsync(string ff, string clipPrefix)
+    {
+        var project = await MakeProjectAsync(ff, captions: true);
+        project.DualLayerParallax = true;
+        project.TransitionSfx = false;   // 하네스는 효과음 클립을 넘기지 않는다(10차 확인)
+        project.BrandOutro = true;
+        project.OutroCompany = "포토 스토리 가드";
+        project.OutroSlogan = "15차 아웃트로 실측";
+        var whips = PhotoStoryComposer.WhipCutIndices(project.Cards);
+        foreach (var k in new[] { 1, 5 })
+        {
+            var clip = Path.Combine(_dir, clipPrefix + k.ToString(Inv) + ".mp4");
+            var mk = await RunAsync(ff, ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=768x432:rate=24:duration=3",
+                                         "-vf", "hue=h=" + (k * 30).ToString(Inv), "-c:v", "libx264", "-pix_fmt", "yuv420p", clip]);
+            Assert.True(mk.Code == 0, mk.Err);
+            project.Cards[k].ImagePath = clip;
+        }
+        var targets = new List<int>();
+        for (var k = 0; k < project.Cards.Count && targets.Count < 2; k++)
+            if (!project.Cards[k].IsVideo && Array.IndexOf(whips, k) < 0 && Array.IndexOf(whips, k - 1) < 0 && Array.IndexOf(whips, k + 1) < 0) targets.Add(k);
+        Assert.Equal(2, targets.Count);
+        foreach (var k in targets) project.Cards[k].MotionKey = "parallax";
+        Assert.Equal(whips, PhotoStoryComposer.WhipCutIndices(project.Cards));
+        var depth = Path.ChangeExtension(project.Cards[targets[0]].ImagePath, null) + ".depth.png";
+        var mkd = await RunAsync(ff, ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=640x480",
+                                      "-vf", "drawbox=x=160:y=120:w=320:h=240:color=white:t=fill,format=gray", "-frames:v", "1", depth]);
+        Assert.True(mkd.Code == 0, mkd.Err);
+        File.WriteAllText(Path.ChangeExtension(project.Cards[targets[1]].ImagePath, null) + ".depth.png", "not a png");
+        return project;
     }
 }
