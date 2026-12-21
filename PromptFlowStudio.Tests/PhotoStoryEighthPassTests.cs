@@ -116,14 +116,11 @@ public sealed class PhotoStoryEighthPassTests
         Assert.Equal(2 * 22, checkedRuns);
     }
 
-    // ───────────── ③ 스틸 업스케일 마감 — 8차 실측 후 종전 유지 ─────────────
+    // ───────────── ③ 스틸 업스케일 마감 — 8차 실측 후 종전 유지(9차에서 1080p 직접 렌더 기준 재평가 → 720p cas 로 교체 · PhotoStoryNinthPassTests) ─────────────
 
     [Fact]
-    public void StillUpscaleTail_StaysLanczosThen1080pCas050_AfterEighthPassMeasurement()
+    public void StillUpscaleTail_EighthPassBaseline_StaysAsBenchReferenceConstant()
     {
-        Assert.Equal("cas=strength=0.50", PhotoStoryComposer.StillUpscaleSharpenFilter);
-        var look = new PhotoStoryLook(true, true, FilmTexture: false, LightLeak: false);
-        var (w, h) = PhotoStoryRenderProfile.Fast.Size(false);
-        Assert.Equal(",scale=1920:1080:flags=lanczos,cas=strength=0.50", PhotoStoryComposer.BuildUpscaleTail(PhotoStoryRenderProfile.Fast, w, h, look, stillPhoto: true));
+        Assert.Equal("cas=strength=0.50", PhotoStoryComposer.StillUpscaleSharpenFilter);   // 8차까지의 1080p 꼬리 — 벤치 비교 기준
     }
 }

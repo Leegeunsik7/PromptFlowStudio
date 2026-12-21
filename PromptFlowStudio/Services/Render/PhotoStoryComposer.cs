@@ -665,8 +665,8 @@ public static class PhotoStoryComposer
     {
         ArgumentNullException.ThrowIfNull(profile);
         if (!profile.FastPreview && !profile.UpscaleMaster) return BuildFinishChain(cinematicGrade);
-        // ⚡ 고속 렌더 = [색보정] → 밴딩 제거(720p 연산 — 1080p 대비 픽셀 44%). cas 선예도는 1080p 업스케일 뒤(BuildUpscaleTail)
-        //    (720p 에서 선명화하면 업스케일로 다시 뭉개진다)
+        // ⚡ 고속 렌더 = [색보정] → 밴딩 제거(720p 연산 — 1080p 대비 픽셀 44%). cas 선예도는 BuildUpscaleTail 이 건다
+        //    (영상 카드 = 1080p 업스케일 뒤 · 스틸 = 9차부터 업스케일 직전 720p — 1080p 직접 렌더 기준 실측)
         if (profile.UpscaleMaster)
             return cinematicGrade ? StoryboardStitchService.GradingFilter + "," + FFmpegVideoStitchService.DebandFilter : FFmpegVideoStitchService.DebandFilter;
         // ⚡ 프리뷰 = 색보정만
@@ -692,19 +692,31 @@ public static class PhotoStoryComposer
     /// <c>planes=1</c>(휘도만)은 꼬리 −32% · 휘도 비트 동일이지만 E2E(종전 무손실 기준본 대비) PSNR 44.70 → 44.31dB 로 기준 미달.
     /// 🔬 8차 실측(미채택 · 8컷 NVENC BGM 3회 · 같은 기준본): cas 720p 이동(0.25 → lanczos) 컷 CPU −0.66초 · 윤곽(격자 93.3 / 사진 13.00 vs 91.3 / 12.93) 동등이나 E2E PSNR 44.49 ·
     /// 0.30 = 44.51 · unsharp 5×5(0.35/0.3) 컷 CPU −0.88초 · 사진 윤곽 −5% · PSNR 44.28 · 휘도 cas + 색차 unsharp = SSIM 0.9703 · PSNR 44.54 — 모두 44.70 미달.
+    /// ⚠ 9차부터 앱 경로는 <see cref="StillPreUpscaleSharpenFilter"/>(720p cas 0.25 → lanczos). 이 값은 8차까지의 1080p 꼬리 — 벤치 비교 기준으로만 남긴다.
     /// </summary>
     public const string StillUpscaleSharpenFilter = "cas=strength=0.50";
 
     /// <summary>
+    /// ⚡ 9차 — 스틸 사진 컷 선예도를 업스케일 <b>앞</b>(720p 연산 해상도)에서 cas 0.25 로 건 뒤 1080p lanczos. 8차 비교는 기준본 자체가 1080p cas 0.50 이라
+    /// 어떤 대안도 그 기준을 넘을 수 없었다 → 기준본을 1080p 직접 렌더(중간 다운스케일 없음 · 무손실)로 바꿔 공정 비교(Bench9 · 8컷 569프레임):
+    /// 사진 SSIM 0.9646 → 0.9671 · PSNR 37.28 → 37.34 · 중앙 SSIM 0.9576 → 0.9599 · 윤곽 10.68 → 10.70(원본 9.48) /
+    /// 가는 격자 SSIM 0.7229 → 0.7263 · PSNR 23.66 = 23.66 · 윤곽 107.1 → 108.8(원본 127.0) — 전 지표 같거나 우위. 컷 CPU(단일 스레드) 4.28 → 3.24초(−1.04).
+    /// 미채택: 720p 0.30(격자 PSNR −0.01 · CPU +0.12) · 휘도만 1080p cas(격자 SSIM 0.7130 · 윤곽 동일 · CPU −0.69) · cas 없음(격자 윤곽 97.5 — 무뎌짐).
+    /// </summary>
+    public const string StillPreUpscaleSharpenFilter = "cas=strength=0.25";
+
+    /// <summary>
     /// <see cref="BuildUpscaleTail(PhotoStoryRenderProfile, int, int, PhotoStoryLook)"/> + 🖼 스틸 사진 컷(<paramref name="stillPhoto"/>)이면
-    /// <see cref="StillUpscaleSharpenFilter"/>(cas 0.50), 영상 카드는 종전 <see cref="FFmpegVideoStitchService.AdaptiveSharpenFilter"/>(cas 0.35).
+    /// 업스케일 앞 <see cref="StillPreUpscaleSharpenFilter"/>(720p cas 0.25 → lanczos · 9차), 영상 카드는 종전 업스케일 뒤 <see cref="FFmpegVideoStitchService.AdaptiveSharpenFilter"/>(cas 0.35).
     /// </summary>
     public static string BuildUpscaleTail(PhotoStoryRenderProfile profile, int width, int height, PhotoStoryLook look, bool stillPhoto)
     {
         ArgumentNullException.ThrowIfNull(profile);
         if (!profile.UpscaleMaster) return "";
         var (w, h) = profile.OutputSize(vertical: height > width);
-        var f = ",scale=" + w.ToString(Inv) + ":" + h.ToString(Inv) + ":flags=lanczos," + (stillPhoto ? StillUpscaleSharpenFilter : FFmpegVideoStitchService.AdaptiveSharpenFilter);
+        var scale = "scale=" + w.ToString(Inv) + ":" + h.ToString(Inv) + ":flags=lanczos";
+        var f = stillPhoto ? "," + StillPreUpscaleSharpenFilter + "," + scale                      // ⚡ 9차 — 스틸: 720p cas → 업스케일
+                           : "," + scale + "," + FFmpegVideoStitchService.AdaptiveSharpenFilter;   // 영상 카드: 종전(업스케일 → 1080p cas 0.35)
         return look.GrainInCut ? f + "," + (look.SubtleGrain ? MotionFilterCompiler.FilmGrainSubtleFilter : MotionFilterCompiler.FilmGrainFilter) : f;
     }
 

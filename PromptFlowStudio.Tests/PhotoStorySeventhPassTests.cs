@@ -36,15 +36,15 @@ public sealed class PhotoStorySeventhPassTests : IDisposable
         ["-y", "-i", "a.mp4", "-i", "b.mp4", "-filter_complex", "[0:v][1:v]xfade", "-t", sec.ToString(System.Globalization.CultureInfo.InvariantCulture),
          "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-bf", "0", "-pix_fmt", "yuv420p", "o.ts"];
 
-    // ───────────── ① 스틸 업스케일 꼬리 — 7차 실측 후 종전 유지(휘도 전용 cas 는 PSNR 기준 미달) ─────────────
+    // ───────────── ① 스틸 업스케일 꼬리 — 7차 실측 후 종전 유지(휘도 전용 cas 는 PSNR 기준 미달) · 9차에서 720p 전 평면 cas 0.25 → lanczos 로 교체 ─────────────
 
     [Fact]
-    public void StillUpscaleTail_KeepsLanczosAndAllPlaneCas050()
+    public void StillUpscaleTail_KeepsLanczosAndAllPlaneCas()
     {
         Assert.Equal("cas=strength=0.50", PhotoStoryComposer.StillUpscaleSharpenFilter);
         var look = new PhotoStoryLook(true, true, FilmTexture: false, LightLeak: false);
         var (w, h) = PhotoStoryRenderProfile.Fast.Size(false);
-        Assert.Equal(",scale=1920:1080:flags=lanczos,cas=strength=0.50", PhotoStoryComposer.BuildUpscaleTail(PhotoStoryRenderProfile.Fast, w, h, look, stillPhoto: true));
+        Assert.Equal(",cas=strength=0.25,scale=1920:1080:flags=lanczos", PhotoStoryComposer.BuildUpscaleTail(PhotoStoryRenderProfile.Fast, w, h, look, stillPhoto: true));   // 전 평면(planes 미지정)
         Assert.Equal(",scale=1920:1080:flags=lanczos," + FFmpegVideoStitchService.AdaptiveSharpenFilter, PhotoStoryComposer.BuildUpscaleTail(PhotoStoryRenderProfile.Fast, w, h, look, stillPhoto: false));
         Assert.Equal("", PhotoStoryComposer.BuildUpscaleTail(PhotoStoryRenderProfile.Master, 1920, 1080, look, stillPhoto: true));   // 1080p 직접 연산 = 업스케일 없음
     }

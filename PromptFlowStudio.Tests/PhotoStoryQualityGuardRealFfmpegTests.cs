@@ -109,16 +109,17 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
         return double.TryParse(end < 0 ? s : s[..end], NumberStyles.Float, Inv, out var v) ? v : double.NaN;
     }
 
-    private async Task<PhotoStoryProject> MakeProjectAsync(string ff, bool captions)
+    private async Task<PhotoStoryProject> MakeProjectAsync(string ff, bool captions, bool fineGrid = false)
     {
         var project = new PhotoStoryProject { Title = "qguard" };
         for (var k = 0; k < 8; k++)
         {
-            // 컬러 사진(색상 회전) — 무채색 사진은 색 손실 회귀를 못 잡는다
-            var photo = Path.Combine(_dir, "photo_" + k.ToString(Inv) + ".jpg");
+            // 컬러 사진(색상 회전) — 무채색 사진은 색 손실 회귀를 못 잡는다 · fineGrid = 가는 격자(1px · 9px 간격) 를 덮은 선예도 시험 사진
+            var photo = Path.Combine(_dir, (fineGrid ? "grid_" : "photo_") + k.ToString(Inv) + ".jpg");
             if (!File.Exists(photo))
             {
-                var mk = await RunAsync(ff, ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=2016x1512:rate=1", "-vf", "hue=h=" + (k * 40).ToString(Inv),
+                var mk = await RunAsync(ff, ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=2016x1512:rate=1",
+                                             "-vf", "hue=h=" + (k * 40).ToString(Inv) + (fineGrid ? ",drawgrid=w=9:h=9:t=1:c=white@0.8" : ""),
                                              "-frames:v", "1", "-q:v", "2", photo]);
                 Assert.True(mk.Code == 0, mk.Err);
             }
@@ -420,6 +421,72 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
         if (Environment.GetEnvironmentVariable("PFS_QG_DIAG") is { Length: > 0 } dir) { Directory.CreateDirectory(dir); File.WriteAllText(Path.Combine(dir, "bench4f.txt"), report.ToString()); }
     }
 
+    /// <summary>9차 스틸 업스케일 마감 선예도 대안 — 1080p 직접 렌더 기준 비교용(종전 꼬리 → 대체 꼬리).</summary>
+    private static readonly (string Name, string To)[] Bench9Tails =
+    {
+        ("cas1080_50", StillTail),
+        ("cas720_25", AppStillTail),
+        ("cas720_30", ",cas=strength=0.30,scale=1920:1080:flags=lanczos"),
+        ("casY1080_50", StillTail + ":planes=1"),
+        ("nocas", ",scale=1920:1080:flags=lanczos"),
+    };
+
+    /// <summary>
+    /// 🔬 opt-in 9차 선예도 공정 비교(<c>PFS_QG_BENCH9</c>=1) — 기준본 = 1080p 직접 렌더(중간 다운스케일 없음 · 그레인 제외 · 전 단계 무손실).
+    /// 고속 렌더(720p 연산 → 1080p 업스케일)의 스틸 마감 꼬리만 바꾼 무손실 렌더를 기준본과 SSIM · PSNR · 중앙 SSIM · 윤곽 지표(중앙 소벨 평균)로 비교한다.
+    /// </summary>
+    [Fact]
+    public async Task Bench9_StillSharpen_AgainstNative1080Reference()
+    {
+        var ff = Ffmpeg();
+        if (ff is null || !File.Exists(Ffprobe(ff)) || Environment.GetEnvironmentVariable("PFS_QG_BENCH9") is not { Length: > 0 }) return;
+        var report = new StringBuilder();
+        await FixtureAsync(fineGrid: false);   // testsrc2 색상 회전 사진
+        await FixtureAsync(fineGrid: true);    // + 가는 격자(1px · 9px 간격)
+        _output.WriteLine(report.ToString());
+        if (Environment.GetEnvironmentVariable("PFS_QG_DIAG") is { Length: > 0 } dir) { Directory.CreateDirectory(dir); File.WriteAllText(Path.Combine(dir, "bench9.txt"), report.ToString()); }
+
+        async Task FixtureAsync(bool fineGrid)
+        {
+            var project = await MakeProjectAsync(ff, captions: false, fineGrid);
+            project.FastCutRender = false;
+            var native = Path.Combine(_dir, "n9_native.mp4");
+            var nat = (await RenderAsync(ff, project, native, RewritingGpu(ff, false, "lanczos", null, false, true, null),
+                                         PhotoStoryRenderProfile.Master with { Preset = "ultrafast", Crf = 0 }, intermediate: false, null, lossless: true)).Result;
+            Assert.True(nat.Ok, nat.Message);
+            report.Append(fineGrid ? "[grid] " : "[photo] ").Append("native edge=").Append((await EdgeMeanAsync(ff, native)).ToString("0.000", Inv))
+                  .Append(" frames=").Append((await CountFramesAsync(ff, native)).ToString(Inv)).Append('\n');
+            project.FastCutRender = true;
+            foreach (var (name, to) in Bench9Tails) await TailAsync(project, native, name, to);
+            File.Delete(native);
+        }
+
+        async Task TailAsync(PhotoStoryProject project, string native, string name, string to)
+        {
+            var o = Path.Combine(_dir, "n9_" + name + ".mp4");
+            var gpu = new GpuEncodeRunner(new HardwareAccelDetector(() => ff), async (exe, args, c) =>
+            {
+                var a = Rewrite(args, "lanczos", null, false, true);
+                if (StageOf(a[^1]) == "cut")
+                    for (var i = 0; i + 1 < a.Count; i++)
+                        if (a[i] == "-filter_complex")
+                        {
+                            Assert.Contains(AppStillTail, a[i + 1], StringComparison.Ordinal);   // 치환 대상이 없으면 변형이 앱과 같은 그래프를 잰다
+                            a[i + 1] = a[i + 1].Replace(AppStillTail, to, StringComparison.Ordinal);
+                        }
+                return (await RunAsync(exe, a)).Code == 0;
+            }, false, ProbeViaCache);
+            var (res, _) = await RenderAsync(ff, project, o, gpu, PhotoStoryRenderProfile.Fast with { Preset = "ultrafast", Crf = 0 }, intermediate: false, null, lossless: true);
+            Assert.True(res.Ok, name + ": " + res.Message);
+            report.Append(name).Append(" ssim=").Append((await SsimAsync(ff, o, native)).ToString("0.0000", Inv))
+                  .Append(" psnr=").Append((await PsnrAsync(ff, o, native)).ToString("0.00", Inv))
+                  .Append(" centerSsim=").Append((await SsimAsync(ff, o, native, CenterCrop)).ToString("0.0000", Inv))
+                  .Append(" edge=").Append((await EdgeMeanAsync(ff, o)).ToString("0.000", Inv))
+                  .Append(" frames=").Append((await CountFramesAsync(ff, o)).ToString(Inv)).Append('\n');
+            File.Delete(o);
+        }
+    }
+
     /// <summary>
     /// ⏱ opt-in 4차 변형 벤치(<c>PFS_QG_BENCH4</c>=라운드 · <c>PFS_QG_CAS</c>=스틸 cas · <c>PFS_QG_BGM</c>=1 이면 BGM 믹스 포함) — 자막 8컷 NVENC 최종 렌더를
     /// app(앱 기본 그대로) · cas · cas+spline36 · cas+그레인 번인 패스 이동 변형으로 교차 측정. 각 변형은 같은 치환을 건 전 단계 무손실 기준본과 비교(부호화 손실만).
@@ -492,8 +559,11 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
     private sealed record V5(string Name, int BurnFilterThreads = 0, string? Noise = null, string? CutPreset = null, int CutThreads = 0, int CutFilterThreads = 0, int CutLimit = 0, int BurnThreads = 0, bool NoLayer = false,
                              string? CutFrom = null, string? CutTo = null);
 
-    /// <summary>8차 스틸 업스케일 마감 선예도 대안 — 종전 1080p cas 0.50 꼬리 문자열.</summary>
+    /// <summary>8차까지의 스틸 업스케일 마감 꼬리(1080p cas 0.50) — 벤치 비교 기준.</summary>
     private const string StillTail = ",scale=1920:1080:flags=lanczos," + PhotoStoryComposer.StillUpscaleSharpenFilter;
+
+    /// <summary>현재 앱 스틸 꼬리(9차 — 720p cas 0.25 → lanczos) · 벤치 치환의 원본 문자열.</summary>
+    private const string AppStillTail = "," + PhotoStoryComposer.StillPreUpscaleSharpenFilter + ",scale=1920:1080:flags=lanczos";
 
     private static readonly V5[] V5Catalog =
     {
@@ -509,10 +579,12 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
         new("par8_th2", CutThreads: 2, CutLimit: 8), new("par8_ft2", CutFilterThreads: 2, CutLimit: 8),
         new("par8_th2_ft2", CutThreads: 2, CutFilterThreads: 2, CutLimit: 8),
         // 🔬 8차 — 1080p cas 대안: ① cas 를 720p 로 옮긴 뒤 lanczos ② 고속 unsharp ③ 휘도 cas + 색차 unsharp
-        new("cas720_25", CutFrom: StillTail, CutTo: ",cas=strength=0.25,scale=1920:1080:flags=lanczos"),
-        new("cas720_30", CutFrom: StillTail, CutTo: ",cas=strength=0.30,scale=1920:1080:flags=lanczos"),
-        new("unsharp5", CutFrom: StillTail, CutTo: ",scale=1920:1080:flags=lanczos,unsharp=5:5:0.35:3:3:0.3"),
-        new("casY_usC", CutFrom: StillTail, CutTo: StillTail + ":planes=1,unsharp=3:3:0:3:3:0.3"),
+        //    (9차부터 앱 꼬리 = AppStillTail — 치환 원본도 그것)
+        new("cas720_30", CutFrom: AppStillTail, CutTo: ",cas=strength=0.30,scale=1920:1080:flags=lanczos"),
+        new("unsharp5", CutFrom: AppStillTail, CutTo: ",scale=1920:1080:flags=lanczos,unsharp=5:5:0.35:3:3:0.3"),
+        new("casY_usC", CutFrom: AppStillTail, CutTo: StillTail + ":planes=1,unsharp=3:3:0:3:3:0.3"),
+        // ⏪ 9차 — 8차(8106e37) 스틸 꼬리 그대로(그 외 그래프는 동일) · 같은 프로세스 교차 측정용
+        new("cas1080_50", CutFrom: AppStillTail, CutTo: StillTail),
     };
 
     private static string StageOf(string output)
@@ -629,13 +701,13 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
                 foreach (var t in tl)
                     report.Append("   ").Append(t.Stage).Append(' ').Append(t.S.ToString("0.00", Inv)).Append("~").Append(t.E.ToString("0.00", Inv))
                                                 .Append(" (").Append((t.E - t.S).ToString("0.00", Inv)).Append("s) ").Append(t.Out).Append('\n');
-                var noise = v.Noise ?? Grain;
+                var noise = (v.Noise ?? Grain) + "\u001f" + v.CutTo;
                 if (!refs.TryGetValue(noise, out var reference))
                 {
                     reference = Path.Combine(_dir, "b5ref_" + refs.Count.ToString(Inv) + ".mp4");
-                    var refV = new V5("ref", Noise: v.Noise);
+                    var refV = new V5("ref", Noise: v.Noise, CutFrom: v.CutFrom, CutTo: v.CutTo);
                     var refRun = new GpuEncodeRunner(new HardwareAccelDetector(() => ff), async (exe, args, c) =>
-                        // 기준본 = eda728c 체인(스틸 cas 0.50 전 평면) 고정 — 스틸 선예도 변형을 시험하면 그 화질 차이까지 SSIM/PSNR 에 든다
+                        // 기준본 = 변형과 같은 체인(그레인 · 스틸 꼬리 포함)의 전 단계 무손실 — SSIM/PSNR = 부호화 · 파이프라인 손실만(원본 충실도는 Bench9)
                         (await RunAsync(exe, RewriteV5(Rewrite(args, "lanczos", "0.50", grainAtBurn: true, stripGrain: false), refV))).Code == 0, false, ProbeViaCache);
                     Assert.True((await RenderAsync(ff, project, reference, refRun, profile with { Preset = "ultrafast", Crf = 0 }, intermediate: false, null, lossless: true, bgm: bgm)).Result.Ok);
                     refs[noise] = reference;

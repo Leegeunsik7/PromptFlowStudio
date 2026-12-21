@@ -30,15 +30,15 @@ public sealed class PhotoStoryFourthPassTests : IDisposable
          "format":{"duration":"3.000000"}}
         """;
 
-    // ───────────── ① 스틸 cas 0.50 · 영상 카드 0.35 ─────────────
+    // ───────────── ① 스틸 cas(9차: 720p 0.25 → lanczos) · 영상 카드 0.35 ─────────────
 
     [Fact]
-    public void FastRender_StillUsesCas050_VideoCardKeepsCas035()
+    public void FastRender_StillUsesOwnCas_VideoCardKeepsCas035()
     {
-        Assert.Equal("cas=strength=0.50", PhotoStoryComposer.StillUpscaleSharpenFilter);
+        Assert.Equal("cas=strength=0.25", PhotoStoryComposer.StillPreUpscaleSharpenFilter);
         var (w, h) = PhotoStoryRenderProfile.Fast.Size(false);
         var still = Graph(PhotoStoryComposer.BuildStillClipArgs("p.jpg", "zoom_in", 3.0, w, h, true, "o.mp4", PhotoStoryRenderProfile.Fast, false, SubjectFocalPoint.Center, null, FilmLook())!);
-        Assert.Contains(",scale=1920:1080:flags=lanczos,cas=strength=0.50,", still);
+        Assert.Contains(",cas=strength=0.25,scale=1920:1080:flags=lanczos,", still);
         Assert.DoesNotContain("cas=strength=0.35", still);
         var video = Graph(PhotoStoryComposer.BuildVideoClipArgs("c.mp4", 3.0, w, h, true, "o.mp4", PhotoStoryRenderProfile.Fast, false, null, lowResAiVideo: false, FilmLook()));
         Assert.Contains(",scale=1920:1080:flags=lanczos,cas=strength=0.35,", video);

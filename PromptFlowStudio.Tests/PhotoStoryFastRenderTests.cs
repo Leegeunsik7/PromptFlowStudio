@@ -106,8 +106,8 @@ public sealed class PhotoStoryFastRenderTests : IDisposable
         Assert.Contains(":s=1280x720:", g);                                                     // zoompan 연산 해상도
         Assert.DoesNotContain("3840:2160", g);
         Assert.Contains(StoryboardStitchService.GradingFilter + "," + FFmpegVideoStitchService.DebandFilter + ",eq=brightness=", g);   // 밴딩 제거는 720p(색보정 뒤)
-        Assert.EndsWith(",scale=1920:1080:flags=lanczos,cas=strength=0.50," + MotionFilterCompiler.FilmGrainFilter + ",format=yuv420p[psv]", g);   // 🔬 스틸 = cas 0.50
-        Assert.Equal(1, CountOf(g, "cas="));                                                    // 선명화는 업스케일 뒤 1회
+        Assert.EndsWith(",cas=strength=0.25,scale=1920:1080:flags=lanczos," + MotionFilterCompiler.FilmGrainFilter + ",format=yuv420p[psv]", g);   // ⚡ 9차 스틸 = 720p cas 0.25 → 업스케일
+        Assert.Equal(1, CountOf(g, "cas="));                                                    // 선명화는 업스케일 직전 1회
         Assert.Equal(1, CountOf(g, "noise="));                                                  // 그레인은 업스케일 뒤 1회
         // 블룸 · 대기 레이어는 최종 출력(1080p) 기준 크기 → 연산 해상도(720p)로 합성(먼지 밀도 · 블룸 반경 = 본 렌더와 동일)
         Assert.Contains("[pbg]scale=480:270:flags=fast_bilinear,", g);
@@ -117,14 +117,14 @@ public sealed class PhotoStoryFastRenderTests : IDisposable
 
         // 🏢 미세 그레인 · 필름 질감 OFF
         var subtle = look with { SubtleGrain = true };
-        Assert.EndsWith(",cas=strength=0.50," + MotionFilterCompiler.FilmGrainSubtleFilter + ",format=yuv420p[psv]",
+        Assert.EndsWith(",cas=strength=0.25,scale=1920:1080:flags=lanczos," + MotionFilterCompiler.FilmGrainSubtleFilter + ",format=yuv420p[psv]",
             Graph(PhotoStoryComposer.BuildStillClipArgs("p.jpg", "zoom_in", 3.0, w, h, true, "o.mp4", PhotoStoryRenderProfile.Fast, false, SubjectFocalPoint.Center, null, subtle)!));
         var noFilm = look with { FilmTexture = false };
-        Assert.EndsWith(",scale=1920:1080:flags=lanczos,cas=strength=0.50,format=yuv420p[psv]",
+        Assert.EndsWith(",cas=strength=0.25,scale=1920:1080:flags=lanczos,format=yuv420p[psv]",
             Graph(PhotoStoryComposer.BuildStillClipArgs("p.jpg", "zoom_in", 3.0, w, h, true, "o.mp4", PhotoStoryRenderProfile.Fast, false, SubjectFocalPoint.Center, null, noFilm)!));
         // 세로형 = 720x1280 연산 → 1080x1920 마감
         var (vw, vh) = PhotoStoryRenderProfile.Fast.Size(true);
-        Assert.Contains(",scale=1080:1920:flags=lanczos,cas=",
+        Assert.Contains(",cas=strength=0.25,scale=1080:1920:flags=lanczos,",
             Graph(PhotoStoryComposer.BuildStillClipArgs("p.jpg", "zoom_in", 3.0, vw, vh, true, "o.mp4", PhotoStoryRenderProfile.Fast, false, SubjectFocalPoint.Center, null, look)!));
     }
 
@@ -205,7 +205,7 @@ public sealed class PhotoStoryFastRenderTests : IDisposable
         var r1 = await service.RenderWithProfileAsync(project, Path.Combine(_dir, "o1", "s_full.mp4"), null, null, profile);
         Assert.True(r1.Ok, r1.Message);
         Assert.Equal(3, calls.Count(IsClip));
-        Assert.All(calls.Where(IsClip), a => Assert.Contains(",scale=1920:1080:flags=lanczos,cas=", Graph(a)));
+        Assert.All(calls.Where(IsClip), a => Assert.Contains(",cas=strength=0.25,scale=1920:1080:flags=lanczos", Graph(a)));   // 스틸 컷 = 720p cas → 업스케일(9차)
         Assert.Contains("⚡ 고속 렌더(1280x720 연산 → 1920x1080 업스케일 마감)", r1.Message);
         Assert.NotNull(r1.Delivery);
         Assert.True(r1.Delivery!.Probed);

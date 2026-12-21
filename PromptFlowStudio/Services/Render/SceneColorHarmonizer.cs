@@ -209,6 +209,10 @@ public static class SceneColorHarmonizer
     /// 출력 비트 동일(±0.100 전 201값 × rgb24 · yuv420p 왕복 + 커브 · 밴딩 제거 문맥 실측 · 컷 출력 PSNR ∞)하면서 컷 CPU(단일 스레드) 5.56 → 3.86초.
     /// 3D LUT(<c>lut3d</c> .cube 17/33 · 사면체)는 더 느리고(컷 CPU 동일~+8%) 보간 오차(PSNR 50.7dB)로 미채택. <c>colorchannelmixer</c> · <c>eq</c> 는 채널별 상수 이동을 표현할 수 없다.
     /// 식은 비트 깊이 무관(<c>maxval</c>) · 쉼표 없음(필터 그래프 이스케이프 불필요). 이동 0 채널은 생략(기본 = 항등).
+    /// 🔬 9차 실측(미채택): 뒤따르는 <c>curves</c>(자연 스플라인 S곡선)를 FFmpeg 보간식 그대로 이 이동과 합성한 단일 <c>lutrgb</c>(채널당 4구간 3차식 · 절삭)는
+    /// ±0.100 전 201값 × rgb24 · 컷 출력 PSNR ∞ 로 비트 동일하지만 컷 CPU 20.94 → 20.77초(5컷 합 · 5회 중앙값 · −0.8% = 잡음 범위) — 1D 표 조회는 이미 싸고,
+    /// 색 구간 비용은 RGB 우회(yuv420p ↔ rgb24 자동 변환 2회)와 <c>vignette</c> 에 있다. <c>vignette</c> 를 YUV 로 옮기면 PSNR 39.3dB(비동일) · CPU 이득 없음.
+    /// 정적 <c>eq</c>(대비 · 채도)는 YUV 휘도 · 색차 연산이라 RGB 채널별 표로 합칠 수 없다.
     /// </summary>
     public static string BuildBalanceShift(double red, double green, double blue)
     {
