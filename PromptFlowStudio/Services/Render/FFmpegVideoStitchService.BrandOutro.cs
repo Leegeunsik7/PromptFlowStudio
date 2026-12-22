@@ -65,19 +65,26 @@ public sealed record BrandOutro(string? LogoPath, string? Company, string? Sloga
             }
             Span<byte> tail = stackalloc byte[LogoTailBytes];
             var isJpeg = head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF;
-            if (isJpeg || (head[0] == (byte)'B' && head[1] == (byte)'M'))
+            var isBmp = head[0] == (byte)'B' && head[1] == (byte)'M';
+            var isGif = IsGifSignature(head);
+            var isWebp = head.StartsWith("RIFF"u8) && head.Slice(8, 4).SequenceEqual("WEBP"u8);
+            if (isJpeg || isBmp || isGif || isWebp)
             {
                 // 🧯 19차 — JPEG·BMP 는 앞부분 창(≤ LogoScanWindowBytes) 1회 순차 읽기로 구조까지 검사(본문 쓰레기 → ffmpeg -loop 1 무한 대기 실측)
-                var win = new byte[(int)Math.Min(length, isJpeg ? LogoScanWindowBytes : BmpHeaderWindowBytes)];   // BMP 는 헤더(≤ 138B)만
+                // 🧯 20차 — GIF(첫 이미지까지 블록 체인) · WEBP(VP8 키프레임 헤더 · 파티션) 도 같은 창으로(ffmpeg 가 프레임 0장 = 무한 대기 실측)
+                var win = new byte[(int)Math.Min(length, isBmp ? BmpHeaderWindowBytes : LogoScanWindowBytes)];   // BMP 는 헤더(≤ 138B)만
                 head.CopyTo(win);
                 fs.ReadExactly(win.AsSpan(LogoHeadBytes));
                 if (win.Length == length) win.AsSpan(win.Length - LogoTailBytes).CopyTo(tail);
                 else { fs.Seek(length - LogoTailBytes, SeekOrigin.Begin); fs.ReadExactly(tail); }
-                return IsLogoHeaderValid(head, tail, length) && (isJpeg ? IsJpegStructureValid(win, length) : IsBmpStructureValid(win, length));
+                if (!IsLogoHeaderValid(head, tail, length)) return false;
+                if (isJpeg) return IsJpegStructureValid(win, length);
+                if (isBmp) return IsBmpStructureValid(win, length);
+                return isGif ? IsGifStructureValid(win, length) : IsWebpStructureValid(win, length);
             }
             fs.Seek(length - LogoTailBytes, SeekOrigin.Begin);
             fs.ReadExactly(tail);
-            return IsLogoHeaderValid(head, tail, length);   // WEBP·GIF 는 헤더 검사까지(VP8/LZW 본문 손상은 디코딩 없이 판별 불가 — 타임아웃이 막는다)
+            return IsLogoHeaderValid(head, tail, length);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException)
         {
@@ -196,6 +203,204 @@ public sealed record BrandOutro(string? LogoPath, string? Company, string? Sloga
         if (off < 14 + dib || off > length) return false;
         var stride = (w * bpp + 31) / 32 * 4;
         return comp is 1 or 2 || off + stride * absH <= length;   // RLE 는 압축 길이를 헤더로 알 수 없다
+    }
+
+    /// <summary>GIF 시그니처(GIF87a · GIF89a).</summary>
+    public static bool IsGifSignature(ReadOnlySpan<byte> head)
+        => head.StartsWith("GIF87a"u8) || head.StartsWith("GIF89a"u8);
+
+    /// <summary>
+    /// 🎞 20차 — 로고 파일이 GIF 인지(앞 6바이트 시그니처 · 확장자 무관). ffmpeg gif 디먹서는 image2 의 <c>-loop 1</c> 을 몰라
+    /// ("Option loop not found") 정상 GIF 도 아웃트로가 항상 실패했다 → GIF 는 <c>-stream_loop -1</c> 로 반복한다. 읽기 실패 = false.
+    /// </summary>
+    public static bool IsGifFile(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.None);
+            Span<byte> sig = stackalloc byte[6];
+            return fs.Length >= sig.Length && fs.ReadAtLeast(sig, sig.Length, throwOnEndOfStream: false) == sig.Length && IsGifSignature(sig);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 🧯 20차 — GIF 구조 검사(순수 함수): 논리 화면(가로·세로 ≠ 0) · 전역 팔레트 길이 → 첫 이미지 서술자까지 블록 체인(확장 0x21 의 하위 블록 길이 · 소개자 0x2C/0x21 외 = 무효 ·
+    /// 이미지 전 종료자 0x3B = 프레임 없음) · 이미지 위치(left &lt; 화면 가로 · top &lt; 화면 세로) · LZW 최소 코드 크기 1~11 — ffmpeg gif 디코더가 오류를 내는 조건과 같다.
+    /// LZW 본문은 디코딩 없이 판별하지 않는다(뒤쪽 손상은 ffmpeg 도 디코드). 창(<paramref name="window"/>)을 벗어나 판정할 수 없으면 true(판정 보류).
+    /// 실측: 본문이 쓰레기·FF·0 인 GIF 는 ffmpeg 가 프레임 0장 → <c>-stream_loop -1</c> 입력이 끝나지 않음 → 이 검사로 차단 · 뒤 절반 손상은 디코드(통과).
+    /// </summary>
+    public static bool IsGifStructureValid(ReadOnlySpan<byte> window, long length)
+    {
+        if (window.Length < 13 || !IsGifSignature(window)) return false;
+        int sw = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(window.Slice(6, 2));
+        int sh = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(window.Slice(8, 2));
+        if (sw == 0 || sh == 0) return false;
+        var whole = window.Length >= length;
+        long p = 13;
+        if ((window[10] & 0x80) != 0) p += 3L << ((window[10] & 7) + 1);
+        while (true)
+        {
+            if (p >= window.Length) return !whole;                   // 창 밖 = 판정 보류 · 파일 끝 = 이미지 없음
+            var b = window[(int)p++];
+            if (b == 0x2C)
+            {
+                if (p + 9 > window.Length) return !whole;
+                int left = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(window.Slice((int)p, 2));
+                int top = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(window.Slice((int)p + 2, 2));
+                var flags = window[(int)p + 8];
+                if (left >= sw || top >= sh) return false;
+                p += 9;
+                if ((flags & 0x80) != 0) p += 3L << ((flags & 7) + 1);
+                if (p >= window.Length) return !whole;
+                return window[(int)p] is >= 1 and <= 11;            // LZW 최소 코드 크기(ffmpeg: 1 ≤ csize < 12)
+            }
+            if (b != 0x21) return false;                              // 0x3B(이미지 전 종료) · 그 밖 = 프레임 없음
+            if (p >= window.Length) return !whole;
+            p++;                                                      // 확장 레이블
+            while (true)
+            {
+                if (p >= window.Length) return !whole;
+                var size = window[(int)p++];
+                if (size == 0) break;
+                p += size;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 🧯 20차 — WEBP 구조 검사(순수 함수): RIFF 청크 체인을 따라 첫 <c>VP8 </c>(손실) 청크를 찾아 ffmpeg VP8 프레임 헤더 검사를 그대로 재현한다 —
+    /// 청크 길이(짝수 패딩 포함) ≤ 남은 길이 · 키프레임 · 1차 파티션 길이 · 시작 코드 9D 01 2A · 가로·세로 ≠ 0 · 불 디코더로 1차 헤더(색 공간 · 세그먼트 · 루프 필터 ·
+    /// 델타)를 읽어 계수 파티션 수와 길이 표가 남은 데이터 안인지(ffmpeg "Invalid partitions"). <c>VP8L</c>(무손실) · 확장/애니메이션 청크만 있는 파일 ·
+    /// 창 밖은 종전대로 통과(헤더 검사까지 · 타임아웃이 막는다).
+    /// 실측: 본문이 쓰레기·FF 인 WEBP 는 "Invalid partitions" 로 프레임 0장 → <c>-loop 1</c> 무한 대기 → 이 검사로 차단 · 0 · 뒤 절반 손상은 디코드(통과).
+    /// </summary>
+    public static bool IsWebpStructureValid(ReadOnlySpan<byte> window, long length)
+    {
+        if (window.Length < 20 || !window.StartsWith("RIFF"u8) || !window.Slice(8, 4).SequenceEqual("WEBP"u8)) return false;
+        long p = 12;
+        while (length - p > 8)
+        {
+            if (p + 8 > window.Length) return true;                   // 창 밖 = 판정 보류
+            var size = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(window.Slice((int)p + 4, 4));
+            var vp8 = window.Slice((int)p, 4).SequenceEqual("VP8 "u8);
+            if (window.Slice((int)p, 4).SequenceEqual("VP8L"u8)) return true;
+            var padded = (long)size + (size & 1);
+            var data = p + 8;
+            if (size == uint.MaxValue || length - data < padded) return !vp8;   // ffmpeg: 남은 데이터보다 큰 청크 → 중단(VP8 이면 프레임 없음)
+            if (vp8) return IsVp8KeyframeValid(window, data, padded, length);
+            p = data + padded;
+        }
+        return true;                                                  // VP8 청크 없음(애니메이션 등) = 판정 보류
+    }
+
+    /// <summary>ffmpeg <c>vp8_decode_frame_header</c> + <c>setup_partitions</c> 의 실패 조건(키프레임 · 정지 영상 1장 기준).</summary>
+    private static bool IsVp8KeyframeValid(ReadOnlySpan<byte> window, long data, long packet, long length)
+    {
+        if (packet < 3) return false;
+        if (data + 10 > window.Length) return window.Length < length;   // 창 밖 = 판정 보류 · 파일 끝 = 헤더 부족
+        var tag = window[(int)data] | (window[(int)data + 1] << 8) | (window[(int)data + 2] << 16);
+        if ((tag & 1) != 0) return false;                             // 인터 프레임 — 앞 키프레임 없음
+        long headerSize = tag >> 5;
+        var bufSize = packet - 3;
+        if (headerSize > bufSize - 7) return false;                   // "Header size larger than data provided"
+        if (window[(int)data + 3] != 0x9D || window[(int)data + 4] != 0x01 || window[(int)data + 5] != 0x2A) return false;
+        var w = (window[(int)data + 6] | (window[(int)data + 7] << 8)) & 0x3FFF;
+        var h = (window[(int)data + 8] | (window[(int)data + 9] << 8)) & 0x3FFF;
+        if (w == 0 || h == 0 || headerSize < 1) return false;
+        bufSize -= 7;
+        var first = data + 10;
+        if (first + headerSize + 3 * 3 + 2 > window.Length && window.Length < length) return true;   // 창 밖 = 판정 보류
+        var rac = new Vp8BoolDecoder(window, first, first + headerSize);
+        rac.Bit(); rac.Bit();                                         // 색 공간 · 클램핑
+        if (rac.Bit())                                                // 세그먼트
+        {
+            var updateMap = rac.Bit();
+            if (rac.Bit())
+            {
+                rac.Bit();
+                for (var i = 0; i < 4; i++) rac.SignedSkip(7);
+                for (var i = 0; i < 4; i++) rac.SignedSkip(6);
+            }
+            if (updateMap) for (var i = 0; i < 3; i++) if (rac.Bit()) rac.Uint(8);
+        }
+        rac.Bit(); rac.Uint(6); rac.Uint(3);                          // 필터 종류 · 레벨 · 선명도
+        if (rac.Bit() && rac.Bit())                                   // 루프 필터 델타 사용 · 갱신
+            for (var i = 0; i < 8; i++) if (rac.Bit()) { rac.Uint(6); rac.Bit(); }
+        var parts = 1 << rac.Uint(2);
+        bufSize -= headerSize;
+        var sizes = first + headerSize;
+        bufSize -= 3 * (parts - 1);
+        if (bufSize < 0) return false;
+        for (var i = 0; i < parts - 1; i++)
+        {
+            var at = sizes + 3 * i;
+            long size = Vp8BoolDecoder.ByteAt(window, at) | (Vp8BoolDecoder.ByteAt(window, at + 1) << 8) | (Vp8BoolDecoder.ByteAt(window, at + 2) << 16);
+            if (bufSize - size < 0 || size < 1) return false;
+            bufSize -= size;
+        }
+        return bufSize >= 1;
+    }
+
+    /// <summary>ffmpeg <c>VPXRangeCoder</c>(vpx_rac_renorm · vpx_rac_get_prob 128) 그대로 — 버퍼 밖은 0(ffmpeg 패딩).</summary>
+    private ref struct Vp8BoolDecoder
+    {
+        private readonly ReadOnlySpan<byte> _b;
+        private readonly long _end;
+        private long _pos;
+        private uint _code;
+        private int _high;
+        private int _bits;
+
+        public Vp8BoolDecoder(ReadOnlySpan<byte> b, long start, long end)
+        {
+            _b = b;
+            _end = end;
+            _high = 255;
+            _bits = -16;
+            _code = (uint)((ByteAt(b, start) << 16) | (ByteAt(b, start + 1) << 8) | ByteAt(b, start + 2));
+            _pos = start + 3;
+        }
+
+        public static int ByteAt(ReadOnlySpan<byte> b, long i) => i >= 0 && i < b.Length ? b[(int)i] : 0;
+
+        public bool Bit()
+        {
+            var shift = _high == 0 ? 8 : 7 - System.Numerics.BitOperations.Log2((uint)_high);
+            _high <<= shift;
+            var code = _code << shift;
+            _bits += shift;
+            if (_bits >= 0 && _pos < _end)
+            {
+                code |= (uint)((ByteAt(_b, _pos) << 8) | ByteAt(_b, _pos + 1)) << _bits;
+                _pos += 2;
+                _bits -= 16;
+            }
+            var low = 1 + (((_high - 1) * 128) >> 8);
+            var lowShift = (uint)low << 16;
+            var bit = code >= lowShift;
+            if (bit) { _high -= low; _code = code - lowShift; }
+            else { _high = low; _code = code; }
+            return bit;
+        }
+
+        public int Uint(int n)
+        {
+            var v = 0;
+            while (n-- > 0) v = (v << 1) | (Bit() ? 1 : 0);
+            return v;
+        }
+
+        public void SignedSkip(int n)
+        {
+            if (!Bit()) return;
+            Uint(n);
+            Bit();
+        }
     }
 
     /// <summary>
@@ -408,6 +613,15 @@ public sealed partial class FFmpegVideoStitchService
     /// </summary>
     public static string[] BuildBrandOutroArgs(string videoPath, string? logoPath, int width, int height, double fps, bool hasAudio,
                                                string? fontPath, string? companyTextFile, string? sloganTextFile, string outputPath)
+        => BuildBrandOutroArgs(videoPath, logoPath, width, height, fps, hasAudio, fontPath, companyTextFile, sloganTextFile, outputPath, logoIsGif: false);
+
+    /// <summary>
+    /// <see cref="BuildBrandOutroArgs(string, string?, int, int, double, bool, string?, string?, string?, string)"/> + 🎞 20차 GIF 로고 —
+    /// <paramref name="logoIsGif"/>=true 면 로고 입력을 <c>-loop 1</c>(image2 전용 · gif 디먹서는 "Option loop not found") 대신 <c>-stream_loop -1</c> 로 반복
+    /// (정지 GIF 는 같은 1장 · 움직이는 GIF 는 1.5초 동안 재생 반복). 그 밖의 인자는 문자열까지 동일.
+    /// </summary>
+    public static string[] BuildBrandOutroArgs(string videoPath, string? logoPath, int width, int height, double fps, bool hasAudio,
+                                               string? fontPath, string? companyTextFile, string? sloganTextFile, string outputPath, bool logoIsGif)
     {
         ArgumentNullException.ThrowIfNull(videoPath);
         ArgumentNullException.ThrowIfNull(outputPath);
@@ -424,7 +638,8 @@ public sealed partial class FFmpegVideoStitchService
         var logoIdx = -1;
         if (!string.IsNullOrWhiteSpace(logoPath))
         {
-            args.AddRange(["-loop", "1", "-t", dur, "-i", logoPath]);
+            if (logoIsGif) args.AddRange(["-stream_loop", "-1", "-t", dur, "-i", logoPath]);
+            else args.AddRange(["-loop", "1", "-t", dur, "-i", logoPath]);
             logoIdx = next++;
         }
         var silenceIdx = -1;
@@ -511,7 +726,7 @@ public sealed partial class FFmpegVideoStitchService
             if (slogan is not null) File.WriteAllText(sloganFile, slogan, new UTF8Encoding(false));
             var args = BuildBrandOutroArgs(full, hasLogo ? Path.GetFullPath(outro.LogoPath!) : null,
                 probe?.Width ?? 0, probe?.Height ?? 0, probe?.Fps ?? 0, hasAudio, font,
-                company is null ? null : companyFile, slogan is null ? null : sloganFile, tmp);
+                company is null ? null : companyFile, slogan is null ? null : sloganFile, tmp, logoIsGif: hasLogo && BrandOutro.IsGifFile(outro.LogoPath));
             var ran = await _run(ffmpeg, args, gt).ConfigureAwait(false);
             if (gt.IsCancellationRequested)
             {

@@ -599,6 +599,10 @@ public sealed partial class FFmpegVideoStitchService
         var temps = new List<string>(n);
         var list = SessionTemp(full + ".concat.txt");
         var canceled = new HybridOutcome(new VideoStitchResult(false, false, null, n, "취소됨"), null, 0, 0, 0, 0, 0, 0);
+        // ⚡ 20차 — 휩 팬 묶음 렌더는 띄워 두고 직통 복사 · 정규화와 겹친다(실패 = 어차피 전체 폴백이라 결과가 이후 분기를 바꾸지 않음).
+        //    조기 반환 · 예외 시에는 finally 에서 취소 후 끝까지 기다린 뒤 임시본을 지운다(쓰는 중인 파일 삭제 · 잔존 방지).
+        List<(Task<bool> Run, string Temp)>? groupRuns = null;
+        CancellationTokenSource? groupCts = null;
         try
         {
             var dir = Path.GetDirectoryName(full);
@@ -659,9 +663,9 @@ public sealed partial class FFmpegVideoStitchService
                     for (var k = 0; k < inputs.Length; k++) { inputs[k] = Path.GetFullPath(cuts[s + k].VideoPath); gd[k] = dur[s + k]; }
                     filters[0] = motionFilter;
                     temps.Add(tmp);
-                    var okGroup = await RunSegmentCachedAsync(ffmpeg, MotionFilterCompiler.BuildWhipPanGroupArgs(inputs, filters, gd, w, h, audio, tmp, FastPreview), inputs, tmp, ct).ConfigureAwait(false);
-                    if (ct.IsCancellationRequested) return canceled;
-                    if (!okGroup || !File.Exists(tmp) || new FileInfo(tmp).Length == 0) return default;
+                    groupCts ??= CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    (groupRuns ??= new List<(Task<bool> Run, string Temp)>(2)).Add(
+                        (RunSegmentCachedAsync(ffmpeg, MotionFilterCompiler.BuildWhipPanGroupArgs(inputs, filters, gd, w, h, audio, tmp, FastPreview), inputs, tmp, groupCts.Token), tmp));
                     if (motionFilter is not null) motion++;
                     whips += e - s;
                     rendered += inputs.Length;
@@ -721,6 +725,14 @@ public sealed partial class FFmpegVideoStitchService
                 if (!okNorm || !File.Exists(tmp) || new FileInfo(tmp).Length == 0) return default;
                 rendered++;
             }
+            if (groupRuns is not null)
+                for (var i = 0; i < groupRuns.Count; i++)
+                {
+                    var (run, gtmp) = groupRuns[i];
+                    var okGroup = await run.ConfigureAwait(false);
+                    if (ct.IsCancellationRequested) return canceled;
+                    if (!okGroup || !File.Exists(gtmp) || new FileInfo(gtmp).Length == 0) return default;
+                }
 
             File.WriteAllText(list, BuildConcatList(segments, segSec), new UTF8Encoding(false));
             var ok = await _run(ffmpeg, MotionFilterCompiler.BuildHybridConcatArgs(list, full, audio), ct).ConfigureAwait(false);
@@ -751,6 +763,22 @@ public sealed partial class FFmpegVideoStitchService
         }
         finally
         {
+            if (groupRuns is not null)
+            {
+                var pending = false;
+                for (var i = 0; i < groupRuns.Count; i++) pending |= !groupRuns[i].Run.IsCompleted;
+                if (pending)
+                {
+                    try { groupCts!.Cancel(); }
+                    catch (AggregateException ex) { Program.Log("Stitch.HybridGroupCancel", ex); }
+                }
+                for (var i = 0; i < groupRuns.Count; i++)
+                {
+                    try { await groupRuns[i].Run.ConfigureAwait(false); }
+                    catch (Exception ex) when (ex is not OutOfMemoryException) { if (ex is not OperationCanceledException) Program.Log("Stitch.HybridGroup", ex); }
+                }
+            }
+            groupCts?.Dispose();
             TryDelete(list);
             for (var i = 0; i < temps.Count; i++) TryDelete(temps[i]);
         }

@@ -1433,26 +1433,30 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
     /// 🧯 17차 — 손상 로고 PNG 로 아웃트로 ffmpeg 가 멈추던 문제(<c>-loop 1</c> 입력이 디코드 실패로 끝나지 않음 · 실측 15초 타임아웃까지 무한 대기) 차단 실측.
     /// "text": 헤더 검사로 사전 차단(아웃트로 ffmpeg 미실행). "idat": 헤더는 정상(시그니처 · IHDR · IEND)이나 IDAT 가 손상 → 18차 PNG 본문 검사(CRC · zlib)로 사전 차단.
     /// "jpeg": SOI + 쓰레기 + EOI — 18차까지는 헤더 검사를 통과해 ffmpeg 가 멈췄다(15초 무한 대기 → 타임아웃) · 19차 JPEG 구조 검사(마커 길이 파일 밖)로 사전 차단.
-    /// "webp": ffmpeg 가 만든 정상 WEBP 의 본문(33바이트 뒤 ~ 끝 12바이트 앞)을 0xFF 로 — 헤더 검사 통과 · VP8 본문 손상은 디코딩 없이 판별 불가 ·
-    /// 실제 ffmpeg 가 멈춤(19차 실측 20초+) → 아웃트로 타임아웃(8초)이 프로세스를 종료(타임아웃 경로 실측 유지).
-    /// 네 경우 모두 본편 569 프레임 유지 · '⚠ 브랜드 아웃트로 누락' 납품 불가 · 요약 순서(판정 → ♻ → 🎞 → 🧠) 각 1회 · 임시 산출물(.outro.mp4 · 문구 파일) 없음.
+    /// "webp": ffmpeg 가 만든 정상 WEBP(손실 · VP8)의 본문(33바이트 뒤 ~ 끝 12바이트 앞)을 0xFF 로 — 19차까지는 헤더 검사만 통과해 ffmpeg 가 멈췄다(타임아웃) ·
+    /// 20차 VP8 키프레임 헤더 · 파티션 검사("Invalid partitions" 재현)로 사전 차단. "gif": 정상 GIF 본문 0xFF — 20차 GIF 블록 체인 검사로 사전 차단.
+    /// "webpl": 무손실(VP8L) WEBP 본문 0xFF — VP8L 은 여전히 헤더 검사까지라 통과 → 실제 ffmpeg 가 멈춤 → 아웃트로 타임아웃(8초)이 프로세스를 종료(타임아웃 경로 실측 유지).
+    /// 모든 경우 본편 569 프레임 유지 · '⚠ 브랜드 아웃트로 누락' 납품 불가 · 요약 순서(판정 → ♻ → 🎞 → 🧠) 각 1회 · 임시 산출물(.outro.mp4 · 문구 파일) 없음.
     /// </summary>
     [Theory]
     [InlineData("text")]
     [InlineData("idat")]
     [InlineData("jpeg")]
     [InlineData("webp")]
+    [InlineData("gif")]
+    [InlineData("webpl")]
     public async Task RealFfmpeg_Hybrid_CorruptLogo_OutroGuarded_NoHang_Frames569_OutroMissing(string kind)
     {
         var ff = Ffmpeg();
         if (ff is null || !File.Exists(Ffprobe(ff))) return;
         var project = await MakeOutroProjectAsync(ff, "ai17" + kind + "_");
-        var logo = Path.Combine(_dir, "logo17_" + kind + (kind switch { "jpeg" => ".jpg", "webp" => ".webp", _ => ".png" }));
+        var logo = Path.Combine(_dir, "logo17_" + kind + (kind switch { "jpeg" => ".jpg", "webp" or "webpl" => ".webp", "gif" => ".gif", _ => ".png" }));
         if (kind == "text") File.WriteAllText(logo, "not a png");
         else if (kind == "jpeg") File.WriteAllBytes(logo, [0xFF, 0xD8, 0xFF, 0xE0, .. System.Linq.Enumerable.Repeat((byte)'A', 60), 0xFF, 0xD9]);
-        else if (kind == "webp")
+        else if (kind is "webp" or "webpl" or "gif")
         {
-            var mk = await RunAsync(ff, ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=480x240", "-frames:v", "1", "-c:v", "libwebp", logo]);
+            string[] codec = kind switch { "webp" => ["-c:v", "libwebp"], "webpl" => ["-c:v", "libwebp", "-lossless", "1"], _ => [] };
+            var mk = await RunAsync(ff, ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=480x240", "-frames:v", "1", .. codec, logo]);
             Assert.True(mk.Code == 0, mk.Err);
             var w = File.ReadAllBytes(logo);
             w.AsSpan(BrandOutro.LogoHeadBytes, w.Length - BrandOutro.LogoHeadBytes - BrandOutro.LogoTailBytes).Fill(0xFF);
@@ -1470,7 +1474,7 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
             idat.AddRange(new byte[4]);   // CRC(무의미)
             File.WriteAllBytes(logo, [.. g.AsSpan(0, 33).ToArray(), .. idat, .. g.AsSpan(g.Length - 12).ToArray()]);
         }
-        Assert.Equal(kind == "webp", BrandOutro.IsLogoFileValid(logo));               // text·idat·jpeg = 사전 차단 · webp = 검사 통과(타임아웃이 막는다)
+        Assert.Equal(kind == "webpl", BrandOutro.IsLogoFileValid(logo));              // text·idat·jpeg·webp·gif = 사전 차단 · webpl = 검사 통과(타임아웃이 막는다)
         project.OutroLogoPath = logo;
 
         var output = Path.Combine(_dir, "cl17" + kind + ".mp4");
@@ -1496,7 +1500,7 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
         const string verdict = "⚠ 납품 전 확인 필요 — 브랜드 아웃트로 누락";
         Assert.Equal(verdict + " · " + d.CacheNoteKo + " · " + d.FrameNoteKo + " · " + d.DepthNoteKo, d.SummaryKo);
         Assert.EndsWith(" · " + d.SummaryKo, res.Message, StringComparison.Ordinal);
-        var skip = kind != "webp" ? "브랜드 아웃트로 생략(로고 이미지 손상 — 합성 사전 차단)" : "브랜드 아웃트로 생략(합성 시간 초과 8초)";
+        var skip = kind != "webpl" ? "브랜드 아웃트로 생략(로고 이미지 손상 — 합성 사전 차단)" : "브랜드 아웃트로 생략(합성 시간 초과 8초)";
         foreach (var note in new[] { verdict, d.CacheNoteKo, d.FrameNoteKo, d.DepthNoteKo, skip }) Assert.Equal(1, Count(res.Message, note));
         Assert.Equal(0, Count(res.Message, "ffmpeg 합성 실패"));
         Assert.Equal(0, Count(res.Message, "🏁 브랜드 아웃트로 1.5초"));
@@ -1508,6 +1512,74 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
         Assert.False(File.Exists(output + FFmpegVideoStitchService.OutroTempSuffix));                         // 🧯 잔여물 없음
         Assert.False(File.Exists(output + ".outro1.txt"));
         Assert.False(File.Exists(output + ".outro2.txt"));
+    }
+
+    /// <summary>
+    /// 🎞 20차 — GIF 로고 아웃트로 실측: 19차까지는 ffmpeg gif 디먹서가 image2 의 <c>-loop 1</c> 을 몰라("Option loop not found") 정상 GIF 도 아웃트로가 항상
+    /// 실패('ffmpeg 합성 실패' → ⚠ 브랜드 아웃트로 누락)했다. 20차는 GIF 를 <c>-stream_loop -1 -t 1.5</c> 로 반복 → 정지 · 움직이는 GIF 모두
+    /// 🏁 아웃트로 1회 · 납품 통과 · 프레임 569 + 36 = 605 균일 · 요약 순서(판정 → ♻ → 🎞 → 🧠) · 아웃트로 한가운데 로고가 실제로 보임(배경 네이비와 다른 화소).
+    /// 로고 파일 이름을 .png 로 바꿔도(내용은 GIF) 시그니처로 판정해 같은 경로를 탄다.
+    /// </summary>
+    [Theory]
+    [InlineData("still", ".gif")]
+    [InlineData("anim", ".gif")]
+    [InlineData("still", ".png")]
+    public async Task RealFfmpeg_Hybrid_GifLogo_OutroAppended_Frames605(string kind, string ext)
+    {
+        var ff = Ffmpeg();
+        if (ff is null || !File.Exists(Ffprobe(ff))) return;
+        var project = await MakeOutroProjectAsync(ff, "ai20" + kind + ext.TrimStart('.') + "_");
+        var gif = Path.Combine(_dir, "logo20_" + kind + ".gif");
+        string[] src = kind == "anim" ? ["-f", "lavfi", "-i", "testsrc2=size=480x240:rate=10", "-t", "0.6"] : ["-f", "lavfi", "-i", "testsrc2=size=480x240", "-frames:v", "1"];
+        var mk = await RunAsync(ff, ["-y", "-hide_banner", "-loglevel", "error", .. src, gif]);
+        Assert.True(mk.Code == 0, mk.Err);
+        var logo = Path.ChangeExtension(gif, ext);
+        if (logo != gif) File.Move(gif, logo);
+        Assert.True(BrandOutro.IsLogoFileValid(logo));
+        Assert.True(BrandOutro.IsGifFile(logo));
+        project.OutroLogoPath = logo;
+
+        var output = Path.Combine(_dir, "gl20" + kind + ext.TrimStart('.') + ".mp4");
+        var (res, sec) = await RenderAsync(ff, project, output, AppGpu(ff, enabled: true), PhotoStoryRenderProfile.MasterFor(project), intermediate: true, null,
+                                           cacheDir: Path.Combine(_dir, "gl20cache" + kind + ext.TrimStart('.')));
+        Assert.True(res.Ok, res.Message);
+        var d = res.Delivery;
+        Assert.NotNull(d);
+        Assert.True(d!.IsDeliverable, res.Message);
+        const int withOutro = ExpectedFrames + 36;
+        var frames = await CountFramesAsync(ff, output);
+        var (distinct, uniform) = await PtsIntegrityAsync(ff, output);
+        _output.WriteLine("gl20" + kind + ext + " frames=" + frames.ToString(Inv) + " uniform=" + uniform + " render=" + sec.ToString("0.00", Inv) + "s summary=" + d.SummaryKo);
+        Assert.Equal(withOutro, frames);
+        Assert.Equal(frames, distinct);
+        Assert.True(uniform, "gl20 PTS 간격 불균일(아웃트로 이음매)");
+        Assert.Equal("🎞 프레임 " + withOutro.ToString(Inv) + "/" + withOutro.ToString(Inv) + " 균일", d.FrameNoteKo);
+        Assert.Equal("✅ 납품 검수 통과(요청 구성 · 완성 파일 실측 일치) · " + d.CacheNoteKo + " · " + d.FrameNoteKo + " · " + d.DepthNoteKo, d.SummaryKo);
+        foreach (var note in new[] { d.CacheNoteKo, d.FrameNoteKo, d.DepthNoteKo, "✅ 납품 검수 통과", "🏁 브랜드 아웃트로" }) Assert.Equal(1, Count(res.Message, note));
+        Assert.EndsWith(" · " + d.SummaryKo, res.Message, StringComparison.Ordinal);
+        Assert.Equal(0, Count(res.Message, "브랜드 아웃트로 생략"));
+        Assert.Equal(0, Count(res.Message, "브랜드 아웃트로 누락"));
+        AssertKineticBurned(res.Message, output);
+
+        // 아웃트로 한가운데(끝에서 0.75초 · 페이드 밖) 로고 자리 화소 — 배경 네이비(0B 1A 33)와 달라야 로고가 실제로 합성된 것
+        var px = await RunBytesAsync(ff, ["-hide_banner", "-loglevel", "error", "-sseof", "-0.75", "-i", output,
+                                          "-vf", "crop=16:16:952:446,scale=1:1", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
+        Assert.Equal(3, px.Length);
+        Assert.True(Math.Abs(px[0] - 0x0B) + Math.Abs(px[1] - 0x1A) + Math.Abs(px[2] - 0x33) > 40, "로고 자리 화소 " + px[0].ToString(Inv) + "," + px[1].ToString(Inv) + "," + px[2].ToString(Inv));
+        Assert.False(File.Exists(output + FFmpegVideoStitchService.OutroTempSuffix));
+    }
+
+    private static async Task<byte[]> RunBytesAsync(string exe, IReadOnlyList<string> args)
+    {
+        var psi = new ProcessStartInfo(exe) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        using var p = Process.Start(psi)!;
+        var err = p.StandardError.ReadToEndAsync();
+        using var ms = new MemoryStream();
+        await p.StandardOutput.BaseStream.CopyToAsync(ms);
+        await p.WaitForExitAsync();
+        await err;
+        return ms.ToArray();
     }
 
     /// <summary>

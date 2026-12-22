@@ -368,7 +368,7 @@ public sealed class PhotoStoryNineteenthPassTests : IDisposable
     /// <summary>
     /// 실 ffmpeg 산출 JPEG(4:2:0 · 4:2:2 · 4:4:4 · 회색) · BMP(bgr24 · bgra · pal8 · gray · monob · rgb555) · WEBP 정상본 전부 통과(오탐 0).
     /// 본문 변형(33바이트 뒤 ~ 끝 12바이트 앞): 쓰레기 · 0xFF · 0 · 뒤 절반 쓰레기 — 19차 실측에서 ffmpeg <c>-loop 1</c> 이 멈춘 조합(JPEG 쓰레기/FF/0 · BMP 쓰레기/FF)만 차단,
-    /// ffmpeg 가 디코드한 조합(JPEG 뒤 절반 · BMP 0/뒤 절반 · WEBP 쓰레기/0/뒤 절반)은 통과. WEBP FF(멈춤)는 헤더 검사까지라 통과(타임아웃 경로).
+    /// ffmpeg 가 디코드한 조합(JPEG 뒤 절반 · BMP 0/뒤 절반 · WEBP 쓰레기/0/뒤 절반)은 통과. WEBP FF(멈춤)는 20차 VP8 헤더 검사로 차단.
     /// 정상본 검사 비용도 기록한다(PNG 와 같은 자릿수).
     /// </summary>
     [Fact]
@@ -400,7 +400,8 @@ public sealed class PhotoStoryNineteenthPassTests : IDisposable
                 var v = (byte[])b.Clone();
                 var from = kind == "half" ? v.Length / 2 : BrandOutro.LogoHeadBytes;
                 for (var i = from; i < v.Length - BrandOutro.LogoTailBytes; i++) v[i] = kind switch { "ff" => (byte)0xFF, "zero" => (byte)0, _ => (byte)rnd.Next(256) };
-                var expectBlocked = (ext, kind) is ("jpg", "garbage" or "ff" or "zero") or ("bmp", "garbage" or "ff");
+                // 20차 — WEBP FF(ffmpeg "Invalid partitions" 멈춤)도 VP8 헤더 검사로 차단
+                var expectBlocked = (ext, kind) is ("jpg", "garbage" or "ff" or "zero") or ("bmp", "garbage" or "ff") or ("webp", "ff");
                 Assert.True(expectBlocked != BrandOutro.IsLogoFileValid(Bytes("c_" + kind + "." + ext, v)), ext + " " + kind);
             }
         }
