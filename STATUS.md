@@ -1,20 +1,19 @@
-# STATUS (2026-12-22) ⚡ 포토 스토리 20차 — 연결 단계 겹침 · GIF 로고 아웃트로 · GIF/WEBP 손상 본문 사전 차단
+# STATUS (2026-12-22) 🔏 포토 스토리 21차 — VP8L 경계 고정 · 릴리스 봉인 점검
 ## 기준
-- c3a54ee(origin/master · origin/main push 완료) → 0e6905f(코드·테스트) · push 전(결과 확인 후 진행)
-## 변경
-- 연결: 19차 `concat 2.18초`는 병렬 프로세스 합산값 · 실제 벽시계 ≈1.55초(휩 팬 렌더 0.8 + 복사 0.15 + 최종 연결 0.5) → 휩 팬 묶음 렌더를 직통 복사·정규화와 겹침(실패·취소 시 취소 후 대기 → 정리)
-- 최종 연결 0.5초(TS 파일별 프로브 + 프로세스 기동)는 유지 — 프로브 축소 옵션은 길이 −0.1초 · DTS 역전 발생 → 기각 · `+faststart` 유무 차이 없음
-- GIF 로고: gif 디먹서는 `-loop 1` 미지원("Option loop not found") → 시그니처로 GIF 판정 시 `-stream_loop -1 -t 1.5`(정지·움직임·.png 이름 GIF 모두 아웃트로 성공)
-- 로고 검사: GIF(첫 이미지까지 블록 체인 · 위치 · LZW 1~11) · WEBP(VP8 키프레임 헤더 · 불 디코더 파티션 = ffmpeg "Invalid partitions") 구조 검사 추가
-- 유지: `720p cas 0.25 → lanczos 1080p` · 💬 모션 자막 · 요약 순서(판정 → ♻ → 🎞 → 🧠) · 프리뷰 분리 · 문구 불변
-## 실측(8컷 자막·NVENC·BGM·로고 아웃트로 · 19↔20 ABBA 5회 · 부하 CPU 53–100%)
-- 연결 단계 벽시계(첫 렌더) 1.55초 → **1.39초** · 캐시 적중 0.76 → 0.83초(휩 팬 캐시 적중 = 변경 무관 · 노이즈)
-- 전체: 첫 렌더 9.85 → 10.30초 · 적중 4.76 → 4.43초 — 부하 노이즈 범위(차이 판별 불가) · 프레임 605/605 균일 · SSIM 0.9718 · PSNR 44.68 동일
-- 손상 패리티(GIF 3종 · WEBP 손실 3 · 알파 · 무손실 × 9변형 = 72): 차단 37 · **오탐 0** · GIF/손실 WEBP 놓침 0
+- a2460c7(20차 · origin/master · origin/main push 완료) → 240fc01(21차 테스트) · push 전(결과 확인 후 진행)
+## 변경(제품 코드 무변경)
+- `PhotoStoryTwentyFirstPassTests` 7건(실 ffmpeg 불필요): VP8L 은 본문 0xFF/0/쓰레기 · 시그니처 오류 · 빈 본문 · 청크 길이 초과 · VP8X/ICCP 뒤 · 창 밖 모두 통과(헤더 검사까지) ↔ 같은 컨테이너 손실 VP8 손상은 차단
+- 합본 경로: VP8L 손상 로고 → 사전 검사 통과 → `-loop 1` 아웃트로 멈춤 → '합성 시간 초과' · 본편 유지 · 임시 파일 0 / VP8 손상 → ffmpeg 미실행 '합성 사전 차단'
+- 유지: `720p cas 0.25 → lanczos 1080p` · 💬 모션 자막 · 요약 순서(판정 → ♻ → 🎞 → 🧠) · 프리뷰 분리 · concat 병렬 · GIF `-stream_loop -1`
 ## 검증
-- Release `-warnaserror` **0W/0E** · 20차 8/8 · QualityGuardRealFfmpeg(손상 로고 6종 · GIF 아웃트로 3종 포함) · 17–19차 · DeliveryGate 통과
-- 전체 xUnit(실 ffmpeg) **2,620/2,620**(18분 53초)
-## 알려진 격차
-- 무손실 WEBP(VP8L) 본문 손상은 헤더 검사까지 → 8초+ 타임아웃 경로('브랜드 아웃트로 생략(합성 시간 초과)' → ⚠ 누락) 유지
-## 환경 제약
+- Release `-warnaserror` **0W/0E** · 필터 실행(실 ffmpeg: 17–21차 · QualityGuardRealFfmpeg · DeliveryGate · ArchitectureGuardrail) **108/108**(7분 55초) · 21차 단독 7/7
+- 전체 xUnit 미실행(실 ffmpeg 약 19분 · 제품 코드 무변경 · 테스트 파일 1개 추가) — 마지막 전체 2,620/2,620(20차)
+## 알려진 격차 · 제약
+- 무손실 WEBP(VP8L) 본문 손상은 사전 차단 불가 → 앱 기본 타임아웃(60초 + 본편 초×3, 상한 1시간) 대기 후 '⚠ 브랜드 아웃트로 누락'(실측 테스트 8초는 주입값)
 - MAUI: Android SDK 미설치(XA5300) · iOS 워크로드 없음(NETSDK1147) → 이 PC 빌드 불가 · 실 앱 육안 확인 미실시
+## 실전 검수 · 릴리스 봉인 체크리스트
+1. 앱 종료 확인 → Release `-warnaserror` 재빌드(`Start_PromptFlowStudio.bat` 은 exe 가 있으면 재빌드하지 않음 → 옛 exe 실행 위험)
+2. `Verify_Before_First_Run.bat` 종료 코드 0([1] exe · [2] Wan CLI · [3] NVENC 1초 인코딩 · [4] cas 0.25 → lanczos 1080p + libass)
+3. `PFS_FFMPEG` 지정 후 위 필터 실행 108건 통과 · 봉인 직전 전체 xUnit 1회
+4. 실 앱: 8컷 자막·BGM·로고(PNG/GIF) 렌더 → '✅ 납품 검수 통과' · 요약 순서 · 💬 · 🏁 아웃트로 1.5초 · 재실행 ♻ 적중
+5. 로고는 PNG/JPEG/GIF/손실 WEBP 권장 — 무손실 WEBP 손상본은 타임아웃까지 대기(위 격차)
