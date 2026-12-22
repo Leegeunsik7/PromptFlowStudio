@@ -28,13 +28,15 @@ public sealed class PhotoStorySeventeenthPassTests : IDisposable
     private static readonly byte[] PngSig = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
     private static readonly byte[] Iend = [0x00, 0x00, 0x00, 0x00, (byte)'I', (byte)'E', (byte)'N', (byte)'D', 0xAE, 0x42, 0x60, 0x82];
 
-    /// <summary>헤더만 유효한 PNG(시그니처 + IHDR + 임의 IDAT + IEND) — 디코드는 하지 않으므로 검사 통과 대상.</summary>
+    /// <summary>유효 PNG(시그니처 + IHDR + 0 화소 zlib IDAT + IEND · CRC 정상) — 18차 본문 검사까지 통과 대상.</summary>
     private static byte[] Png(uint w = 64, uint h = 64, byte depth = 8, byte color = 6, bool withIend = true)
     {
-        var b = new List<byte>(PngSig) { 0, 0, 0, 13, (byte)'I', (byte)'H', (byte)'D', (byte)'R' };
-        b.AddRange([(byte)(w >> 24), (byte)(w >> 16), (byte)(w >> 8), (byte)w, (byte)(h >> 24), (byte)(h >> 16), (byte)(h >> 8), (byte)h, depth, color, 0, 0, 0]);
-        b.AddRange([0, 0, 0, 0]);   // IHDR CRC(검사 안 함)
-        b.AddRange([0, 0, 0, 4, (byte)'I', (byte)'D', (byte)'A', (byte)'T', 1, 2, 3, 4, 0, 0, 0, 0]);
+        var ihdr = new byte[] { (byte)(w >> 24), (byte)(w >> 16), (byte)(w >> 8), (byte)w, (byte)(h >> 24), (byte)(h >> 16), (byte)(h >> 8), (byte)h, depth, color, 0, 0, 0 };
+        var channels = color switch { 2 => 3, 4 => 2, 6 => 4, _ => 1 };
+        var raw = new byte[(int)h * (1 + (int)(((long)w * channels * depth + 7) / 8))];
+        var b = new List<byte>(PngSig);
+        PhotoStoryEighteenthPassTests.Chunk(b, "IHDR", ihdr);
+        PhotoStoryEighteenthPassTests.Chunk(b, "IDAT", PhotoStoryEighteenthPassTests.Zlib(raw));
         if (withIend) b.AddRange(Iend);
         return b.ToArray();
     }
@@ -128,10 +130,10 @@ public sealed class PhotoStorySeventeenthPassTests : IDisposable
     [Fact]
     public void DefaultOutroTimeout_ScalesWithMain_FloorAndCap()
     {
-        Assert.Equal(TimeSpan.FromSeconds(120), FFmpegVideoStitchService.DefaultOutroTimeout(0));
-        Assert.Equal(TimeSpan.FromSeconds(120), FFmpegVideoStitchService.DefaultOutroTimeout(double.NaN));
-        Assert.Equal(TimeSpan.FromSeconds(120 + 24 * 8), FFmpegVideoStitchService.DefaultOutroTimeout(24));
-        Assert.Equal(TimeSpan.FromSeconds(7200), FFmpegVideoStitchService.DefaultOutroTimeout(36000));
+        Assert.Equal(TimeSpan.FromSeconds(60), FFmpegVideoStitchService.DefaultOutroTimeout(0));
+        Assert.Equal(TimeSpan.FromSeconds(60), FFmpegVideoStitchService.DefaultOutroTimeout(double.NaN));
+        Assert.Equal(TimeSpan.FromSeconds(60 + 24 * 3), FFmpegVideoStitchService.DefaultOutroTimeout(24));   // 18차: 24초 본편 312초 → 132초
+        Assert.Equal(TimeSpan.FromSeconds(3600), FFmpegVideoStitchService.DefaultOutroTimeout(36000));
         Assert.True(FFmpegVideoStitchService.DefaultOutroTimeout(60) >= TimeSpan.FromSeconds(60 * 4));   // 저사양(실시간 1/4) 재인코딩도 덮음
     }
 

@@ -41,8 +41,8 @@ public sealed record BrandOutro(string? LogoPath, string? Company, string? Sloga
     public const int LogoTailBytes = 12;
 
     /// <summary>
-    /// 🧯 로고 이미지 경량 검사(디코드 없음) — 앞 33바이트 · 끝 12바이트만 읽는다. 손상 로고는 ffmpeg <c>-loop 1</c> 입력이 끝나지 않아
-    /// 아웃트로 합성이 멈추므로(17차 실측: 텍스트·시그니처만·잘린 PNG 전부 무한 대기) 합성 전에 차단한다. 읽기 실패 = 무효.
+    /// 🧯 로고 이미지 검사 — 앞 33바이트 · 끝 12바이트 헤더 검사 후, PNG 는 18차 본문 검사(<see cref="IsPngBodyValid"/>)까지. 손상 로고는 ffmpeg <c>-loop 1</c> 입력이 끝나지 않아
+    /// 아웃트로 합성이 멈추므로(17차 실측: 텍스트·시그니처만·잘림·IDAT 손상 PNG 전부 무한 대기) 합성 전에 차단한다. 읽기 실패 = 무효.
     /// </summary>
     public static bool IsLogoFileValid(string? path)
     {
@@ -57,7 +57,12 @@ public sealed record BrandOutro(string? LogoPath, string? Company, string? Sloga
             fs.ReadExactly(head);
             fs.Seek(length - LogoTailBytes, SeekOrigin.Begin);
             fs.ReadExactly(tail);
-            return IsLogoHeaderValid(head, tail, length);
+            if (!IsLogoHeaderValid(head, tail, length)) return false;
+            if (head[0] != 0x89) return true;   // PNG 외 형식은 헤더 검사까지(본문 손상은 타임아웃이 막는다)
+            var all = new byte[length];         // 핫패스 아님 — 렌더 1회당 1번 · 상한 MaxLogoBytes
+            fs.Seek(0, SeekOrigin.Begin);
+            fs.ReadExactly(all);
+            return IsPngBodyValid(all);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException)
         {
@@ -104,6 +109,103 @@ public sealed record BrandOutro(string? LogoPath, string? Company, string? Sloga
             return size > LogoHeadBytes && size <= length;
         }
         return false;
+    }
+
+    /// <summary>
+    /// 🧯 18차 — PNG 본문 검사(순수 함수): 청크 구조(첫 IHDR 13B · 연속 IDAT ≥ 1 · 파일 끝 IEND) · 청크별 CRC-32 ·
+    /// IDAT zlib 해제 길이 = IHDR 기대 원본 길이(Adam7 포함) · 행 필터 바이트 0~4. 헤더는 정상이고 IDAT 만 손상된 로고(17차 실측: ffmpeg 무한 대기 →
+    /// 타임아웃까지 수 분)를 ffmpeg 실행 전에 차단한다. 해제는 스트리밍(고정 버퍼)이라 원본 크기만큼 할당하지 않는다.
+    /// </summary>
+    public static bool IsPngBodyValid(ReadOnlySpan<byte> png)
+    {
+        ReadOnlySpan<byte> sig = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        if (png.Length < 8 + 25 + 12 || !png.StartsWith(sig)) return false;
+        var p = 8;
+        var first = true;
+        var end = false;
+        var idatState = 0;   // 0 = 아직 없음 · 1 = IDAT 진행 중 · 2 = IDAT 끝남(뒤에 또 나오면 무효)
+        uint w = 0, h = 0;
+        byte depth = 0, color = 0, interlace = 0;
+        using var idat = new MemoryStream();
+        while (p + 12 <= png.Length)
+        {
+            var len = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(png.Slice(p, 4));
+            if (len > (uint)(png.Length - p - 12)) return false;
+            var type = png.Slice(p + 4, 4);
+            var data = png.Slice(p + 8, (int)len);
+            var crc = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(png.Slice(p + 8 + (int)len, 4));
+            if (crc != PromptFlowStudio.Services.VisualPolish.PeakEmotion3dgsThumbnailSynthesizer.Crc32(type, data)) return false;
+            if (first)
+            {
+                if (!type.SequenceEqual("IHDR"u8) || len != 13) return false;
+                w = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(data);
+                h = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(data.Slice(4));
+                depth = data[8]; color = data[9]; interlace = data[12];
+                if (w == 0 || h == 0 || w > MaxLogoDimension || h > MaxLogoDimension || interlace > 1 || data[10] != 0 || data[11] != 0) return false;
+                first = false;
+            }
+            else if (type.SequenceEqual("IDAT"u8))
+            {
+                if (idatState == 2) return false;
+                idatState = 1;
+                idat.Write(data);
+            }
+            else if (type.SequenceEqual("IEND"u8)) { end = p + 12 + (int)len == png.Length; break; }
+            else if (idatState == 1) idatState = 2;
+            p += 12 + (int)len;
+        }
+        if (!end || idatState == 0) return false;
+
+        var channels = color switch { 0 => 1, 2 => 3, 3 => 1, 4 => 2, 6 => 4, _ => 0 };
+        var bpp = channels * depth;   // 화소당 비트
+        if (channels == 0 || depth is not (1 or 2 or 4 or 8 or 16) || (color is 2 or 4 or 6 && depth < 8) || (color == 3 && depth > 8)) return false;
+
+        // Adam7 패스(또는 단일 패스) 행 길이·행 수 — 원본 = Σ 행 수 × (1 + 행 바이트)
+        Span<long> rowLen = stackalloc long[7];
+        Span<long> rows = stackalloc long[7];
+        var passes = 1;
+        if (interlace == 0) { rowLen[0] = 1 + ((long)w * bpp + 7) / 8; rows[0] = h; }
+        else
+        {
+            ReadOnlySpan<int> x0 = [0, 4, 0, 2, 0, 1, 0], dx = [8, 8, 4, 4, 2, 2, 1];
+            ReadOnlySpan<int> y0 = [0, 0, 4, 0, 2, 0, 1], dy = [8, 8, 8, 4, 4, 2, 2];
+            passes = 7;
+            for (var i = 0; i < 7; i++)
+            {
+                var pw = (w + dx[i] - 1 - x0[i]) / dx[i];
+                var ph = (h + dy[i] - 1 - y0[i]) / dy[i];
+                rowLen[i] = pw == 0 ? 0 : 1 + ((long)pw * bpp + 7) / 8;
+                rows[i] = pw == 0 ? 0 : ph;
+            }
+        }
+
+        try
+        {
+            idat.Position = 0;
+            using var z = new System.IO.Compression.ZLibStream(idat, System.IO.Compression.CompressionMode.Decompress, leaveOpen: true);
+            var buf = new byte[16384];
+            var pass = 0;
+            long row = 0, col = 0;
+            while (pass < passes && rows[pass] == 0) pass++;
+            int n;
+            while ((n = z.Read(buf, 0, buf.Length)) > 0)
+            {
+                for (var i = 0; i < n;)
+                {
+                    if (pass >= passes) return false;              // 기대 길이 초과
+                    if (col == 0 && buf[i] > 4) return false;      // 행 필터 바이트 0~4
+                    var take = (int)Math.Min(n - i, rowLen[pass] - col);
+                    i += take; col += take;
+                    if (col == rowLen[pass])
+                    {
+                        col = 0;
+                        if (++row == rows[pass]) { row = 0; pass++; while (pass < passes && rows[pass] == 0) pass++; }
+                    }
+                }
+            }
+            return pass >= passes;                                  // 기대 길이 미달 = 잘린 IDAT
+        }
+        catch (InvalidDataException) { return false; }
     }
 
     /// <summary>로고 자동 탐색 상위 폴더 단계 수 — 실행 폴더(bin\Release\net8.0-windows) → 프로젝트 → 레포 루트까지.</summary>
@@ -169,16 +271,19 @@ public sealed partial class FFmpegVideoStitchService
     public const string OutroTempSuffix = ".outro.mp4";
 
     /// <summary>아웃트로 합성 기본 타임아웃 고정분(초) — 프로브·폰트·카드 준비 + 짧은 본편 재인코딩 여유.</summary>
-    public const double OutroTimeoutBaseSec = 120;
-    /// <summary>아웃트로 합성 기본 타임아웃 본편 1초당 가산(초) — 본편 전체를 libx264 fast 로 재인코딩하므로 저사양(실시간 이하)도 넉넉히 덮는다.</summary>
-    public const double OutroTimeoutPerMainSec = 8;
-    /// <summary>아웃트로 합성 기본 타임아웃 상한(초) — 2시간.</summary>
-    public const double OutroTimeoutMaxSec = 7200;
+    public const double OutroTimeoutBaseSec = 60;
+    /// <summary>
+    /// 아웃트로 합성 기본 타임아웃 본편 1초당 가산(초) — 18차 실측(1080p24 libx264 fast crf18, 24초 본편): 16스레드 3.1초(0.13초/초) ·
+    /// 2스레드 제한 21.7초(0.9초/초). 2코어 저사양 대비 3배+ 여유. (17차 8초/초는 24초 본편에 5분 대기 — 과도)
+    /// </summary>
+    public const double OutroTimeoutPerMainSec = 3;
+    /// <summary>아웃트로 합성 기본 타임아웃 상한(초) — 1시간.</summary>
+    public const double OutroTimeoutMaxSec = 3600;
 
     /// <summary>⏱ 아웃트로 합성 타임아웃(테스트/설정 주입) — null = <see cref="DefaultOutroTimeout"/>(본편 길이 비례). 0 이하 = 타임아웃 없음(종전 동작).</summary>
     public TimeSpan? OutroTimeout { get; init; }
 
-    /// <summary>기본 타임아웃 = 120초 + 본편 초 × 8(상한 2시간 · 길이 불명은 고정분만).</summary>
+    /// <summary>기본 타임아웃 = 60초 + 본편 초 × 3(상한 1시간 · 길이 불명은 고정분만).</summary>
     public static TimeSpan DefaultOutroTimeout(double mainDurationSec)
     {
         var main = mainDurationSec > 0 && double.IsFinite(mainDurationSec) ? mainDurationSec : 0;

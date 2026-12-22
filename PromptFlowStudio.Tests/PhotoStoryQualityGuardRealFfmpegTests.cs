@@ -1188,6 +1188,7 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
             Assert.Equal("✅ 납품 검수 통과(요청 구성 · 완성 파일 실측 일치) · " + d.CacheNoteKo + " · " + d.FrameNoteKo + " · " + d.DepthNoteKo, d.SummaryKo);
             foreach (var note in new[] { d.CacheNoteKo, d.FrameNoteKo, d.DepthNoteKo, "✅ 납품 검수 통과", "🏁 브랜드 아웃트로" }) Assert.Equal(1, Count(res.Message, note));
             Assert.EndsWith(" · " + d.SummaryKo, res.Message, StringComparison.Ordinal);
+            AssertKineticBurned(res.Message, output);                                                           // 18차 — 💬 모션 자막 번인 경로(아웃트로 성공)
             Assert.Contains("📝 자막 번인", res.Message, StringComparison.Ordinal);
             Assert.Contains("🧠 깊이 맵 2.5D 1컷", res.Message, StringComparison.Ordinal);
 
@@ -1255,6 +1256,7 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
             Assert.Equal(0, Count(res.Message, "✅ 납품 검수 통과"));
             Assert.Equal(0, Count(res.Message, "⚠ 프레임 "));
             Assert.Contains("📝 자막 번인", res.Message, StringComparison.Ordinal);
+            AssertKineticBurned(res.Message, output);                                                           // 18차 — 💬 모션 자막 번인 경로(아웃트로 실패)
             Assert.Contains("🧠 깊이 맵 2.5D 1컷", res.Message, StringComparison.Ordinal);
 
             // 🧯 잔여물 없음 — 막은 폴더는 비어 있고 아웃트로 문구 파일도 지워졌다
@@ -1267,20 +1269,22 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
 
     /// <summary>
     /// 🧯 17차 — 손상 로고 PNG 로 아웃트로 ffmpeg 가 멈추던 문제(<c>-loop 1</c> 입력이 디코드 실패로 끝나지 않음 · 실측 15초 타임아웃까지 무한 대기) 차단 실측.
-    /// "text": 헤더 검사로 사전 차단(아웃트로 ffmpeg 미실행). "idat": 헤더는 정상(시그니처 · IHDR · IEND)이나 IDAT 가 손상돼 검사를 통과 →
-    /// 실제 ffmpeg 가 멈추고 아웃트로 타임아웃(8초)이 프로세스를 종료. 두 경우 모두 본편 569 프레임 유지 · '⚠ 브랜드 아웃트로 누락' 납품 불가 ·
-    /// 요약 순서(판정 → ♻ → 🎞 → 🧠) 각 1회 · 임시 산출물(.outro.mp4 · 문구 파일) 없음.
+    /// "text": 헤더 검사로 사전 차단(아웃트로 ffmpeg 미실행). "idat": 헤더는 정상(시그니처 · IHDR · IEND)이나 IDAT 가 손상 → 18차 PNG 본문 검사(CRC · zlib)로 사전 차단.
+    /// "jpeg": SOI + 쓰레기 + EOI — 헤더 검사를 통과하고 실제 ffmpeg 가 멈춤(18차 실측 15초 무한 대기) → 아웃트로 타임아웃(8초)이 프로세스를 종료.
+    /// 세 경우 모두 본편 569 프레임 유지 · '⚠ 브랜드 아웃트로 누락' 납품 불가 · 요약 순서(판정 → ♻ → 🎞 → 🧠) 각 1회 · 임시 산출물(.outro.mp4 · 문구 파일) 없음.
     /// </summary>
     [Theory]
     [InlineData("text")]
     [InlineData("idat")]
+    [InlineData("jpeg")]
     public async Task RealFfmpeg_Hybrid_CorruptLogo_OutroGuarded_NoHang_Frames569_OutroMissing(string kind)
     {
         var ff = Ffmpeg();
         if (ff is null || !File.Exists(Ffprobe(ff))) return;
         var project = await MakeOutroProjectAsync(ff, "ai17" + kind + "_");
-        var logo = Path.Combine(_dir, "logo17_" + kind + ".png");
+        var logo = Path.Combine(_dir, "logo17_" + kind + (kind == "jpeg" ? ".jpg" : ".png"));
         if (kind == "text") File.WriteAllText(logo, "not a png");
+        else if (kind == "jpeg") File.WriteAllBytes(logo, [0xFF, 0xD8, 0xFF, 0xE0, .. System.Linq.Enumerable.Repeat((byte)'A', 60), 0xFF, 0xD9]);
         else
         {
             var good = Path.Combine(_dir, "logo17_good.png");
@@ -1293,7 +1297,7 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
             idat.AddRange(new byte[4]);   // CRC(무의미)
             File.WriteAllBytes(logo, [.. g.AsSpan(0, 33).ToArray(), .. idat, .. g.AsSpan(g.Length - 12).ToArray()]);
         }
-        Assert.Equal(kind == "idat", BrandOutro.IsLogoFileValid(logo));               // text = 사전 차단 · idat = 검사 통과(타임아웃이 막는다)
+        Assert.Equal(kind == "jpeg", BrandOutro.IsLogoFileValid(logo));               // text·idat = 사전 차단 · jpeg = 검사 통과(타임아웃이 막는다)
         project.OutroLogoPath = logo;
 
         var output = Path.Combine(_dir, "cl17" + kind + ".mp4");
@@ -1319,17 +1323,31 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
         const string verdict = "⚠ 납품 전 확인 필요 — 브랜드 아웃트로 누락";
         Assert.Equal(verdict + " · " + d.CacheNoteKo + " · " + d.FrameNoteKo + " · " + d.DepthNoteKo, d.SummaryKo);
         Assert.EndsWith(" · " + d.SummaryKo, res.Message, StringComparison.Ordinal);
-        var skip = kind == "text" ? "브랜드 아웃트로 생략(로고 이미지 손상 — 합성 사전 차단)" : "브랜드 아웃트로 생략(합성 시간 초과 8초)";
+        var skip = kind != "jpeg" ? "브랜드 아웃트로 생략(로고 이미지 손상 — 합성 사전 차단)" : "브랜드 아웃트로 생략(합성 시간 초과 8초)";
         foreach (var note in new[] { verdict, d.CacheNoteKo, d.FrameNoteKo, d.DepthNoteKo, skip }) Assert.Equal(1, Count(res.Message, note));
         Assert.Equal(0, Count(res.Message, "ffmpeg 합성 실패"));
         Assert.Equal(0, Count(res.Message, "🏁 브랜드 아웃트로 1.5초"));
         Assert.Equal(0, Count(res.Message, "✅ 납품 검수 통과"));
         Assert.Contains("📝 자막 번인", res.Message, StringComparison.Ordinal);
         Assert.Contains("🧠 깊이 맵 2.5D 1컷", res.Message, StringComparison.Ordinal);
+        AssertKineticBurned(res.Message, output);                                                               // 18차 — 💬 모션 자막 번인 경로(손상 로고)
 
         Assert.False(File.Exists(output + FFmpegVideoStitchService.OutroTempSuffix));                         // 🧯 잔여물 없음
         Assert.False(File.Exists(output + ".outro1.txt"));
         Assert.False(File.Exists(output + ".outro2.txt"));
+    }
+
+    /// <summary>
+    /// 💬 18차 — 모션 자막(기본 ON) 번인 경로 회귀 가드: '📝 자막 번인 · 💬 모션 자막' 이 붙어서 정확히 1회(SRT 폴백이면 💬 없음) ·
+    /// 고정 자막 폴백 문구 없음 · 임시 ASS(<see cref="FFmpegVideoStitchService.KineticAssSuffix"/>) 잔여 없음.
+    /// </summary>
+    private static void AssertKineticBurned(string message, string output)
+    {
+        Assert.Matches(@" · 📝 자막 번인(\(⚡ 마스터 필터와 단일 패스\))? · 💬 모션 자막", message);
+        Assert.Equal(1, Count(message, "💬"));
+        Assert.Equal(1, Count(message, "📝 자막 번인"));
+        Assert.Equal(0, Count(message, "자막 번인 생략"));
+        Assert.False(File.Exists(output + FFmpegVideoStitchService.KineticAssSuffix));
     }
 
     /// <summary>15·16차 공용 — mp4 2컷 + 스틸 6컷 · 자막 · 깊이 맵(정상 1 · 손상 1) · 듀얼 레이어 · 브랜드 아웃트로 요청.</summary>
