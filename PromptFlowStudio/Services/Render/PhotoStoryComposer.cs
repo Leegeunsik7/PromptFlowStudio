@@ -1799,8 +1799,11 @@ public sealed class PhotoStoryService
             stitcher.BurnPreFilter = look.DeferredGrainFilter;    // 🎞 컷에서 뺀 그레인 → 자막 번인 패스(자막 아래)
             stitcher.KineticCaptions = project.KineticCaptions;   // 💬 모션 자막(페이드인 + 슬라이드업 · 균형 줄바꿈) — OFF = 종전 고정 자막
             if (clipAudio.Count > 0) stitcher.CutSourceAudio = clipAudio;   // 🎙 소리가 있는 영상 컷만 원본 오디오 베드로(4트랙 마스터)
+            stitcher.LosslessOutro = true;   // 🏁 24차 — 아웃트로는 단독 클립을 번인된 본편 뒤에 stream copy(본편 재인코딩 없음 · 불일치/실패 = 본편 유지 + 아웃트로 누락)
             if (cacheDir is not null)
             {
+                stitcher.OutroCacheDir = cacheDir;   // ♻ 아웃트로 단독 클립(로고 · 문구 · 규격 · 인코더 키)
+                stitcher.BurnCacheDir = cacheDir;    // ♻ 번인 결과(본편 해시 + 자막 + 그레인/필터 + 인코더 키) — BGM · 로고만 바꾼 재렌더는 번인 생략
                 // ♻ 휩 팬 묶음 · 모션 세그먼트도 (입력 컷 내용 키 + 인자)로 캐시 — 자막만 바꾼 재렌더에서 세그먼트 재인코딩 생략
                 var keyByClip = new Dictionary<string, string>(n, StringComparer.OrdinalIgnoreCase);
                 for (var i = 0; i < n; i++) if (contentKeys[i] is { } ck) keyByClip[Path.GetFullPath(clips[i])] = ck;
@@ -1834,6 +1837,8 @@ public sealed class PhotoStoryService
             if (state[4] > 0) tail += " · ♻ 컷 캐시 " + state[4].ToString(inv) + "컷 재사용" + (state[0] > 0 ? "(🗂 프로브 생략 " + state[0].ToString(inv) + "컷)" : "");
             if (state[5] > 0) tail += " · 🧠 깊이 맵 2.5D " + state[5].ToString(inv) + "컷";
             if (stitcher.SegmentCacheHits > 0) tail += " · ♻ 합본 세그먼트 " + stitcher.SegmentCacheHits.ToString(inv) + "개 재사용";
+            if (stitcher.BurnCacheHits > 0) tail += " · ♻ 번인 캐시 재사용(재인코딩 생략)";
+            if (stitcher.OutroLosslessJoins > 0) tail += stitcher.OutroCacheHits > 0 ? " · 아웃트로 무손실 결합(클립 캐시 재사용)" : " · 아웃트로 무손실 결합";
             if (atmosphere is { Reused: > 0 }) tail += " · 🌫 대기 레이어 캐시 재사용";
             var (ow, oh) = profile.OutputSize(project.Vertical);
             if (profile.UpscaleMaster) tail += " · ⚡ 고속 렌더(" + w.ToString(inv) + "x" + h.ToString(inv) + " 연산 → " + ow.ToString(inv) + "x" + oh.ToString(inv) + " 업스케일 마감)";

@@ -326,6 +326,104 @@ public static class PhotoStoryCutCache
         }
     }
 
+    /// <summary>🏁 24차 — 브랜드 아웃트로 단독 클립 캐시 키 접두 · 스키마(카드 규격 · 인코딩 인자 구성이 바뀌면 올려 일괄 무효화).</summary>
+    public const string OutroPrefix = "outro_", OutroKeySchema = "pfs-outro-v1";
+    /// <summary>📝 24차 — 번인 결과(마스터 필터 · 그레인 · 자막이 입혀진 본편) 캐시 키 접두 · 스키마.</summary>
+    public const string BurnPrefix = "burn_", BurnKeySchema = "pfs-burn-v1";
+    /// <summary>무결성 사이드카 접미사 — <c>sha256:{64자}|{크기}</c>. 검증 복원(<see cref="TryRestoreVerified"/>)이 항목 손상을 가려낸다.</summary>
+    public const string IntegrityExtension = ".sum";
+
+    /// <summary>접두 + SHA-256(스키마 + 조각들) 키 — 조각은 구분자(US)로 이어 붙인다. 접두가 달라 컷 · 세그먼트 키와 겹치지 않는다.</summary>
+    public static string ComputeBlobKey(string prefix, string schema, IReadOnlyList<string> parts)
+    {
+        ArgumentNullException.ThrowIfNull(prefix);
+        ArgumentNullException.ThrowIfNull(schema);
+        ArgumentNullException.ThrowIfNull(parts);
+        var sb = new StringBuilder(2048);
+        sb.Append(schema);
+        for (var i = 0; i < parts.Count; i++) sb.Append('\u001f').Append(parts[i]);
+        return prefix + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString()))).ToLowerInvariant();
+    }
+
+    /// <summary>파일 전체 내용 지문 — <c>sha256:{64자}|{크기}</c>(크기 상한 없음 · 순차 읽기). 없음 · 빈 파일 · 읽기 실패 = null.</summary>
+    public static string? FileSha256(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return null;
+        try
+        {
+            using var fs = new FileStream(Path.GetFullPath(path), FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, FileOptions.SequentialScan);
+            var len = fs.Length;
+            if (len <= 0) return null;
+            return "sha256:" + Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant() + "|" + len.ToString(CultureInfo.InvariantCulture);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException) { return null; }
+    }
+
+    public static string IntegrityPath(string dir, string key) => Path.Combine(dir, key + IntegrityExtension);
+
+    /// <summary>항목 + 사이드카(무결성 · 프로브) 삭제 — 손상 · 불일치 항목 무효화. 실패는 격리.</summary>
+    public static void Invalidate(string dir, string key)
+    {
+        try
+        {
+            File.Delete(EntryPath(dir, key));
+            File.Delete(IntegrityPath(dir, key));
+            File.Delete(ProbePath(dir, key));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { Program.Log("PhotoStory.CutCache.Invalidate", ex); }
+    }
+
+    /// <summary>
+    /// 무결성 보관 — <see cref="Store(string, string, string)"/> 뒤 내용 지문 사이드카 기록. 사이드카를 못 쓰면 항목도 지운다(검증 없는 항목을 남기지 않는다). 실패는 false.
+    /// </summary>
+    public static bool StoreVerified(string dir, string key, string file)
+    {
+        if (FileSha256(file) is not { } sum || !Store(dir, key, file)) return false;
+        string? tmp = null;
+        try
+        {
+            tmp = Path.Combine(dir, key + ".stmp-" + Guid.NewGuid().ToString("N")[..8]);
+            File.WriteAllText(tmp, sum, new UTF8Encoding(false));
+            File.Move(tmp, IntegrityPath(dir, key), overwrite: true);
+            tmp = null;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            Program.Log("PhotoStory.CutCache.StoreVerified", ex);
+            Invalidate(dir, key);
+            return false;
+        }
+        finally
+        {
+            if (tmp is not null) { try { File.Delete(tmp); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } }
+        }
+    }
+
+    /// <summary>
+    /// 무결성 복원 — 항목을 <paramref name="destination"/> 으로 복사한 뒤 복사본의 내용 지문이 사이드카와 같을 때만 true(적중 시 수정 시각 갱신).
+    /// 사이드카 없음 · 지문 불일치(잘림 · 덮어쓰기 · 비트 손상) = 복사본 삭제 + 항목 무효화 후 false → 호출자가 정상 렌더로 다시 만든다.
+    /// </summary>
+    public static bool TryRestoreVerified(string dir, string key, string destination)
+    {
+        try
+        {
+            if (!File.Exists(EntryPath(dir, key))) return false;
+            var sumPath = IntegrityPath(dir, key);
+            var expected = File.Exists(sumPath) ? File.ReadAllText(sumPath, Encoding.UTF8).Trim() : null;
+            if (!string.IsNullOrEmpty(expected) && TryRestore(dir, key, destination) && string.Equals(FileSha256(destination), expected, StringComparison.Ordinal)) return true;
+            try { File.Delete(destination); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            Program.Log("PhotoStory.CutCache.Integrity", new InvalidDataException("캐시 항목 무결성 검증 실패 — 무효화: " + key));
+            Invalidate(dir, key);
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            Program.Log("PhotoStory.CutCache.RestoreVerified", ex);
+            return false;
+        }
+    }
+
     /// <summary>용량·개수 상한을 넘으면 수정 시각이 오래된 캐시부터 지운다. 반환 = 지운 수.</summary>
     public static int Trim(string dir, long maxBytes = MaxBytes, int maxFiles = MaxFiles)
     {
@@ -348,6 +446,8 @@ public static class PhotoStoryCutCache
                     var len = files[i].Length;
                     files[i].Delete();
                     try { File.Delete(Path.ChangeExtension(files[i].FullName, null) + ProbeExtension); }   // 🗂 프로브 사이드카도 함께(없으면 무시)
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                    try { File.Delete(Path.ChangeExtension(files[i].FullName, null) + IntegrityExtension); }   // 🏁📝 무결성 사이드카도 함께(없으면 무시)
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
                     total -= len;
                     count--;

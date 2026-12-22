@@ -137,7 +137,8 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
     private static async Task<(PhotoStoryResult Result, double Seconds)> RenderAsync(string ff, PhotoStoryProject project, string output, GpuEncodeRunner gpu,
                                                                                      PhotoStoryRenderProfile profile, bool intermediate, StringBuilder? diag, bool lossless = false,
                                                                                      StitchBgm? bgm = null, bool baseline = false, int cutLimit = 0, string? cacheDir = null, bool atmosphereLayers = true,
-                                                                                     Action<string, string, double, double>? span = null, Stopwatch? clock = null, TimeSpan? outroTimeout = null)
+                                                                                     Action<string, string, double, double>? span = null, Stopwatch? clock = null, TimeSpan? outroTimeout = null,
+                                                                                     bool losslessOutro = true)
     {
         // ⏱ 비-ffmpeg 단계 타임라인(프로브 · 라우드니스 · 분석 · 진행 보고) — span(단계, 이름, 시작초, 끝초). 없으면 그대로 통과.
         async Task<T> Timed<T>(string stage, string name, Func<Task<T>> body)
@@ -194,6 +195,8 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
             ParallelAudioMastering = !baseline,   // baseline = dceaeaa 동작(BGM 직렬 믹스)
             DurationProber = async (f, v, c) => await Timed("x:dur", Path.GetFileName(v), async () => (await MediaProbeCache.Shared.GetAsync(f, v, c))?.DurationSec),
             StreamSpecProber = async (f, v, c) => await Timed("x:spec", Path.GetFileName(v), async () => (await MediaProbeCache.Shared.GetAsync(f, v, c))?.Spec),
+            // 24차 — 앱 기본 실행기와 같은 결합 프로브(주입 실행기는 프로브가 꺼져 무손실 아웃트로 대신 종전 재인코딩으로 빠진다)
+            JoinProber = losslessOutro ? (f, v, c) => Timed("x:join", Path.GetFileName(v), () => FFmpegVideoStitchService.ProbeOutroJoinAsync(f, v, c)) : null,
             // 앱 기본 실행기와 같은 2패스 라운드니스 실측(주입 실행기는 실측기가 꺼져 1패스로 빠진다)
             LoudnessProber = async (f, measureArgs, c) => await Timed("x:loud", Path.GetFileName(measureArgs[^1]), async () =>
             {
@@ -1567,6 +1570,95 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
         Assert.Equal(3, px.Length);
         Assert.True(Math.Abs(px[0] - 0x0B) + Math.Abs(px[1] - 0x1A) + Math.Abs(px[2] - 0x33) > 40, "로고 자리 화소 " + px[0].ToString(Inv) + "," + px[1].ToString(Inv) + "," + px[2].ToString(Inv));
         Assert.False(File.Exists(output + FFmpegVideoStitchService.OutroTempSuffix));
+    }
+
+    /// <summary>
+    /// ♻ 24차 — 아웃트로 단독 클립 캐시 + 무손실 덧붙임 · 번인 결과 캐시 실측.
+    /// ① 첫 렌더: 아웃트로가 stream copy 로 붙고(605프레임 · PTS 균일 · 디코드 무결) 번인/클립이 캐시에 보관된다.
+    /// ② BGM 추가 + 아웃트로 문구 변경 재렌더: 컷 8/8 적중 + 번인 캐시 적중(재인코딩 생략) → 오디오 마스터 · 먹스 · 아웃트로 결합만.
+    /// ③ 같은 구성 재렌더: 번인 + 아웃트로 클립 모두 캐시. ④ 손상된 번인 캐시: 무효화 후 정상 재번인. ⑤ 자막 변경: 번인 키가 달라 재번인.
+    /// </summary>
+    [Fact]
+    public async Task RealFfmpeg_Hybrid_LosslessOutro_BurnCache_BgmAndLogoOnlyRerender_SkipsBurn()
+    {
+        var ff = Ffmpeg();
+        if (ff is null || !File.Exists(Ffprobe(ff))) return;
+        var project = await MakeOutroProjectAsync(ff, "ai24_");
+        var cacheDir = Path.Combine(_dir, "cache24");
+        var profile = PhotoStoryRenderProfile.MasterFor(project);
+        const int withOutro = ExpectedFrames + 36;
+        const string burnHit = "♻ 번인 캐시 재사용(재인코딩 생략)";
+        const string lossless = "아웃트로 무손실 결합";
+        var wav = Path.Combine(_dir, "bgm24.wav");
+        var mkWav = await RunAsync(ff, ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "aevalsrc='0.3*sin(2*PI*220*t)|0.3*sin(2*PI*277*t)':s=44100:d=40", "-c:a", "pcm_s16le", wav]);
+        Assert.True(mkWav.Code == 0, mkWav.Err);
+
+        async Task<(PhotoStoryResult Res, double Sec)> RenderOnce(string name, StitchBgm? bgm, int expectReused, bool expectBurnHit, bool expectClipHit, bool expectAudio)
+        {
+            var output = Path.Combine(_dir, name + ".mp4");
+            var (res, sec) = await RenderAsync(ff, project, output, AppGpu(ff, enabled: true), profile, intermediate: true, null, bgm: bgm, cacheDir: cacheDir);
+            _output.WriteLine(name + " render=" + sec.ToString("0.00", Inv) + "s msg=" + res.Message);
+            Assert.True(res.Ok, res.Message);
+            Assert.True(res.Delivery!.IsDeliverable, res.Message);
+            Assert.Equal(expectReused, ReusedCuts(res));
+            Assert.Equal(1, Count(res.Message, "🏁 브랜드 아웃트로"));
+            Assert.Equal(0, Count(res.Message, "브랜드 아웃트로 누락"));
+            Assert.Equal(1, Count(res.Message, lossless));
+            Assert.Equal(expectClipHit, res.Message.Contains(lossless + "(클립 캐시 재사용)", StringComparison.Ordinal));
+            Assert.Equal(expectBurnHit ? 1 : 0, Count(res.Message, burnHit));
+            Assert.EndsWith(" · " + res.Delivery.SummaryKo, res.Message, StringComparison.Ordinal);       // 요약(판정 → ♻ → 🎞 → 🧠)은 여전히 맨 끝
+            AssertKineticBurned(res.Message, output);
+            Assert.Equal(withOutro, await CountFramesAsync(ff, output));
+            var (distinct, uniform) = await PtsIntegrityAsync(ff, output);
+            Assert.Equal(withOutro, distinct);
+            Assert.True(uniform, name + " PTS 간격 불균일(무손실 이음매)");
+            var spec = await FFmpegVideoStitchService.ProbeOutroJoinAsync(ff, output);
+            Assert.NotNull(spec);
+            Assert.Equal(expectAudio, spec!.HasAudio);
+            Assert.Equal(("h264", "yuv420p", 1920, 1080, "24/1"), (spec.VideoCodec, spec.PixFmt, spec.Width, spec.Height, spec.FrameRate));
+            // 이음매를 포함한 전체 디코드에 오류가 없어야 한다(코덱 설정이 다른 스트림을 복사로 이으면 여기서 깨진다)
+            var dec = await RunAsync(ff, ["-v", "error", "-xerror", "-i", output, "-f", "null", "-"]);
+            Assert.True(dec.Code == 0 && string.IsNullOrWhiteSpace(dec.Err), name + " 디코드 오류: " + dec.Err);
+            // 아웃트로 한가운데 배경 = 네이비(0B 1A 33) 근처 — 카드가 실제로 붙었다
+            var px = await RunBytesAsync(ff, ["-hide_banner", "-loglevel", "error", "-sseof", "-0.75", "-i", output, "-vf", "crop=16:16:8:8,scale=1:1", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
+            Assert.Equal(3, px.Length);
+            Assert.True(Math.Abs(px[0] - 0x0B) + Math.Abs(px[1] - 0x1A) + Math.Abs(px[2] - 0x33) < 24, name + " 아웃트로 배경 화소 " + px[0].ToString(Inv) + "," + px[1].ToString(Inv) + "," + px[2].ToString(Inv));
+            foreach (var f in Directory.GetFiles(_dir))
+                Assert.False(f.EndsWith(FFmpegVideoStitchService.OutroTempSuffix, StringComparison.Ordinal) || f.EndsWith(FFmpegVideoStitchService.OutroClipTempSuffix, StringComparison.Ordinal)
+                             || f.EndsWith(FFmpegVideoStitchService.OutroListTempSuffix, StringComparison.Ordinal), f);
+            return (res, sec);
+        }
+
+        // ① 첫 렌더 — 전부 새로
+        var first = await RenderOnce("ll24_a", null, expectReused: 0, expectBurnHit: false, expectClipHit: false, expectAudio: false);
+        var burnEntry = Assert.Single(Directory.GetFiles(cacheDir, PhotoStoryCutCache.BurnPrefix + "*" + PhotoStoryCutCache.Extension));
+        Assert.Single(Directory.GetFiles(cacheDir, PhotoStoryCutCache.OutroPrefix + "*" + PhotoStoryCutCache.Extension));
+
+        // ② BGM 추가 + 아웃트로 문구 변경 — 컷 렌더 · 번인 생략
+        project.OutroSlogan = "24차 문구 변경";
+        var second = await RenderOnce("ll24_b", new StitchBgm(wav), expectReused: 8, expectBurnHit: true, expectClipHit: false, expectAudio: true);
+        Assert.Contains("BGM 믹싱", second.Res.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("BGM 생략", second.Res.Message, StringComparison.Ordinal);
+
+        // ③ 같은 구성 — 번인 + 아웃트로 클립 모두 캐시
+        var third = await RenderOnce("ll24_c", new StitchBgm(wav), expectReused: 8, expectBurnHit: true, expectClipHit: true, expectAudio: true);
+        _output.WriteLine("24차 실측 first=" + first.Sec.ToString("0.00", Inv) + "s bgm+logo=" + second.Sec.ToString("0.00", Inv) + "s same=" + third.Sec.ToString("0.00", Inv) + "s");
+
+        // ④ 손상된 번인 캐시 — 무효화 후 정상 재번인(결과 규격은 RenderOnce 가 그대로 검증), 다음 렌더는 다시 적중
+        var bytes = File.ReadAllBytes(burnEntry);
+        File.WriteAllBytes(burnEntry, bytes[..(bytes.Length / 2)]);
+        await RenderOnce("ll24_d", new StitchBgm(wav), expectReused: 8, expectBurnHit: false, expectClipHit: true, expectAudio: true);
+        await RenderOnce("ll24_e", new StitchBgm(wav), expectReused: 8, expectBurnHit: true, expectClipHit: true, expectAudio: true);
+
+        // ⑤ 자막 변경 — 번인 키 불일치 → 재번인(해당 컷도 재렌더될 수 있어 컷 적중 수는 고정하지 않는다)
+        var captioned = project.Cards.First(c => !string.IsNullOrWhiteSpace(c.Caption));
+        captioned.Caption += " 수정";
+        var output6 = Path.Combine(_dir, "ll24_f.mp4");
+        var (res6, _) = await RenderAsync(ff, project, output6, AppGpu(ff, enabled: true), profile, intermediate: true, null, bgm: new StitchBgm(wav), cacheDir: cacheDir);
+        Assert.True(res6.Ok, res6.Message);
+        Assert.Equal(0, Count(res6.Message, burnHit));
+        Assert.Equal(1, Count(res6.Message, lossless));
+        Assert.Equal(withOutro, await CountFramesAsync(ff, output6));
     }
 
     private static async Task<byte[]> RunBytesAsync(string exe, IReadOnlyList<string> args)

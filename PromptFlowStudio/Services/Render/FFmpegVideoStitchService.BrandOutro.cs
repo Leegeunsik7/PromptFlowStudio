@@ -630,8 +630,6 @@ public sealed partial class FFmpegVideoStitchService
         var r = fps > 0 && fps <= MaxNormalizeFps ? fps : DefaultNormalizeFps;
         var inv = CultureInfo.InvariantCulture;
         var dur = BrandOutro.DurationSec.ToString("0.###", inv);
-        var fadeOutAt = (BrandOutro.DurationSec - BrandOutro.FadeSec).ToString("0.###", inv);
-        var fade = BrandOutro.FadeSec.ToString("0.###", inv);
 
         var args = new List<string>(48) { "-y", "-hide_banner", "-loglevel", "error", "-i", videoPath };
         var next = 1;
@@ -650,10 +648,38 @@ public sealed partial class FFmpegVideoStitchService
         }
 
         var f = new StringBuilder(640);
+        AppendOutroCardGraph(f, logoIdx, w, h, r, fontPath, companyTextFile, sloganTextFile);
+        f.Append("[0:v]setsar=1,format=yuv420p[mv];");
+        if (hasAudio)
+        {
+            f.Append("[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[ma];");
+            f.Append('[').Append(silenceIdx.ToString(inv)).Append(":a]aformat=sample_fmts=fltp:channel_layouts=stereo[oa];");
+            f.Append("[mv][ma][ov][oa]concat=n=2:v=1:a=1[v][a]");
+        }
+        else f.Append("[mv][ov]concat=n=2:v=1:a=0[v]");
+
+        args.Add("-filter_complex"); args.Add(f.ToString());
+        args.AddRange(["-map", "[v]"]);
+        if (hasAudio) args.AddRange(["-map", "[a]", "-c:a", "aac", "-b:a", "192k"]);
+        args.AddRange(["-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart", outputPath]);
+        return args.ToArray();
+    }
+
+    /// <summary>
+    /// 아웃트로 카드 그래프(<c>…[ov];</c>) — 다크 네이비 배경 → 로고(입력 <paramref name="logoIdx"/> · 음수 = 없음) → 기업명/슬로건 → 페이드 인/아웃 · <c>setsar=1</c>.
+    /// 재인코딩 덧붙임(<see cref="BuildBrandOutroArgs(string, string?, int, int, double, bool, string?, string?, string?, string, bool)"/>)과
+    /// 단독 클립(<see cref="BuildOutroClipArgs"/>)이 같은 그래프를 쓴다 → 카드 모양 동일.
+    /// </summary>
+    private static void AppendOutroCardGraph(StringBuilder f, int logoIdx, int w, int h, double r, string? fontPath, string? companyTextFile, string? sloganTextFile)
+    {
+        var inv = CultureInfo.InvariantCulture;
+        var dur = BrandOutro.DurationSec.ToString("0.###", inv);
+        var fadeOutAt = (BrandOutro.DurationSec - BrandOutro.FadeSec).ToString("0.###", inv);
+        var fade = BrandOutro.FadeSec.ToString("0.###", inv);
         f.Append("color=c=").Append(BrandOutro.BackgroundColor).Append(":s=").Append(w.ToString(inv)).Append('x').Append(h.ToString(inv))
          .Append(":r=").Append(r.ToString("0.###", inv)).Append(":d=").Append(dur).Append(",format=yuv420p[ob];");
         var cur = "ob";
-        if (logoIdx > 0)
+        if (logoIdx >= 0)
         {
             f.Append('[').Append(logoIdx.ToString(inv)).Append(":v]scale=w=").Append((w * 2 / 5).ToString(inv)).Append(":h=").Append((h * 2 / 5).ToString(inv))
              .Append(":force_original_aspect_ratio=decrease,format=rgba[lg];");
@@ -675,20 +701,6 @@ public sealed partial class FFmpegVideoStitchService
         }
         f.Append('[').Append(cur).Append("]fade=t=in:st=0:d=").Append(fade).Append(",fade=t=out:st=").Append(fadeOutAt).Append(":d=").Append(fade)
          .Append(",setsar=1[ov];");
-        f.Append("[0:v]setsar=1,format=yuv420p[mv];");
-        if (hasAudio)
-        {
-            f.Append("[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[ma];");
-            f.Append('[').Append(silenceIdx.ToString(inv)).Append(":a]aformat=sample_fmts=fltp:channel_layouts=stereo[oa];");
-            f.Append("[mv][ma][ov][oa]concat=n=2:v=1:a=1[v][a]");
-        }
-        else f.Append("[mv][ov]concat=n=2:v=1:a=0[v]");
-
-        args.Add("-filter_complex"); args.Add(f.ToString());
-        args.AddRange(["-map", "[v]"]);
-        if (hasAudio) args.AddRange(["-map", "[a]", "-c:a", "aac", "-b:a", "192k"]);
-        args.AddRange(["-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart", outputPath]);
-        return args.ToArray();
     }
 
     /// <summary>
@@ -752,6 +764,406 @@ public sealed partial class FFmpegVideoStitchService
                 await Task.Delay(100, CancellationToken.None).ConfigureAwait(false);
                 TryDelete(tmp);
             }
+            TryDelete(companyFile);
+            TryDelete(sloganFile);
+        }
+    }
+
+    // ───────────── 🏁 24차 — 아웃트로 단독 클립 캐시 + 무손실(stream copy) 덧붙임 ─────────────
+
+    /// <summary>
+    /// 🏁 24차 — 아웃트로를 단독 클립(1.5초 · <see cref="OutroFrames"/>프레임)으로 만들어 번인된 본편 뒤에 무손실(<c>-c copy</c>)로 붙인다(기본 false = 종전 concat 필터 재인코딩).
+    /// 조건: 이 합본이 본편 영상을 마지막으로 직접 인코딩했고(번인 · 그레인 · 마스터 필터 — 그 프리셋/CRF 로 클립을 만든다) 결합 프로브(<see cref="JoinProber"/>)를 쓸 수 있을 때.
+    /// 조건이 안 되면 종전 재인코딩 경로. 무손실 경로에 들어선 뒤 규격 불일치(해상도 · 픽셀 포맷 · 24/1 · PTS · 코덱 설정 · 오디오 스트림) · 실패는
+    /// 임시 산출물을 지우고 본편 유지(<see cref="BrandOutroOutcome.Failed"/> → 납품 게이트 '브랜드 아웃트로 누락').
+    /// </summary>
+    public bool LosslessOutro { get; set; }
+
+    /// <summary>♻ 아웃트로 단독 클립 캐시 폴더(컷 캐시 폴더 공유 · 같은 상한) — null = 캐시 없이 매번 렌더. 키 = 카드 인자 + 로고 내용 + 문구 + 폰트 + 인코더 + ffmpeg 지문.</summary>
+    public string? OutroCacheDir { get; set; }
+
+    private int _outroCacheHits, _outroLosslessJoins;
+
+    /// <summary>이번 인스턴스에서 캐시로 대신한 아웃트로 클립 렌더 수.</summary>
+    public int OutroCacheHits => Volatile.Read(ref _outroCacheHits);
+    /// <summary>이번 인스턴스에서 무손실로 붙인 아웃트로 수.</summary>
+    public int OutroLosslessJoins => Volatile.Read(ref _outroLosslessJoins);
+
+    /// <summary>아웃트로 단독 클립 · 결합 목록 임시 산출물 접미사(세션 폴더).</summary>
+    public const string OutroClipTempSuffix = ".outroclip.mp4", OutroListTempSuffix = ".outro.concat.txt";
+    /// <summary>아웃트로 프레임 수 — 1.5초 × 24fps.</summary>
+    public const int OutroFrames = 36;
+    /// <summary>무손실 결합 전제 프레임률(ffprobe <c>r_frame_rate</c>).</summary>
+    public const string OutroFrameRate = "24/1";
+
+    /// <summary>본편의 마지막 영상 인코딩 설정(libx264 프리셋 · CRF) — 아웃트로 클립을 같은 설정으로 만들어 코덱 설정(SPS/PPS)을 맞춘다.</summary>
+    public readonly record struct OutroEncode(string Preset, string Crf);
+
+    /// <summary>인자의 <c>-preset</c> · <c>-crf</c>(libx264 기준 원본 인자) → <see cref="OutroEncode"/>. 둘 중 하나라도 없으면 null.</summary>
+    public static OutroEncode? OutroEncodeOf(IReadOnlyList<string> args)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+        string? preset = null, crf = null;
+        for (var i = 0; i + 1 < args.Count; i++)
+        {
+            if (args[i] == "-preset") preset = args[i + 1];
+            else if (args[i] == "-crf") crf = args[i + 1];
+        }
+        return preset is null || crf is null ? null : new OutroEncode(preset, crf);
+    }
+
+    /// <summary>
+    /// 무손실 결합 판정용 스트림 규격 — 첫 영상 스트림(코덱 · 프로파일 · 픽셀 포맷 · 해상도 · 프레임률 · 타임베이스 · 색 표지 · 코덱 설정 해시 · 패킷 PTS 수/균일성) +
+    /// 첫 오디오 스트림 + 스트림 배치(<c>v</c> · <c>va</c> …).
+    /// </summary>
+    public sealed record OutroJoinSpec(string VideoCodec, string? Profile, string? PixFmt, int Width, int Height, string? FrameRate, string? TimeBase,
+        string? ColorRange, string? ColorSpace, string? ColorTransfer, string? ColorPrimaries, string? ExtradataHash, int Frames, bool PtsUniform,
+        string? AudioCodec, int AudioSampleRate, int AudioChannels, string Layout)
+    {
+        public bool HasAudio => !string.IsNullOrEmpty(AudioCodec);
+    }
+
+    /// <summary>결합 프로브 — 실패는 null.</summary>
+    public delegate Task<OutroJoinSpec?> OutroJoinProber(string ffmpegExe, string videoPath, CancellationToken ct);
+
+    /// <summary>결합 프로브(테스트 주입). null 이면 기본 실행기일 때만 ffprobe 실측(주입 실행기 = 프로브 없음 → 종전 재인코딩 경로).</summary>
+    public OutroJoinProber? JoinProber { get; init; }
+
+    private OutroJoinProber? EffectiveJoinProber => JoinProber ?? (_defaultRunner ? static (f, v, c) => ProbeOutroJoinAsync(f, v, c) : null);
+
+    /// <summary>결합 프로브 인자 — 스트림 규격 + 코덱 설정 MD5(<c>-show_data_hash</c>) + 패킷 PTS 를 JSON 한 번에(디코딩 없음).</summary>
+    public static string[] BuildOutroJoinProbeArgs(string videoPath) =>
+    [
+        "-v", "error", "-show_data_hash", "md5", "-show_entries",
+        "stream=index,codec_type,codec_name,profile,pix_fmt,width,height,r_frame_rate,time_base,color_range,color_space,color_transfer,color_primaries,sample_rate,channels,extradata_hash:packet=stream_index,pts",
+        "-of", "json", videoPath,
+    ];
+
+    /// <summary><see cref="BuildOutroJoinProbeArgs"/> 출력 파싱 — 영상 스트림이 없거나 형식 위반이면 null. 색 표지 <c>unknown</c> · <c>N/A</c> 는 null.</summary>
+    public static OutroJoinSpec? ParseOutroJoinSpec(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.ValueKind != System.Text.Json.JsonValueKind.Object || !root.TryGetProperty("streams", out var streams) || streams.ValueKind != System.Text.Json.JsonValueKind.Array) return null;
+            static string? Text(System.Text.Json.JsonElement o, string name)
+            {
+                if (!o.TryGetProperty(name, out var v)) return null;
+                var s = v.ValueKind == System.Text.Json.JsonValueKind.String ? v.GetString() : v.ValueKind == System.Text.Json.JsonValueKind.Number ? v.GetRawText() : null;
+                return string.IsNullOrEmpty(s) || s is "unknown" or "N/A" ? null : s;
+            }
+            static int Int(System.Text.Json.JsonElement o, string name)
+                => int.TryParse(Text(o, name), NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) ? v : 0;
+            var layout = new StringBuilder(4);
+            System.Text.Json.JsonElement video = default, audio = default;
+            var videoIndex = -1;
+            bool hasVideo = false, hasAudio = false;
+            foreach (var s in streams.EnumerateArray())
+            {
+                if (s.ValueKind != System.Text.Json.JsonValueKind.Object) continue;
+                var type = Text(s, "codec_type");
+                layout.Append(type == "video" ? 'v' : type == "audio" ? 'a' : 'o');
+                if (type == "video" && !hasVideo) { video = s; hasVideo = true; videoIndex = Int(s, "index"); }
+                else if (type == "audio" && !hasAudio) { audio = s; hasAudio = true; }
+            }
+            if (!hasVideo || Text(video, "codec_name") is not { } codec) return null;
+            var pts = new List<long>(1024);
+            if (root.TryGetProperty("packets", out var packets) && packets.ValueKind == System.Text.Json.JsonValueKind.Array)
+                foreach (var p in packets.EnumerateArray())
+                    if (p.ValueKind == System.Text.Json.JsonValueKind.Object && Int(p, "stream_index") == videoIndex
+                        && long.TryParse(Text(p, "pts"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var v)) pts.Add(v);
+            pts.Sort();
+            var frames = 0;
+            var uniform = pts.Count > 1;
+            long step = 0;
+            for (var i = 0; i < pts.Count; i++)
+            {
+                if (i > 0 && pts[i] == pts[i - 1]) { uniform = false; continue; }   // 겹친 PTS = 불균일
+                frames++;
+                if (i == 0) continue;
+                var d = pts[i] - pts[i - 1];
+                if (step == 0) step = d;
+                else if (d != step) uniform = false;
+            }
+            return new OutroJoinSpec(codec, Text(video, "profile"), Text(video, "pix_fmt"), Int(video, "width"), Int(video, "height"), Text(video, "r_frame_rate"), Text(video, "time_base"),
+                Text(video, "color_range"), Text(video, "color_space"), Text(video, "color_transfer"), Text(video, "color_primaries"), Text(video, "extradata_hash"), frames, uniform,
+                hasAudio ? Text(audio, "codec_name") : null, hasAudio ? Int(audio, "sample_rate") : 0, hasAudio ? Int(audio, "channels") : 0, layout.ToString());
+        }
+        catch (System.Text.Json.JsonException) { return null; }
+    }
+
+    /// <summary>기본 결합 프로브 — ffmpeg 옆 ffprobe 1회(<see cref="BuildOutroJoinProbeArgs"/>). 실패 = null.</summary>
+    public static async Task<OutroJoinSpec?> ProbeOutroJoinAsync(string ffmpeg, string video, CancellationToken ct = default)
+    {
+        var pr = await PromptFlowStudio.Services.Engines.ProcessRunner.RunAsync(MediaProbeCache.ResolveFfprobe(ffmpeg), BuildOutroJoinProbeArgs(video), ct: ct).ConfigureAwait(false);
+        return pr.Started && pr.ExitCode == 0 ? ParseOutroJoinSpec(pr.StdOut) : null;
+    }
+
+    private static async Task<OutroJoinSpec?> SafeJoinProbeAsync(OutroJoinProber prober, string ffmpeg, string video, CancellationToken ct)
+    {
+        try { return await prober(ffmpeg, video, ct).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return null; }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("Stitch.OutroJoinProbe", ex); return null; }
+    }
+
+    /// <summary>타임베이스(<c>1/12288</c>) 분모 — 형식 위반은 0.</summary>
+    public static int TimeBaseDenominator(string? timeBase)
+        => timeBase is not null && timeBase.StartsWith("1/", StringComparison.Ordinal)
+           && int.TryParse(timeBase.AsSpan(2), NumberStyles.None, CultureInfo.InvariantCulture, out var d) && d > 0 ? d : 0;
+
+    /// <summary>
+    /// 본편이 무손실 결합 전제를 채우는지(순수 함수) — null = 가능, 아니면 사유. h264 · yuv420p · 짝수 해상도 · 24/1 · 타임베이스 1/N · PTS 균일 · 코덱 설정 해시 ·
+    /// 스트림 배치 <c>v</c> 또는 <c>va</c>(오디오는 aac 모노/스테레오).
+    /// </summary>
+    public static string? OutroJoinBlocker(OutroJoinSpec main)
+    {
+        ArgumentNullException.ThrowIfNull(main);
+        if (!string.Equals(main.VideoCodec, MotionFilterCompiler.StandardVideoCodec, StringComparison.OrdinalIgnoreCase)) return "코덱(" + main.VideoCodec + ")";
+        if (!string.Equals(main.PixFmt, MotionFilterCompiler.StandardPixFmt, StringComparison.OrdinalIgnoreCase)) return "픽셀 포맷(" + (main.PixFmt ?? "불명") + ")";
+        if (main.Width <= 0 || main.Height <= 0 || (main.Width & 1) != 0 || (main.Height & 1) != 0) return "해상도";
+        if (!string.Equals(main.FrameRate, OutroFrameRate, StringComparison.Ordinal) || TimeBaseDenominator(main.TimeBase) == 0) return "타임베이스(" + (main.FrameRate ?? "불명") + ")";
+        if (main.Frames <= 0 || !main.PtsUniform) return "PTS 불균일";
+        if (string.IsNullOrEmpty(main.ExtradataHash)) return "코덱 설정 불명";
+        if (main.HasAudio ? main.Layout != "va" : main.Layout != "v") return "스트림 배치(" + main.Layout + ")";
+        if (main.HasAudio && (!string.Equals(main.AudioCodec, "aac", StringComparison.OrdinalIgnoreCase) || main.AudioSampleRate <= 0 || main.AudioChannels is not (1 or 2))) return "오디오 스트림";
+        return null;
+    }
+
+    /// <summary>
+    /// 본편 대 아웃트로 클립 규격 비교(순수 함수) — null = 무손실 복사 가능, 아니면 불일치 사유(해상도 · 픽셀 포맷 · 타임베이스 · PTS · 코덱 설정 · 오디오 스트림).
+    /// 코덱 설정(SPS/PPS) 해시가 같아야 한다 — 다르면 MP4 한 트랙에 설정이 둘이 되어 일부 재생기에서 아웃트로가 깨진다.
+    /// </summary>
+    public static string? OutroJoinMismatch(OutroJoinSpec main, OutroJoinSpec clip, bool compareAudio)
+    {
+        ArgumentNullException.ThrowIfNull(main);
+        ArgumentNullException.ThrowIfNull(clip);
+        static bool Eq(string? a, string? b) => string.Equals(a ?? "", b ?? "", StringComparison.OrdinalIgnoreCase);
+        if (!Eq(main.VideoCodec, clip.VideoCodec)) return "코덱";
+        if (main.Width != clip.Width || main.Height != clip.Height) return "해상도";
+        if (!Eq(main.PixFmt, clip.PixFmt)) return "픽셀 포맷";
+        if (!Eq(main.FrameRate, clip.FrameRate) || !Eq(main.TimeBase, clip.TimeBase)) return "타임베이스";
+        if (clip.Frames != OutroFrames || !clip.PtsUniform) return "PTS";
+        if (string.IsNullOrEmpty(main.ExtradataHash) || !Eq(main.ExtradataHash, clip.ExtradataHash) || !Eq(main.Profile, clip.Profile)) return "코덱 설정";
+        if (compareAudio && (main.Layout != clip.Layout || !Eq(main.AudioCodec, clip.AudioCodec) || main.AudioSampleRate != clip.AudioSampleRate || main.AudioChannels != clip.AudioChannels)) return "오디오 스트림";
+        if (!compareAudio && clip.HasAudio) return "오디오 스트림";
+        return null;
+    }
+
+    /// <summary>
+    /// 🏁 아웃트로 단독 클립 인자 — <see cref="AppendOutroCardGraph"/> 카드 1.5초(<see cref="OutroFrames"/>프레임)를 본편(<paramref name="main"/>)과 같은 해상도 · 타임베이스 · 색 표지 ·
+    /// 인코딩 설정(<paramref name="encode"/>)으로 만든다. <paramref name="withAudio"/>=true 면 본편 오디오 규격(aac · 샘플레이트 · 채널)의 무음 트랙을 함께.
+    /// <paramref name="nvenc"/>=true(본편이 NVENC 비트스트림)면 <see cref="GpuEncodeRunner.RewriteForNvenc"/> 로 같은 치환을 건다(실행기의 단편 CPU 라우팅과 무관하게 본편과 같은 인코더).
+    /// 출력 <c>-t 1.5</c> 는 길이 명시(실행기가 x264 클립을 NVENC 로 바꾸지 않게).
+    /// </summary>
+    public static string[] BuildOutroClipArgs(string? logoPath, bool logoIsGif, OutroJoinSpec main, bool withAudio, OutroEncode encode, bool nvenc,
+                                              string? fontPath, string? companyTextFile, string? sloganTextFile, string outputPath)
+    {
+        ArgumentNullException.ThrowIfNull(main);
+        ArgumentNullException.ThrowIfNull(outputPath);
+        var inv = CultureInfo.InvariantCulture;
+        var dur = BrandOutro.DurationSec.ToString("0.###", inv);
+        var args = new List<string>(56) { "-y", "-hide_banner", "-loglevel", "error" };
+        var next = 0;
+        var logoIdx = -1;
+        if (!string.IsNullOrWhiteSpace(logoPath))
+        {
+            if (logoIsGif) args.AddRange(["-stream_loop", "-1", "-t", dur, "-i", logoPath]);
+            else args.AddRange(["-loop", "1", "-t", dur, "-i", logoPath]);
+            logoIdx = next++;
+        }
+        var silenceIdx = -1;
+        if (withAudio)
+        {
+            args.AddRange(["-f", "lavfi", "-t", dur, "-i", "anullsrc=r=" + main.AudioSampleRate.ToString(inv) + ":cl=" + (main.AudioChannels == 1 ? "mono" : "stereo")]);
+            silenceIdx = next;
+        }
+        var f = new StringBuilder(640);
+        AppendOutroCardGraph(f, logoIdx, main.Width, main.Height, MotionFilterCompiler.StandardFps, fontPath, companyTextFile, sloganTextFile);
+        // 색 표지는 프레임 속성으로(출력 옵션 -color_trc 등은 프레임 속성에 덮인다) — 본편에 표지가 있을 때만
+        var tags = new StringBuilder(96);
+        void Tag(string name, string? value) { if (value is not null) tags.Append(tags.Length == 0 ? "" : ":").Append(name).Append('=').Append(value); }
+        Tag("range", main.ColorRange); Tag("colorspace", main.ColorSpace); Tag("color_trc", main.ColorTransfer); Tag("color_primaries", main.ColorPrimaries);
+        var outLabel = "[ov]";
+        if (tags.Length > 0) { f.Append("[ov]setparams=").Append(tags).Append("[oc]"); outLabel = "[oc]"; }
+        else f.Length--;   // 끝 ';'
+        args.Add("-filter_complex"); args.Add(f.ToString());
+        args.AddRange(["-map", outLabel]);
+        if (withAudio) args.AddRange(["-map", silenceIdx.ToString(inv) + ":a:0", "-c:a", "aac", "-b:a", "192k", "-ar", main.AudioSampleRate.ToString(inv), "-ac", main.AudioChannels.ToString(inv)]);
+        else args.Add("-an");
+        args.AddRange(["-c:v", "libx264", "-preset", encode.Preset, "-crf", encode.Crf, "-pix_fmt", MotionFilterCompiler.StandardPixFmt,
+                       "-frames:v", OutroFrames.ToString(inv), "-video_track_timescale", TimeBaseDenominator(main.TimeBase).ToString(inv), "-t", dur, "-movflags", "+faststart", outputPath]);
+        var plain = args.ToArray();
+        return nvenc ? GpuEncodeRunner.RewriteForNvenc(plain) ?? plain : plain;
+    }
+
+    /// <summary>
+    /// 🏁 무손실 결합 인자 — concat demuxer(본편 · 아웃트로 클립) <c>-c copy</c>. <paramref name="audioPath"/> 가 있으면 그 마스터 오디오(BGM · 본편 + 1.5초)를 같은 실행에서 먹스
+    /// (<c>-map 1:a:0 -t {전체}</c> — 아웃트로 결합과 BGM 먹스가 프로세스 1회), 없으면 <paramref name="listHasAudio"/> 일 때 목록의 오디오를 그대로 복사.
+    /// </summary>
+    public static string[] BuildOutroJoinArgs(string listPath, string? audioPath, bool listHasAudio, double totalSec, string outputPath)
+    {
+        var args = new List<string>(24) { "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", listPath };
+        if (audioPath is not null) args.AddRange(["-i", audioPath, "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-t", totalSec.ToString("0.######", CultureInfo.InvariantCulture)]);
+        else if (listHasAudio) args.AddRange(["-map", "0:v:0", "-map", "0:a:0", "-c", "copy"]);
+        else args.AddRange(["-map", "0:v:0", "-c", "copy"]);
+        args.AddRange(["-movflags", "+faststart", outputPath]);
+        return args.ToArray();
+    }
+
+    /// <summary>
+    /// ♻ 아웃트로 클립 캐시 키 — 클립 인자에서 경로 자리를 내용으로 바꾼다: 로고 = 내용 지문 · 문구 파일 = 문구 · 폰트 = 파일 지문 · 출력 = 고정 표지 · + ffmpeg 지문.
+    /// 로고 · ffmpeg 지문을 못 구하면 null(캐시 안 함). 해상도 · 타임베이스 · 색 표지 · 프리셋/CRF · 인코더(NVENC/x264) · 오디오 규격은 인자에 들어 있다.
+    /// </summary>
+    public static string? ComputeOutroClipKey(IReadOnlyList<string> args, string? ffmpegFingerprint, string? logoPath, string? logoFingerprint, string? fontPath, string? fontFingerprint,
+                                              string? companyFile, string? company, string? sloganFile, string? slogan, string outputPath)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+        if (string.IsNullOrEmpty(ffmpegFingerprint) || (logoPath is not null && string.IsNullOrEmpty(logoFingerprint))) return null;
+        var parts = new string[args.Count + 1];
+        parts[0] = ffmpegFingerprint;
+        for (var i = 0; i < args.Count; i++)
+        {
+            var a = args[i];
+            if (string.Equals(a, outputPath, StringComparison.Ordinal)) a = "<out>";
+            else if (logoPath is not null && string.Equals(a, logoPath, StringComparison.Ordinal)) a = "<logo:" + logoFingerprint + ">";
+            else
+            {
+                if (fontPath is not null) a = a.Replace(EscapeFilterPath(fontPath), "<font:" + (fontFingerprint ?? "?") + ">", StringComparison.Ordinal);
+                if (companyFile is not null) a = a.Replace(EscapeFilterPath(companyFile), "<company:" + company + ">", StringComparison.Ordinal);
+                if (sloganFile is not null) a = a.Replace(EscapeFilterPath(sloganFile), "<slogan:" + slogan + ">", StringComparison.Ordinal);
+            }
+            parts[i + 1] = a;
+        }
+        return PhotoStoryCutCache.ComputeBlobKey(PhotoStoryCutCache.OutroPrefix, PhotoStoryCutCache.OutroKeySchema, parts);
+    }
+
+    private readonly record struct OutroJoinResult(BrandOutroOutcome Outcome, bool AudioMuxed);
+
+    /// <summary>
+    /// 🏁 무손실 덧붙임 — ① 본편 결합 프로브 · 전제 확인 ② 단독 클립(♻ 캐시 적중이면 렌더 생략 · 무결성 검증) ③ 규격 비교 ④ concat <c>-c copy</c>
+    /// (+ <paramref name="audioPath"/> 가 있고 계획 길이가 허용오차 안이면 BGM 마스터 오디오 먹스까지 한 번에) ⑤ 결과 실측(프레임 = 본편 + 36 · PTS 균일 · 코덱 설정 동일) 후 합본 자리 교체.
+    /// 어느 단계든 실패 · 불일치 · 시간 초과 · 취소면 임시 산출물을 지우고 본편을 그대로 둔다. <paramref name="audioPath"/> 파일은 호출자가 정리한다.
+    /// </summary>
+    private async Task<OutroJoinResult> AppendBrandOutroLosslessAsync(string videoPath, BrandOutro outro, OutroEncode encode, string? audioPath, double audioPlannedSec, TimeSpan timeout, CancellationToken ct)
+    {
+        var ffmpeg = SafeResolve();
+        var prober = EffectiveJoinProber;
+        if (ffmpeg is null || prober is null) return new(BrandOutroOutcome.Failed, false);
+        var hasLogo = outro.HasLogo(File.Exists);
+        if (hasLogo && !BrandOutro.IsLogoFileValid(outro.LogoPath))
+        {
+            Program.Log("Stitch.BrandOutro", new InvalidDataException("로고 이미지 헤더 검사 실패 — 아웃트로 합성 사전 차단: " + Path.GetFileName(outro.LogoPath)));
+            return new(BrandOutroOutcome.LogoInvalid, false);
+        }
+        var full = Path.GetFullPath(videoPath);
+        var tmp = full + OutroTempSuffix;
+        var clip = SessionTemp(full + OutroClipTempSuffix);
+        var list = SessionTemp(full + OutroListTempSuffix);
+        var companyFile = SessionTemp(full + ".outro1.txt");
+        var sloganFile = SessionTemp(full + ".outro2.txt");
+        using var guard = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        if (timeout > TimeSpan.Zero) guard.CancelAfter(timeout);
+        var gt = guard.Token;
+        OutroJoinResult Canceled()
+        {
+            var o = OutcomeOfCancel(ct);
+            if (o == BrandOutroOutcome.TimedOut) Program.Log("Stitch.BrandOutro", new TimeoutException("아웃트로 합성 시간 초과(" + timeout.TotalSeconds.ToString("0.#", CultureInfo.InvariantCulture) + "초) — ffmpeg 종료 · 본편 유지"));
+            return new(o, false);
+        }
+        static OutroJoinResult Fail(string why)
+        {
+            Program.Log("Stitch.BrandOutro", new InvalidDataException("아웃트로 무손실 결합 불가 — 본편 유지: " + why));
+            return new(BrandOutroOutcome.Failed, false);
+        }
+        try
+        {
+            var main = await SafeJoinProbeAsync(prober, ffmpeg, full, gt).ConfigureAwait(false);
+            if (gt.IsCancellationRequested) return Canceled();
+            if (main is null) return Fail("본편 프로브 실패");
+            if (OutroJoinBlocker(main) is { } blocker) return Fail("본편 " + blocker);
+            if (PhotoStoryCutCache.IsX264Bitstream(full) is not { } x264) return Fail("본편 인코더 판별 불가");
+
+            string? font;
+            try { font = (OutroFontResolver ?? (static () => PromptFlowStudio.Services.Media.FontResolver.FindKoreanFont(bold: true)))(); }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("Stitch.OutroFont", ex); font = null; }
+            var company = BrandOutro.CleanText(outro.Company);
+            var slogan = BrandOutro.CleanText(outro.Slogan);
+            if (company is not null) File.WriteAllText(companyFile, company, new UTF8Encoding(false));
+            if (slogan is not null) File.WriteAllText(sloganFile, slogan, new UTF8Encoding(false));
+            var logoFull = hasLogo ? Path.GetFullPath(outro.LogoPath!) : null;
+            var clipAudio = main.HasAudio;
+            var args = BuildOutroClipArgs(logoFull, hasLogo && BrandOutro.IsGifFile(outro.LogoPath), main, clipAudio, encode, nvenc: !x264, font,
+                company is null ? null : companyFile, slogan is null ? null : sloganFile, clip);
+            var cacheDir = OutroCacheDir is { Length: > 0 } cd ? cd : null;
+            var key = cacheDir is null ? null
+                : ComputeOutroClipKey(args, PhotoStoryCutCache.SourceFingerprint(ffmpeg), logoFull, logoFull is null ? null : PhotoStoryCutCache.ContentFingerprint(logoFull),
+                    font, PhotoStoryCutCache.SourceFingerprint(font), companyFile, company, sloganFile, slogan, clip);
+
+            // ♻ 캐시 클립이 규격 비교에서 떨어지면(다른 본편 규격으로 만든 것이 아니라 손상 · 낡은 항목) 무효화하고 한 번 새로 만든다
+            for (var attempt = 0; ; attempt++)
+            {
+                var restored = attempt == 0 && key is not null && PhotoStoryCutCache.TryRestoreVerified(cacheDir!, key, clip);
+                if (!restored)
+                {
+                    var ran = await _run(ffmpeg, args, gt).ConfigureAwait(false);
+                    if (gt.IsCancellationRequested) return Canceled();
+                    if (!ran || !File.Exists(clip) || new FileInfo(clip).Length == 0) return Fail("아웃트로 클립 렌더 실패");
+                }
+                var spec = await SafeJoinProbeAsync(prober, ffmpeg, clip, gt).ConfigureAwait(false);
+                if (gt.IsCancellationRequested) return Canceled();
+                var why = spec is null ? "클립 프로브 실패" : OutroJoinMismatch(main, spec, clipAudio);
+                if (why is null)
+                {
+                    if (restored) Interlocked.Increment(ref _outroCacheHits);
+                    else if (key is not null && PhotoStoryCutCache.IsX264Bitstream(clip) == x264 && PhotoStoryCutCache.StoreVerified(cacheDir!, key, clip)) PhotoStoryCutCache.Trim(cacheDir!);
+                    break;
+                }
+                if (!restored) return Fail("규격 불일치 — " + why);
+                PhotoStoryCutCache.Invalidate(cacheDir!, key!);
+                TryDelete(clip);
+            }
+
+            var total = (main.Frames + OutroFrames) / (double)MotionFilterCompiler.StandardFps;
+            // 병렬 BGM 오디오(계획 = 본편 + 1.5초)는 무음 본편 + 허용오차 안일 때만 같은 실행에서 먹스 — 아니면 영상만 붙이고 호출자가 종전 직렬 믹스
+            var muxAudio = audioPath is not null && !main.HasAudio && File.Exists(audioPath) && Math.Abs(total - audioPlannedSec) <= ParallelOutroAudioToleranceSec;
+            File.WriteAllText(list, BuildConcatList([full, clip], [main.Frames / (double)MotionFilterCompiler.StandardFps, 0]), new UTF8Encoding(false));
+            var joined = await _run(ffmpeg, BuildOutroJoinArgs(list, muxAudio ? audioPath : null, main.HasAudio, total, tmp), gt).ConfigureAwait(false);
+            if (gt.IsCancellationRequested) return Canceled();
+            if (!joined || !File.Exists(tmp) || new FileInfo(tmp).Length == 0) return Fail("결합(stream copy) 실패");
+
+            var result = await SafeJoinProbeAsync(prober, ffmpeg, tmp, gt).ConfigureAwait(false);
+            if (gt.IsCancellationRequested) return Canceled();
+            if (result is null) return Fail("결합 결과 프로브 실패");
+            if (result.Frames != main.Frames + OutroFrames || !result.PtsUniform) return Fail("결합 결과 PTS(" + result.Frames.ToString(CultureInfo.InvariantCulture) + "프레임)");
+            if (result.Width != main.Width || result.Height != main.Height || !string.Equals(result.ExtradataHash, main.ExtradataHash, StringComparison.OrdinalIgnoreCase)) return Fail("결합 결과 코덱 설정");
+            if (result.HasAudio != (muxAudio || main.HasAudio)) return Fail("결합 결과 오디오 스트림");
+            File.Move(tmp, full, overwrite: true);
+            Interlocked.Increment(ref _outroLosslessJoins);
+            return new(BrandOutroOutcome.Appended, muxAudio);
+        }
+        catch (OperationCanceledException) when (gt.IsCancellationRequested) { return Canceled(); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            Program.Log("Stitch.BrandOutro", ex);
+            return new(BrandOutroOutcome.Failed, false);
+        }
+        finally
+        {
+            TryDelete(tmp);   // 🧯 실패/시간 초과/취소 시 부분 산출물 잔존 방지
+            for (var i = 0; i < 20 && File.Exists(tmp); i++)   // 강제 종료 직후 핸들 해제 지연 대비(최대 2초)
+            {
+                await Task.Delay(100, CancellationToken.None).ConfigureAwait(false);
+                TryDelete(tmp);
+            }
+            TryDelete(clip);
+            for (var i = 0; i < 20 && File.Exists(clip); i++)
+            {
+                await Task.Delay(100, CancellationToken.None).ConfigureAwait(false);
+                TryDelete(clip);
+            }
+            TryDelete(list);
             TryDelete(companyFile);
             TryDelete(sloganFile);
         }

@@ -494,7 +494,9 @@ public sealed class PhotoStoryDepthAtmosphereCacheTests : IDisposable
         var service = new PhotoStoryService(() => ff, null, null) { CutCacheDir = Path.Combine(_dir, "realcache") };
         var r1 = await service.RenderWithProfileAsync(project, Path.Combine(_dir, "c1", "a_preview.mp4"), null, null, PhotoStoryRenderProfile.Preview);
         Assert.True(r1.Ok, r1.Message);
-        Assert.Equal(3, Directory.GetFiles(Path.Combine(_dir, "realcache"), "*.mp4").Length);
+        // 컷 항목 3개 — 24차부터 같은 폴더에 번인 결과(burn_) 항목이 함께 보관되므로 접두로 걸러 센다
+        Assert.Equal(3, Directory.GetFiles(Path.Combine(_dir, "realcache"), "*.mp4").Count(f => !Path.GetFileName(f).StartsWith(PhotoStoryCutCache.BurnPrefix, StringComparison.Ordinal)));
+        Assert.Single(Directory.GetFiles(Path.Combine(_dir, "realcache"), PhotoStoryCutCache.BurnPrefix + "*.mp4"));
 
         project.Cards[2].Caption = "자막만 바꿈";
         var r2 = await service.RenderWithProfileAsync(project, Path.Combine(_dir, "c2", "a_preview.mp4"), null, null, PhotoStoryRenderProfile.Preview);

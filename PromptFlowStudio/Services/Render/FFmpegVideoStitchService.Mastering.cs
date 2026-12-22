@@ -120,6 +120,83 @@ public sealed partial class FFmpegVideoStitchService
     private Func<string, IReadOnlyList<string>, CancellationToken, Task<IReadOnlyList<string>>>? EffectiveSegmentEncodePlanner
         => SegmentEncodePlanner ?? (_defaultRunner ? GpuEncodeRunner.Shared.PlanAsync : null);
 
+    // ───────────── 📝 24차 — 번인 결과 캐시 ─────────────
+
+    /// <summary>
+    /// ♻ 번인 결과 캐시 폴더(컷 캐시 폴더 공유 · 같은 상한) — null = 끔(기본). 마스터 필터 · 그레인 · 자막 번인처럼 본편 전체를 재인코딩하는 패스의 결과를
+    /// <c>(본편 입력 내용 해시 + 자막 파일 내용 해시 + 폰트 지문 + 실행 계획 인자(필터 · 그레인 · 프리셋/CRF · NVENC 치환) + ffmpeg 지문)</c> 키로 보관한다.
+    /// BGM · 로고처럼 번인 입력이 아닌 것만 바꾼 재렌더는 번인을 건너뛰고 오디오 마스터 · 먹스 · 아웃트로 결합만 한다. 자막 · 그레인 · 인코더가 바뀌면 키가 달라 정상 재번인.
+    /// </summary>
+    public string? BurnCacheDir { get; set; }
+
+    private int _burnCacheHits;
+
+    /// <summary>이번 인스턴스에서 캐시로 대신한 번인(본편 재인코딩) 패스 수.</summary>
+    public int BurnCacheHits => Volatile.Read(ref _burnCacheHits);
+
+    /// <summary>
+    /// 번인 캐시 키 — 인자의 입력/출력 경로는 고정 표지로, <c>-vf</c> 안의 자막 경로(<see cref="EscapeFilterPath"/> 형태)는 <c>&lt;sub&gt;</c> 로 바꾼다(합본 파일명이 달라도 같은 번인이면 같은 키).
+    /// 본편 해시 · ffmpeg 지문이 없거나, 자막이 있는데 그 해시가 없으면 null(캐시 안 함).
+    /// </summary>
+    public static string? ComputeBurnKey(IReadOnlyList<string> plannedArgs, string videoPath, string outputPath, string? mainHash, string? ffmpegFingerprint,
+                                         string? subtitlePath, string? subtitleHash, string? fontFingerprint)
+    {
+        ArgumentNullException.ThrowIfNull(plannedArgs);
+        if (string.IsNullOrEmpty(mainHash) || string.IsNullOrEmpty(ffmpegFingerprint) || (subtitlePath is not null && string.IsNullOrEmpty(subtitleHash))) return null;
+        var parts = new string[plannedArgs.Count + 4];
+        parts[0] = mainHash;
+        parts[1] = ffmpegFingerprint;
+        parts[2] = subtitleHash ?? "";
+        parts[3] = fontFingerprint ?? "";
+        var sub = subtitlePath is null ? null : EscapeFilterPath(subtitlePath);
+        for (var i = 0; i < plannedArgs.Count; i++)
+        {
+            var a = plannedArgs[i];
+            parts[i + 4] = string.Equals(a, videoPath, StringComparison.Ordinal) ? "<in>"
+                         : string.Equals(a, outputPath, StringComparison.Ordinal) ? "<out>"
+                         : sub is null ? a : a.Replace(sub, "<sub>", StringComparison.Ordinal);
+        }
+        return PhotoStoryCutCache.ComputeBlobKey(PhotoStoryCutCache.BurnPrefix, PhotoStoryCutCache.BurnKeySchema, parts);
+    }
+
+    /// <summary>
+    /// 본편 재인코딩 패스 1회 실행 — ♻ 캐시 적중(무결성 검증 통과)이면 ffmpeg 생략(복사), 아니면 실행 후 보관. 캐시 꺼짐 · 키 없음 = 종전 실행.
+    /// 손상 항목은 검증에서 무효화되어 정상 재번인. 보관은 실제 인코더가 계획과 같을 때만(NVENC 실패 → libx264 폴백 결과를 NVENC 키로 넣지 않는다).
+    /// </summary>
+    private async Task<bool> RunBurnCachedAsync(string ffmpeg, string[] args, string videoFull, string? subtitleFull, string? fontPath, string output, CancellationToken ct)
+    {
+        string? key = null;
+        var plannedNvenc = false;
+        var cacheDir = BurnCacheDir is { Length: > 0 } cd ? cd : null;
+        if (cacheDir is not null)
+        {
+            try
+            {
+                IReadOnlyList<string> planned = args;
+                if (EffectiveSegmentEncodePlanner is { } plan) planned = await plan(ffmpeg, args, ct).ConfigureAwait(false);
+                plannedNvenc = PhotoStoryCutCache.UsesNvenc(planned);
+                key = ComputeBurnKey(planned, videoFull, output, PhotoStoryCutCache.FileSha256(videoFull), PhotoStoryCutCache.SourceFingerprint(ffmpeg),
+                    subtitleFull, subtitleFull is null ? null : PhotoStoryCutCache.FileSha256(subtitleFull), PhotoStoryCutCache.SourceFingerprint(fontPath));
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException) { Program.Log("Stitch.BurnKey", ex); key = null; }
+        }
+        if (key is not null && !ct.IsCancellationRequested && PhotoStoryCutCache.TryRestoreVerified(cacheDir!, key, output))
+        {
+            Interlocked.Increment(ref _burnCacheHits);
+            _lastVideoEncode = OutroEncodeOf(args) ?? _lastVideoEncode;
+            return true;
+        }
+        var ok = await _run(ffmpeg, args, ct).ConfigureAwait(false);
+        if (ok && !ct.IsCancellationRequested && File.Exists(output) && new FileInfo(output).Length > 0) _lastVideoEncode = OutroEncodeOf(args) ?? _lastVideoEncode;
+        if (ok && key is not null && !ct.IsCancellationRequested && File.Exists(output) && new FileInfo(output).Length > 0
+            && PhotoStoryCutCache.IsX264Bitstream(output) is { } x264 && x264 != plannedNvenc && PhotoStoryCutCache.StoreVerified(cacheDir!, key, output))
+            PhotoStoryCutCache.Trim(cacheDir!);
+        return ok;
+    }
+
+    /// <summary>이번 합본에서 본편 영상을 마지막으로 인코딩한 패스의 설정(번인 · 그레인 · 마스터 필터) — 없으면 null. 무손실 아웃트로 클립이 같은 설정을 쓴다.</summary>
+    private OutroEncode? _lastVideoEncode;
+
     /// <summary>
     /// ⚡ 초고속 프리뷰 모드 — 라우드니스 실측(2패스)을 건너뛰어 1패스 <c>loudnorm</c> 만 걸고, 하이브리드 세그먼트(모션 · 휩 팬 묶음 · 정규화)를
     /// <c>ultrafast</c> 로 인코딩한다(프리뷰 스틸 클립과 같은 인코더 설정 → 직통 복사 컷과 섞여도 스트림 파라미터가 같다). 기본 false = 본 렌더.

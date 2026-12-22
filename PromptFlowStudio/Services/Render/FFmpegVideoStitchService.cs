@@ -756,6 +756,7 @@ public sealed partial class FFmpegVideoStitchService
     private async Task<VideoStitchResult> StitchCutsInSessionAsync(IReadOnlyList<StitchCut> cuts, string outputPath, ITtsSynthesisService? tts, SubtitleGeneratorService? subtitles, StitchBgm? bgm, bool burnSubtitles, string? videoFilter,
                                                                    PromptFlowStudio.Services.AI.TransitionSfxClip? transitionSfx, CancellationToken ct)
     {
+        _lastVideoEncode = null;   // 🏁 이번 합본의 마지막 본편 인코딩 설정(무손실 아웃트로 클립 기준) — 번인 · 그레인 · 마스터 필터 패스가 채운다
         // ⚡ 하이브리드 합본 — 모션/휩 팬 컷만 표준 규격으로 렌더, 표준 컷은 직통 복사. 미적용/실패(Result null)면 아래 종전 경로.
         var hybrid = await TryHybridStitchAsync(cuts, outputPath, ct).ConfigureAwait(false);
         VideoStitchResult r;
@@ -932,10 +933,29 @@ public sealed partial class FFmpegVideoStitchService
         var outroTimeout = OutroTimeout ?? DefaultOutroTimeout(TotalDurationOf(cuts));
         if (outro is not null && r.OutputPath is not null)
         {
-            outroOutcome = await AppendBrandOutroAsync(r.OutputPath, outro, muxed || clipMixed, outroTimeout, ct).ConfigureAwait(false);
+            // 🏁 24차 — 무손실 경로: 이 합본이 본편을 마지막으로 직접 인코딩했고(설정을 안다) 결합 프로브가 있으면 단독 클립(♻ 캐시)을 stream copy 로 붙인다.
+            //    병렬 BGM 오디오가 준비돼 있으면 같은 ffmpeg 실행에서 먹스까지(아웃트로 결합 + BGM 먹스 = 프로세스 1회 · 본편 재인코딩 0회).
+            //    불일치 · 실패 = 본편 유지(아웃트로 누락). 조건 밖(주입 실행기 · 본편 인코딩 없음)은 종전 concat 재인코딩.
+            if (LosslessOutro && _lastVideoEncode is { } lastEncode && EffectiveJoinProber is not null)
+            {
+                string? joinAudio = null;
+                var joinMastered = false;
+                if (bgmAudioTask is not null)
+                {
+                    (joinAudio, joinMastered) = await bgmAudioTask.ConfigureAwait(false);
+                    bgmAudioTask = null;   // 여기서 소비 — 아래 종전 먹스 분기는 건너뛴다
+                    if (ct.IsCancellationRequested) { if (joinAudio is not null) TryDelete(joinAudio); return r with { Ok = false, Message = "취소됨" }; }
+                }
+                var join = await AppendBrandOutroLosslessAsync(r.OutputPath, outro, lastEncode, bgm is not null && bgmSkip is null ? joinAudio : null,
+                    TotalDurationOf(cuts) + BrandOutro.DurationSec, outroTimeout, ct).ConfigureAwait(false);
+                if (joinAudio is not null) TryDelete(joinAudio);   // 먹스됐든 아니든 오디오 임시 파일 정리(안 됐으면 아래 종전 직렬 믹스)
+                outroOutcome = join.Outcome;
+                if (join.AudioMuxed) { bgmMixed = true; _lastBgmMastered = joinMastered; }
+            }
+            else outroOutcome = await AppendBrandOutroAsync(r.OutputPath, outro, muxed || clipMixed, outroTimeout, ct).ConfigureAwait(false);
             appended = outroOutcome == BrandOutroOutcome.Appended;
             if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
-            if (bgm is not null && bgmSkip is null)
+            if (bgm is not null && bgmSkip is null && !bgmMixed)
             {
                 var total = TotalDurationOf(cuts) + (appended ? BrandOutro.DurationSec : 0);
                 // ⏱ 아웃트로 덧붙임 후 실측 길이(ffprobe)로 atrim·afade=t=out 을 실제 파일 끝(본편+1.5초)에 정렬 — 측정 실패/이상치는 계획 길이 유지.
@@ -1207,7 +1227,8 @@ public sealed partial class FFmpegVideoStitchService
             string? font;
             try { font = (SubtitleFontResolver ?? (static () => PromptFlowStudio.Services.Media.FontResolver.FindKoreanFont(bold: false)))(); }
             catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("Stitch.SubtitleFont", ex); font = null; }
-            var ran = await _run(ffmpeg, WithBurnPreFilter(BuildSubtitleBurnArgs(Path.GetFullPath(videoPath), Path.GetFullPath(srtPath), font, tmp, FastPreview, NeedsFontsDir(font)), BurnPreFilter), ct).ConfigureAwait(false);
+            var ran = await RunBurnCachedAsync(ffmpeg, WithBurnPreFilter(BuildSubtitleBurnArgs(Path.GetFullPath(videoPath), Path.GetFullPath(srtPath), font, tmp, FastPreview, NeedsFontsDir(font)), BurnPreFilter),
+                Path.GetFullPath(videoPath), Path.GetFullPath(srtPath), font, tmp, ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested || !ran || !File.Exists(tmp) || new FileInfo(tmp).Length == 0) return false;
             File.Move(tmp, videoPath, overwrite: true);
             return true;
@@ -1252,7 +1273,8 @@ public sealed partial class FFmpegVideoStitchService
             string? font;
             try { font = (SubtitleFontResolver ?? (static () => PromptFlowStudio.Services.Media.FontResolver.FindKoreanFont(bold: false)))(); }
             catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("Stitch.SubtitleFont", ex); font = null; }
-            var ran = await _run(ffmpeg, WithBurnPreFilter(BuildMasterBurnArgs(Path.GetFullPath(videoPath), masterFilter, Path.GetFullPath(srtPath), font, tmp, FastPreview, NeedsFontsDir(font)), BurnPreFilter), ct).ConfigureAwait(false);
+            var ran = await RunBurnCachedAsync(ffmpeg, WithBurnPreFilter(BuildMasterBurnArgs(Path.GetFullPath(videoPath), masterFilter, Path.GetFullPath(srtPath), font, tmp, FastPreview, NeedsFontsDir(font)), BurnPreFilter),
+                Path.GetFullPath(videoPath), Path.GetFullPath(srtPath), font, tmp, ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested || !ran || !File.Exists(tmp) || new FileInfo(tmp).Length == 0) return false;
             File.Move(tmp, videoPath, overwrite: true);
             return true;
@@ -1301,7 +1323,7 @@ public sealed partial class FFmpegVideoStitchService
         var tmp = videoPath + CropTempSuffix;
         try
         {
-            var ran = await _run(ffmpeg, BuildVideoFilterArgs(Path.GetFullPath(videoPath), videoFilter, tmp), ct).ConfigureAwait(false);
+            var ran = await RunBurnCachedAsync(ffmpeg, BuildVideoFilterArgs(Path.GetFullPath(videoPath), videoFilter, tmp), Path.GetFullPath(videoPath), null, null, tmp, ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested || !ran || !File.Exists(tmp) || new FileInfo(tmp).Length == 0) return false;
             File.Move(tmp, videoPath, overwrite: true);
             return true;
@@ -1327,6 +1349,8 @@ public sealed partial class FFmpegVideoStitchService
         TryDelete(full + SubtitleTempSuffix);
         TryDelete(full + CropTempSuffix);
         TryDelete(full + OutroTempSuffix);
+        TryDelete(full + OutroClipTempSuffix);   // 🏁 세션 폴더를 못 만든 실행의 무손실 아웃트로 임시본
+        TryDelete(full + OutroListTempSuffix);
         SweepMotionTemps(full);
     }
 
