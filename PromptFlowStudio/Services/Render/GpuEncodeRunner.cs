@@ -97,7 +97,40 @@ public sealed class GpuEncodeRunner
         }
         // 포토 스토리 조각: `-frames:v N … -r 24` — 프레임 수 ÷ 출력 fps
         if (output is null && frames > 0 && rate > 0) output = frames / rate;
+        // 🏁 19차 — 입력 -t 는 그 입력의 길이일 뿐: 길이 표기 없는 영상 파일 입력(본편)이 함께 있으면 출력 길이가 아니다
+        //    (아웃트로 = 본편 + 로고 -loop 1 -t 1.5 → 1.5초 단편으로 오인해 25초 재인코딩이 libx264 로 빠지던 결함 · 실측 7.3초). → 실측 합산으로.
+        if (output is null && input is not null && HasUnboundedVideoInput(args)) return null;
         return output ?? input;
+    }
+
+    /// <summary>
+    /// 입력 옵션에 <c>-t</c> 가 없는 영상 파일 입력이 있는지 — 오디오 전용(<see cref="IsAudioOnlyInput"/>) · 정지 이미지(루프 없으면 1프레임) ·
+    /// lavfi 소스(길이는 소스 인자 안)는 제외. 이런 입력의 길이는 인자만으로 알 수 없다.
+    /// </summary>
+    internal static bool HasUnboundedVideoInput(IReadOnlyList<string> args)
+    {
+        var optStart = 0;
+        for (var i = 0; i + 1 < args.Count; i++)
+        {
+            if (args[i] is not "-i") continue;
+            var path = args[i + 1];
+            var bounded = IsAudioOnlyInput(path) || IsStillImageInput(path);
+            for (var j = optStart; !bounded && j + 1 < i; j++)
+                if (args[j] is "-t" || (args[j] is "-f" && args[j + 1] is "lavfi")) bounded = true;
+            if (!bounded) return true;
+            optStart = i + 2;
+        }
+        return false;
+    }
+
+    /// <summary>정지 이미지 입력(<c>.png/.jpg/.jpeg/.webp/.bmp/.gif/.tif/.tiff</c>).</summary>
+    private static bool IsStillImageInput(string path)
+    {
+        var ext = System.IO.Path.GetExtension(path.AsSpan());
+        return ext.Equals(".png", StringComparison.OrdinalIgnoreCase) || ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase) || ext.Equals(".webp", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".bmp", StringComparison.OrdinalIgnoreCase) || ext.Equals(".gif", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".tif", StringComparison.OrdinalIgnoreCase) || ext.Equals(".tiff", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>

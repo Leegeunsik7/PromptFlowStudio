@@ -764,6 +764,168 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
         if (Environment.GetEnvironmentVariable("PFS_QG_DIAG") is { Length: > 0 } dir) { Directory.CreateDirectory(dir); File.WriteAllText(Path.Combine(dir, "bench5_" + string.Join("_", names) + ".txt"), report.ToString()); }
     }
 
+    /// <summary>19차 벤치 단계 분류 — 컷 · 합본 세그먼트/연결 · 번인 · 아웃트로 · 오디오(BGM 믹스·먹스) · 대기 레이어 · 기타.</summary>
+    private static string Stage19(string output)
+    {
+        var f = Path.GetFileName(output);
+        if (f.EndsWith(FFmpegVideoStitchService.OutroTempSuffix, StringComparison.OrdinalIgnoreCase)) return "outro";
+        if (f.EndsWith(".bgm.mp4", StringComparison.OrdinalIgnoreCase) || f.EndsWith(FFmpegVideoStitchService.BgmMuxTempSuffix, StringComparison.OrdinalIgnoreCase)
+            || f.EndsWith(".m4a", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".wav", StringComparison.OrdinalIgnoreCase)) return "mux";
+        var s = StageOf(output);
+        return s == "seg" || (s.StartsWith("other:", StringComparison.Ordinal) && f.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase)) ? "concat" : s;
+    }
+
+    /// <summary>
+    /// ⏱ opt-in 19차 벤치(<c>PFS_B19</c>=라운드 · <c>PFS_B19_OUT</c>=결과 폴더 · <c>PFS_B19_TAG</c>=코드 표식) — 8컷 전체(💬 모션 자막 · NVENC · BGM · 로고+문구 아웃트로)의
+    /// ① 첫 렌더(빈 컷 캐시) ② ♻ 캐시 적중 재렌더(자막 문구만 변경 · 8컷 적중)를 라운드마다 재고, 하위 단계(컷 · 연결 · 번인 · 아웃트로 · 먹스 · 비-ffmpeg 프로브) 합계 ·
+    /// 프레임(이론 569+36=605) · PTS 균일 · 전 단계 무손실 기준본(같은 구성 · 폴더에 1회 생성 후 재사용) 대비 SSIM/PSNR 을 결과 파일에 덧붙인다.
+    /// 이전 커밋 빌드에서도 같은 파일로 돌 수 있게 공개 API 만 쓴다(교차 측정).
+    /// </summary>
+    [Fact]
+    public async Task Bench19_FullPipelineWithOutro_FirstAndCacheHit_StagesFramesSsim()
+    {
+        var ff = Ffmpeg();
+        var outDir = Environment.GetEnvironmentVariable("PFS_B19_OUT");
+        if (ff is null || !File.Exists(Ffprobe(ff)) || string.IsNullOrWhiteSpace(outDir)
+            || !int.TryParse(Environment.GetEnvironmentVariable("PFS_B19"), NumberStyles.Integer, Inv, out var rounds)) return;
+        rounds = Math.Clamp(rounds, 1, 9);
+        var tag = Environment.GetEnvironmentVariable("PFS_B19_TAG") is { Length: > 0 } t0 ? t0 : "cur";
+        Directory.CreateDirectory(outDir);
+
+        var project = await MakeProjectAsync(ff, captions: true);
+        project.TransitionSfx = false;
+        project.BrandOutro = true;
+        project.OutroCompany = "포토 스토리 벤치";
+        project.OutroSlogan = "19차 속도 실측";
+        var logo = Path.Combine(outDir, "b19_logo.png");
+        if (!File.Exists(logo))
+        {
+            var mkl = await RunAsync(ff, ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=480x240:rate=1", "-frames:v", "1", logo]);
+            Assert.True(mkl.Code == 0, mkl.Err);
+        }
+        project.OutroLogoPath = logo;
+        var wav = Path.Combine(outDir, "b19_bgm.wav");
+        if (!File.Exists(wav))
+        {
+            var mk = await RunAsync(ff, ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "aevalsrc='0.3*sin(2*PI*220*t)*(0.6+0.4*sin(2*PI*2*t))|0.3*sin(2*PI*277*t)':s=44100:d=40",
+                                         "-c:a", "pcm_s16le", wav]);
+            Assert.True(mk.Code == 0, mk.Err);
+        }
+        var bgm = new StitchBgm(wav);
+        var profile = PhotoStoryRenderProfile.MasterFor(project);
+
+        // 기준본(전 단계 무손실 · CPU) — 폴더에 1회 생성 · 양쪽 코드가 같은 파일과 비교
+        var reference = Path.Combine(outDir, "b19_ref.mp4");
+        if (!File.Exists(reference))
+        {
+            var rr = await RenderAsync(ff, project, reference, AppGpu(ff, enabled: false), profile with { Preset = "ultrafast", Crf = 0 }, intermediate: false, null, lossless: true, bgm: bgm);
+            Assert.True(rr.Result.Ok, rr.Result.Message);
+        }
+
+        var detector = new HardwareAccelDetector(() => ff);
+        await detector.DetectAsync();   // 앱은 시작 때 미리 감지
+        GpuEncodeRunner Traced(List<(string Stage, double S, double E, string Out)> tl, Stopwatch clock)
+            => new(detector, async (exe, args, c) =>
+            {
+                var s = clock.Elapsed.TotalSeconds;
+                var run = await RunAsync(exe, args);
+                lock (tl) tl.Add((Stage19(args[^1]), s, clock.Elapsed.TotalSeconds, Path.GetFileName(args[^1]) + (args.Contains("h264_nvenc") ? " [nvenc]" : "")));
+                if (run.Code != 0) _output.WriteLine("FFMPEG FAIL " + Path.GetFileName(args[^1]) + ": " + run.Err);
+                return run.Code == 0;
+            }, true, async (f, vp, c) =>
+            {
+                var s = clock.Elapsed.TotalSeconds;
+                var d = await ProbeViaCache(f, vp, c);
+                lock (tl) tl.Add(("x:gpuprobe", s, clock.Elapsed.TotalSeconds, Path.GetFileName(vp)));
+                return d;
+            });
+
+        var results = new StringBuilder();
+        var timeline = new StringBuilder();
+        for (var r = 0; r < rounds; r++)
+        {
+            var cacheDir = Path.Combine(outDir, "b19_cache_" + tag + "_" + r.ToString(Inv));
+            if (Directory.Exists(cacheDir)) Directory.Delete(cacheDir, recursive: true);
+            foreach (var kind in new[] { "first", "hit" })
+            {
+                // 재렌더도 같은 자막(컷 캐시는 자막과 무관하게 8컷 적중) — 기준본과 같은 문구라 SSIM/PSNR 이 화질만 잰다
+                MediaProbeCache.Shared.Clear();
+                var tl = new List<(string Stage, double S, double E, string Out)>();
+                var clock = Stopwatch.StartNew();
+                var output = Path.Combine(outDir, "b19_" + tag + "_" + kind + "_" + r.ToString(Inv) + ".mp4");
+                var (res, sec) = await RenderAsync(ff, project, output, Traced(tl, clock), profile, intermediate: true, null, bgm: bgm, cacheDir: cacheDir,
+                                                   span: (stage, name, s, e) => { lock (tl) tl.Add((stage, s, e, name)); }, clock: clock);
+                Assert.True(res.Ok, kind + ": " + res.Message);
+                foreach (var bad in new[] { "카메라 모션 생략", "자막 번인 생략", "마스터 필터 생략", "BGM 생략", "브랜드 아웃트로 생략", "브랜드 아웃트로 누락" })
+                    Assert.DoesNotContain(bad, res.Message, StringComparison.Ordinal);   // 경로 저하 = 다른 단계를 잰 측정
+                Assert.Contains("🏁 브랜드 아웃트로 1.5초", res.Message, StringComparison.Ordinal);
+                Assert.Contains("💬 모션 자막", res.Message, StringComparison.Ordinal);
+
+                var sums = new SortedDictionary<string, double>(StringComparer.Ordinal);
+                tl.Sort((x, y) => x.S.CompareTo(y.S));
+                double cutS = double.MaxValue, cutE = 0;
+                foreach (var x in tl)
+                {
+                    sums[x.Stage] = (sums.TryGetValue(x.Stage, out var v) ? v : 0) + (x.E - x.S);
+                    if (x.Stage == "cut") { cutS = Math.Min(cutS, x.S); cutE = Math.Max(cutE, x.E); }
+                }
+                var frames = await CountFramesAsync(ff, output);
+                var (distinct, uniform) = await PtsIntegrityAsync(ff, output);
+                var ssim = await SsimAsync(ff, output, reference);
+                var psnr = await PsnrAsync(ff, output, reference);
+                results.Append(tag).Append(' ').Append(kind).Append(" r=").Append(r.ToString(Inv)).Append(" total=").Append(sec.ToString("0.000", Inv))
+                       .Append(" cutWall=").Append(cutS == double.MaxValue ? "0" : (cutE - cutS).ToString("0.000", Inv));
+                foreach (var (k, v) in sums) results.Append(' ').Append(k).Append('=').Append(v.ToString("0.000", Inv));
+                results.Append(" frames=").Append(frames.ToString(Inv)).Append(" pts=").Append(distinct.ToString(Inv)).Append(uniform ? "/uniform" : "/GAP")
+                       .Append(" ssim=").Append(ssim.ToString("0.0000", Inv)).Append(" psnr=").Append(psnr.ToString("0.00", Inv))
+                       .Append(" reused=").Append(ReusedCuts(res).ToString(Inv)).Append('\n');
+                timeline.Append("== ").Append(tag).Append(' ').Append(kind).Append(" r=").Append(r.ToString(Inv)).Append(" total=").Append(sec.ToString("0.00", Inv)).Append('\n');
+                foreach (var x in tl)
+                    timeline.Append("   ").Append(x.Stage).Append(' ').Append(x.S.ToString("0.00", Inv)).Append('~').Append(x.E.ToString("0.00", Inv))
+                            .Append(" (").Append((x.E - x.S).ToString("0.00", Inv)).Append("s) ").Append(x.Out).Append('\n');
+                timeline.Append("   msg=").Append(res.Message.Replace('\n', ' ')).Append('\n');
+                File.Delete(output);
+            }
+            Directory.Delete(cacheDir, recursive: true);
+        }
+        _output.WriteLine(results.ToString());
+        File.AppendAllText(Path.Combine(outDir, "b19_results.txt"), results.ToString());
+        File.AppendAllText(Path.Combine(outDir, "b19_timeline_" + tag + ".txt"), timeline.ToString());
+    }
+
+    /// <summary>
+    /// ⏱ opt-in 19차 로고 검사 비용 벤치(<c>PFS_B19_LOGO</c>=1 · <c>PFS_B19_OUT</c> · <c>PFS_B19_TAG</c>) — 실 ffmpeg 정상 로고(PNG rgba · JPEG · BMP · WEBP · 480x240)별
+    /// <see cref="BrandOutro.IsLogoFileValid"/> 평균(ms)을 결과 파일에 덧붙인다(이전 커밋 빌드와 교차 비교 · 공개 API 만).
+    /// </summary>
+    [Fact]
+    public async Task Bench19_LogoValidateCost_PerFormat()
+    {
+        var ff = Ffmpeg();
+        var outDir = Environment.GetEnvironmentVariable("PFS_B19_OUT");
+        if (ff is null || string.IsNullOrWhiteSpace(outDir) || Environment.GetEnvironmentVariable("PFS_B19_LOGO") is not { Length: > 0 }) return;
+        var tag = Environment.GetEnvironmentVariable("PFS_B19_TAG") is { Length: > 0 } t0 ? t0 : "cur";
+        Directory.CreateDirectory(outDir);
+        var sb = new StringBuilder(tag + " logo-cost");
+        foreach (var ext in new[] { "png", "jpg", "bmp", "webp" })
+        {
+            var p = Path.Combine(outDir, "b19_cost." + ext);
+            if (!File.Exists(p))
+            {
+                string[] codec = ext == "webp" ? ["-c:v", "libwebp"] : [];
+                var mk = await RunAsync(ff, ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=480x240", "-frames:v", "1", .. codec, p]);
+                Assert.True(mk.Code == 0, mk.Err);
+            }
+            for (var w = 0; w < 50; w++) Assert.True(BrandOutro.IsLogoFileValid(p));   // 예열(JIT · 파일 캐시)
+            const int N = 2000;
+            var sw = Stopwatch.StartNew();
+            for (var i = 0; i < N; i++) BrandOutro.IsLogoFileValid(p);
+            sb.Append(' ').Append(ext).Append('=').Append((sw.Elapsed.TotalMilliseconds / N).ToString("0.0000", Inv)).Append("ms(").Append((new FileInfo(p).Length / 1024).ToString(Inv)).Append("KB)");
+        }
+        sb.Append('\n');
+        _output.WriteLine(sb.ToString());
+        File.AppendAllText(Path.Combine(outDir, "b19_results.txt"), sb.ToString());
+    }
+
     /// <summary>동기 진행 보고(<see cref="Progress{T}"/> 는 동기화 컨텍스트로 미뤄 시각이 어긋난다).</summary>
     private sealed class SyncProgress<T>(Action<T> report) : IProgress<T>
     {
@@ -1270,21 +1432,32 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
     /// <summary>
     /// 🧯 17차 — 손상 로고 PNG 로 아웃트로 ffmpeg 가 멈추던 문제(<c>-loop 1</c> 입력이 디코드 실패로 끝나지 않음 · 실측 15초 타임아웃까지 무한 대기) 차단 실측.
     /// "text": 헤더 검사로 사전 차단(아웃트로 ffmpeg 미실행). "idat": 헤더는 정상(시그니처 · IHDR · IEND)이나 IDAT 가 손상 → 18차 PNG 본문 검사(CRC · zlib)로 사전 차단.
-    /// "jpeg": SOI + 쓰레기 + EOI — 헤더 검사를 통과하고 실제 ffmpeg 가 멈춤(18차 실측 15초 무한 대기) → 아웃트로 타임아웃(8초)이 프로세스를 종료.
-    /// 세 경우 모두 본편 569 프레임 유지 · '⚠ 브랜드 아웃트로 누락' 납품 불가 · 요약 순서(판정 → ♻ → 🎞 → 🧠) 각 1회 · 임시 산출물(.outro.mp4 · 문구 파일) 없음.
+    /// "jpeg": SOI + 쓰레기 + EOI — 18차까지는 헤더 검사를 통과해 ffmpeg 가 멈췄다(15초 무한 대기 → 타임아웃) · 19차 JPEG 구조 검사(마커 길이 파일 밖)로 사전 차단.
+    /// "webp": ffmpeg 가 만든 정상 WEBP 의 본문(33바이트 뒤 ~ 끝 12바이트 앞)을 0xFF 로 — 헤더 검사 통과 · VP8 본문 손상은 디코딩 없이 판별 불가 ·
+    /// 실제 ffmpeg 가 멈춤(19차 실측 20초+) → 아웃트로 타임아웃(8초)이 프로세스를 종료(타임아웃 경로 실측 유지).
+    /// 네 경우 모두 본편 569 프레임 유지 · '⚠ 브랜드 아웃트로 누락' 납품 불가 · 요약 순서(판정 → ♻ → 🎞 → 🧠) 각 1회 · 임시 산출물(.outro.mp4 · 문구 파일) 없음.
     /// </summary>
     [Theory]
     [InlineData("text")]
     [InlineData("idat")]
     [InlineData("jpeg")]
+    [InlineData("webp")]
     public async Task RealFfmpeg_Hybrid_CorruptLogo_OutroGuarded_NoHang_Frames569_OutroMissing(string kind)
     {
         var ff = Ffmpeg();
         if (ff is null || !File.Exists(Ffprobe(ff))) return;
         var project = await MakeOutroProjectAsync(ff, "ai17" + kind + "_");
-        var logo = Path.Combine(_dir, "logo17_" + kind + (kind == "jpeg" ? ".jpg" : ".png"));
+        var logo = Path.Combine(_dir, "logo17_" + kind + (kind switch { "jpeg" => ".jpg", "webp" => ".webp", _ => ".png" }));
         if (kind == "text") File.WriteAllText(logo, "not a png");
         else if (kind == "jpeg") File.WriteAllBytes(logo, [0xFF, 0xD8, 0xFF, 0xE0, .. System.Linq.Enumerable.Repeat((byte)'A', 60), 0xFF, 0xD9]);
+        else if (kind == "webp")
+        {
+            var mk = await RunAsync(ff, ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=480x240", "-frames:v", "1", "-c:v", "libwebp", logo]);
+            Assert.True(mk.Code == 0, mk.Err);
+            var w = File.ReadAllBytes(logo);
+            w.AsSpan(BrandOutro.LogoHeadBytes, w.Length - BrandOutro.LogoHeadBytes - BrandOutro.LogoTailBytes).Fill(0xFF);
+            File.WriteAllBytes(logo, w);
+        }
         else
         {
             var good = Path.Combine(_dir, "logo17_good.png");
@@ -1297,7 +1470,7 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
             idat.AddRange(new byte[4]);   // CRC(무의미)
             File.WriteAllBytes(logo, [.. g.AsSpan(0, 33).ToArray(), .. idat, .. g.AsSpan(g.Length - 12).ToArray()]);
         }
-        Assert.Equal(kind == "jpeg", BrandOutro.IsLogoFileValid(logo));               // text·idat = 사전 차단 · jpeg = 검사 통과(타임아웃이 막는다)
+        Assert.Equal(kind == "webp", BrandOutro.IsLogoFileValid(logo));               // text·idat·jpeg = 사전 차단 · webp = 검사 통과(타임아웃이 막는다)
         project.OutroLogoPath = logo;
 
         var output = Path.Combine(_dir, "cl17" + kind + ".mp4");
@@ -1323,7 +1496,7 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
         const string verdict = "⚠ 납품 전 확인 필요 — 브랜드 아웃트로 누락";
         Assert.Equal(verdict + " · " + d.CacheNoteKo + " · " + d.FrameNoteKo + " · " + d.DepthNoteKo, d.SummaryKo);
         Assert.EndsWith(" · " + d.SummaryKo, res.Message, StringComparison.Ordinal);
-        var skip = kind != "jpeg" ? "브랜드 아웃트로 생략(로고 이미지 손상 — 합성 사전 차단)" : "브랜드 아웃트로 생략(합성 시간 초과 8초)";
+        var skip = kind != "webp" ? "브랜드 아웃트로 생략(로고 이미지 손상 — 합성 사전 차단)" : "브랜드 아웃트로 생략(합성 시간 초과 8초)";
         foreach (var note in new[] { verdict, d.CacheNoteKo, d.FrameNoteKo, d.DepthNoteKo, skip }) Assert.Equal(1, Count(res.Message, note));
         Assert.Equal(0, Count(res.Message, "ffmpeg 합성 실패"));
         Assert.Equal(0, Count(res.Message, "🏁 브랜드 아웃트로 1.5초"));

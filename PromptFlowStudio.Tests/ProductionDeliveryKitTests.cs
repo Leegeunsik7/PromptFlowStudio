@@ -233,7 +233,7 @@ public sealed class ProductionDeliveryKitTests : IDisposable
         var cuts = new[] { new StitchCut(c1, 5, null, "하나"), new StitchCut(c2, 5, null, "둘"), new StitchCut(c3, 5, null, "셋") };
         var calls = new List<string[]>();
         var failOutro = false;
-        FFmpegVideoStitchService Make(BrandOutro? o) => new(() => "ffmpeg", (_, a, _) =>
+        FFmpegVideoStitchService Make(BrandOutro? o, bool parallelOutroAudio = true) => new(() => "ffmpeg", (_, a, _) =>
         {
             var arr = a.ToArray();
             calls.Add(arr);
@@ -242,17 +242,32 @@ public sealed class ProductionDeliveryKitTests : IDisposable
             File.WriteAllText(arr[^1], "out");
             return Task.FromResult(true);
         }, (_, _, _) => Task.FromResult<StitchProbe?>(new StitchProbe(1920, 1080, false, 30)))
-        { SubtitleFontResolver = () => null, OutroFontResolver = () => null, BrandOutroProvider = () => o };
+        { SubtitleFontResolver = () => null, OutroFontResolver = () => null, BrandOutroProvider = () => o, ParallelOutroAudio = parallelOutroAudio };
 
         var output = Path.Combine(_dir, "bgm_full.mp4");
+        int Idx(string suffix) => calls.FindIndex(a => a[^1].EndsWith(suffix, StringComparison.Ordinal));
+        // ⚡ 19차(기본) — 무음 합본 + 번인: BGM 오디오(본편 + 1.5초 · 끝 1.5초 페이드아웃)를 번인 · 아웃트로와 동시에 마스터 → 아웃트로 '이후' 무손실 먹스
         var r = await Make(new BrandOutro(null, "ANG", null)).StitchCutsAsync(cuts, output, null, null, new StitchBgm(bgmFile, 35), burnSubtitles: true, videoFilter: null);
         Assert.True(r.Ok, r.Message);
         Assert.True(r.BgmMixed, r.Message);
-        var outroIdx = calls.FindIndex(a => a[^1].EndsWith(FFmpegVideoStitchService.OutroTempSuffix, StringComparison.Ordinal));
-        var bgmIdx = calls.FindIndex(a => a[^1].EndsWith(FFmpegVideoStitchService.BgmTempSuffix, StringComparison.Ordinal));
+        var outroIdx = Idx(FFmpegVideoStitchService.OutroTempSuffix);
+        var audioArgs = calls[Idx(FFmpegVideoStitchService.BgmAudioTempSuffix)];
+        Assert.Equal("16.5", audioArgs[Array.IndexOf(audioArgs, "-t") + 1]);          // 15초 본편 + 1.5초 아웃트로
+        Assert.Contains("afade=t=out:st=15:d=1.5", audioArgs[Array.IndexOf(audioArgs, "-filter_complex") + 1], StringComparison.Ordinal);
+        var muxIdx = Idx(FFmpegVideoStitchService.BgmMuxTempSuffix);
+        Assert.True(outroIdx >= 0 && muxIdx > outroIdx, "BGM 먹스는 아웃트로 이후");
+        Assert.Equal("16.5", calls[muxIdx][Array.IndexOf(calls[muxIdx], "-t") + 1]);
+        Assert.Equal(-1, Idx(FFmpegVideoStitchService.BgmTempSuffix));
+        Assert.Contains("BGM 연장", r.Message, StringComparison.Ordinal);
+
+        calls.Clear();                                                                 // 18차 동작(병렬 끔) — 아웃트로 이후 직렬 믹스
+        r = await Make(new BrandOutro(null, "ANG", null), parallelOutroAudio: false).StitchCutsAsync(cuts, output, null, null, new StitchBgm(bgmFile, 35), burnSubtitles: true, videoFilter: null);
+        Assert.True(r.BgmMixed, r.Message);
+        outroIdx = Idx(FFmpegVideoStitchService.OutroTempSuffix);
+        var bgmIdx = Idx(FFmpegVideoStitchService.BgmTempSuffix);
         Assert.True(outroIdx >= 0 && bgmIdx > outroIdx, "BGM 은 아웃트로 이후");
         var bgmArgs = calls[bgmIdx];
-        Assert.Equal("16.5", bgmArgs[Array.IndexOf(bgmArgs, "-t") + 1]);              // 15초 본편 + 1.5초 아웃트로
+        Assert.Equal("16.5", bgmArgs[Array.IndexOf(bgmArgs, "-t") + 1]);
         Assert.Contains("afade=t=out:st=15:d=1.5", bgmArgs[Array.IndexOf(bgmArgs, "-filter_complex") + 1], StringComparison.Ordinal);
         Assert.Contains("BGM 연장", r.Message, StringComparison.Ordinal);
 

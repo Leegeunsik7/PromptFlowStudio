@@ -161,12 +161,18 @@ public sealed class PhotoStoryEighteenthPassTests : IDisposable
         Assert.False(BrandOutro.IsLogoFileValid(Bytes("idat17.png", bad)));
     }
 
-    /// <summary>PNG 외 형식은 종전대로 헤더 검사까지 — 본문 손상 JPEG 는 통과(타임아웃 경로가 막는다).</summary>
+    /// <summary>
+    /// 18차: PNG 외 형식은 헤더 검사까지라 본문 손상 JPEG 가 통과(타임아웃 경로)했다. 19차: JPEG 은 구조 검사(마커 길이 파일 밖)로 사전 차단 ·
+    /// WEBP 는 여전히 헤더 검사까지(VP8 본문은 디코딩 없이 판별 불가 → 타임아웃 경로).
+    /// </summary>
     [Fact]
-    public void NonPng_HeaderOnly_Unchanged()
+    public void NonPng_JpegStructureBlocked_WebpHeaderOnly()
     {
         byte[] jpeg = [0xFF, 0xD8, 0xFF, 0xE0, .. Enumerable.Repeat((byte)'A', 60), 0xFF, 0xD9];
-        Assert.True(BrandOutro.IsLogoFileValid(Bytes("body_bad.jpg", jpeg)));
+        Assert.True(BrandOutro.IsLogoHeaderValid(jpeg.AsSpan(0, BrandOutro.LogoHeadBytes), jpeg.AsSpan(jpeg.Length - BrandOutro.LogoTailBytes), jpeg.Length));
+        Assert.False(BrandOutro.IsLogoFileValid(Bytes("body_bad.jpg", jpeg)));
+        byte[] webp = [.. "RIFF"u8.ToArray(), 56, 0, 0, 0, .. "WEBPVP8 "u8.ToArray(), .. Enumerable.Repeat((byte)0xFF, 52)];
+        Assert.True(BrandOutro.IsLogoFileValid(Bytes("body_bad.webp", webp)));
     }
 
     // ───────────── 타임아웃 기본값 현실화 ─────────────

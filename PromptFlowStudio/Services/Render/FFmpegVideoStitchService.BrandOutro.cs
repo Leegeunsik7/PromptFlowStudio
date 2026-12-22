@@ -41,7 +41,8 @@ public sealed record BrandOutro(string? LogoPath, string? Company, string? Sloga
     public const int LogoTailBytes = 12;
 
     /// <summary>
-    /// 🧯 로고 이미지 검사 — 앞 33바이트 · 끝 12바이트 헤더 검사 후, PNG 는 18차 본문 검사(<see cref="IsPngBodyValid"/>)까지. 손상 로고는 ffmpeg <c>-loop 1</c> 입력이 끝나지 않아
+    /// 🧯 로고 이미지 검사 — 앞 33바이트 · 끝 12바이트 헤더 검사 후, PNG 는 18차 본문 검사(<see cref="IsPngBodyValid"/>)까지 · JPEG/BMP 는 19차 구조 검사
+    /// (<see cref="IsJpegStructureValid"/> · <see cref="IsBmpStructureValid"/>)까지 — 파일은 1회만 연다. 손상 로고는 ffmpeg <c>-loop 1</c> 입력이 끝나지 않아
     /// 아웃트로 합성이 멈추므로(17차 실측: 텍스트·시그니처만·잘림·IDAT 손상 PNG 전부 무한 대기) 합성 전에 차단한다. 읽기 실패 = 무효.
     /// </summary>
     public static bool IsLogoFileValid(string? path)
@@ -53,16 +54,30 @@ public sealed record BrandOutro(string? LogoPath, string? Company, string? Sloga
             var length = fs.Length;
             if (length < LogoHeadBytes || length > MaxLogoBytes) return false;
             Span<byte> head = stackalloc byte[LogoHeadBytes];
-            Span<byte> tail = stackalloc byte[LogoTailBytes];
             fs.ReadExactly(head);
+            if (head[0] == 0x89)
+            {
+                // ⚡ 19차 — PNG 는 본문 검사가 어차피 전체를 읽으므로 한 번만 순차로 읽는다(종전: 앞 · 끝 읽은 뒤 처음으로 되감아 전체 재읽기)
+                var all = new byte[length];     // 핫패스 아님 — 렌더 1회당 1번 · 상한 MaxLogoBytes
+                head.CopyTo(all);
+                fs.ReadExactly(all.AsSpan(LogoHeadBytes));
+                return IsLogoHeaderValid(head, all.AsSpan((int)(length - LogoTailBytes)), length) && IsPngBodyValid(all);
+            }
+            Span<byte> tail = stackalloc byte[LogoTailBytes];
+            var isJpeg = head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF;
+            if (isJpeg || (head[0] == (byte)'B' && head[1] == (byte)'M'))
+            {
+                // 🧯 19차 — JPEG·BMP 는 앞부분 창(≤ LogoScanWindowBytes) 1회 순차 읽기로 구조까지 검사(본문 쓰레기 → ffmpeg -loop 1 무한 대기 실측)
+                var win = new byte[(int)Math.Min(length, isJpeg ? LogoScanWindowBytes : BmpHeaderWindowBytes)];   // BMP 는 헤더(≤ 138B)만
+                head.CopyTo(win);
+                fs.ReadExactly(win.AsSpan(LogoHeadBytes));
+                if (win.Length == length) win.AsSpan(win.Length - LogoTailBytes).CopyTo(tail);
+                else { fs.Seek(length - LogoTailBytes, SeekOrigin.Begin); fs.ReadExactly(tail); }
+                return IsLogoHeaderValid(head, tail, length) && (isJpeg ? IsJpegStructureValid(win, length) : IsBmpStructureValid(win, length));
+            }
             fs.Seek(length - LogoTailBytes, SeekOrigin.Begin);
             fs.ReadExactly(tail);
-            if (!IsLogoHeaderValid(head, tail, length)) return false;
-            if (head[0] != 0x89) return true;   // PNG 외 형식은 헤더 검사까지(본문 손상은 타임아웃이 막는다)
-            var all = new byte[length];         // 핫패스 아님 — 렌더 1회당 1번 · 상한 MaxLogoBytes
-            fs.Seek(0, SeekOrigin.Begin);
-            fs.ReadExactly(all);
-            return IsPngBodyValid(all);
+            return IsLogoHeaderValid(head, tail, length);   // WEBP·GIF 는 헤더 검사까지(VP8/LZW 본문 손상은 디코딩 없이 판별 불가 — 타임아웃이 막는다)
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException)
         {
@@ -109,6 +124,78 @@ public sealed record BrandOutro(string? LogoPath, string? Company, string? Sloga
             return size > LogoHeadBytes && size <= length;
         }
         return false;
+    }
+
+    /// <summary>JPEG·BMP 구조 검사에 읽는 앞부분 창 상한(바이트) — 창 밖까지 가야 판정되는 파일은 종전대로 통과(오탐 0 우선).</summary>
+    public const int LogoScanWindowBytes = 256 * 1024;
+    /// <summary>BMP 구조 검사에 읽는 앞부분(바이트) — 파일 헤더 14 + 최대 DIB 헤더(BITMAPV5) 124.</summary>
+    public const int BmpHeaderWindowBytes = 14 + 124;
+
+    /// <summary>
+    /// 🧯 19차 — JPEG 구조 검사(순수 함수): SOI 뒤 마커 체인을 SOS 까지 따라가며 길이(≥ 2 · 파일 안) · SOF(C0~CF, C4·C8·CC 제외) 선행 · SOS 전 EOI/SOI 없음을 확인.
+    /// 마커 사이 군더더기는 ffmpeg 처럼 다음 FF 까지 건너뛴다. 창(<paramref name="window"/>)을 벗어나 판정할 수 없으면 true(종전 동작).
+    /// 실측: 본문이 쓰레기·FF·0 인 JPEG 은 ffmpeg <c>-loop 1</c> 이 끝나지 않음(20초+) → 전부 이 검사로 차단 · 뒷부분만 손상은 ffmpeg 가 디코드(통과 유지).
+    /// </summary>
+    public static bool IsJpegStructureValid(ReadOnlySpan<byte> window, long length)
+    {
+        if (window.Length < 4 || window[0] != 0xFF || window[1] != 0xD8) return false;
+        var p = 2;
+        var sof = false;
+        while (true)
+        {
+            while (p < window.Length && window[p] != 0xFF) p++;   // 군더더기
+            while (p < window.Length && window[p] == 0xFF) p++;   // 채움 바이트
+            if (p >= window.Length) return true;                  // 창 밖 = 판정 보류
+            var m = window[p++];
+            if (m == 0x00) continue;                              // FF00 — 마커 아님
+            if (m is 0xD8 or 0xD9) return false;                  // SOS 전 SOI/EOI = 영상 데이터 없음
+            if (m is (>= 0xD0 and <= 0xD7) or 0x01) continue;     // 길이 없는 단독 마커
+            if (p + 2 > window.Length) return true;
+            var len = (window[p] << 8) | window[p + 1];
+            if (len < 2 || p + (long)len > length) return false;
+            if (m == 0xDA) return sof;                            // SOS — SOF 가 먼저 와야 디코드 가능
+            if (m is >= 0xC0 and <= 0xCF and not (0xC4 or 0xC8 or 0xCC)) sof = true;
+            p += len;
+        }
+    }
+
+    /// <summary>
+    /// 🧯 19차 — BMP 구조 검사(순수 함수): DIB 헤더 크기(12·40·52·56·64·108·124) · 평면 1 · 0 &lt; 가로 · 세로 ≠ 0(≤ <see cref="MaxLogoDimension"/>) ·
+    /// 비트 수(1·4·8·16·24·32) · 압축(0·1·2·3·6) · 팔레트 수 ≤ 2^비트(≤ 8비트) · 화소 오프셋이 헤더 뒤·파일 안 · 비압축은 행 × 높이가 파일 안.
+    /// 실측: 본문이 쓰레기·FF 인 BMP(압축·팔레트 필드 손상)는 ffmpeg <c>-loop 1</c> 이 끝나지 않음 → 차단 · 0 본문(검은 화면)은 정상 디코드(통과).
+    /// </summary>
+    public static bool IsBmpStructureValid(ReadOnlySpan<byte> window, long length)
+    {
+        if (window.Length < 26 || window[0] != (byte)'B' || window[1] != (byte)'M') return false;
+        var off = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(window.Slice(10, 4));
+        var dib = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(window.Slice(14, 4));
+        if (dib is not (12 or 40 or 52 or 56 or 64 or 108 or 124) || window.Length < 14 + dib) return false;
+        long w, h;
+        int planes, bpp;
+        uint comp = 0, colors = 0;
+        if (dib == 12)
+        {
+            w = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(window.Slice(18, 2));
+            h = System.Buffers.Binary.BinaryPrimitives.ReadInt16LittleEndian(window.Slice(20, 2));
+            planes = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(window.Slice(22, 2));
+            bpp = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(window.Slice(24, 2));
+        }
+        else
+        {
+            w = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(window.Slice(18, 4));
+            h = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(window.Slice(22, 4));
+            planes = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(window.Slice(26, 2));
+            bpp = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(window.Slice(28, 2));
+            comp = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(window.Slice(30, 4));
+            colors = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(window.Slice(46, 4));
+        }
+        var absH = Math.Abs(h);
+        if (planes != 1 || w <= 0 || absH == 0 || w > MaxLogoDimension || absH > MaxLogoDimension) return false;
+        if (bpp is not (1 or 4 or 8 or 16 or 24 or 32) || comp is not (0 or 1 or 2 or 3 or 6)) return false;
+        if (bpp <= 8 && colors > (1u << bpp)) return false;
+        if (off < 14 + dib || off > length) return false;
+        var stride = (w * bpp + 31) / 32 * 4;
+        return comp is 1 or 2 || off + stride * absH <= length;   // RLE 는 압축 길이를 헤더로 알 수 없다
     }
 
     /// <summary>

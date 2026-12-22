@@ -853,9 +853,10 @@ public sealed partial class FFmpegVideoStitchService
         {
             bgmSkip = StitchBgm.Validate(bgm.Path);
             // ⚡ 무음 합본 + 자막 번인 예정 → BGM 오디오 마스터를 번인과 동시에(번인 뒤 무손실 먹스). 오디오 유무 불명 · 다른 트랙이 섞이면 종전 직렬.
-            if (bgmSkip is null && outro is null && ParallelAudioMastering && sfxPlan is null && clipBed is null && !muxed && burnSubtitles && !burned
+            // ⚡ 19차 — 아웃트로 ON 도 같은 조건이면 계획 길이(본편 + 1.5초)로 미리 만든다 → 아웃트로 뒤 실측 길이가 허용오차 안일 때만 먹스(아니면 종전 직렬).
+            if (bgmSkip is null && (outro is null || ParallelOutroAudio) && ParallelAudioMastering && sfxPlan is null && clipBed is null && !muxed && burnSubtitles && !burned
                 && SafeResolve() is { } pf && (await SafeProbeAsync(pf, r.OutputPath, ct).ConfigureAwait(false)) is { HasAudio: false })
-                bgmAudioTask = RenderBgmAudioAsync(r.OutputPath, bgm, TotalDurationOf(cuts), duck, ct);
+                bgmAudioTask = RenderBgmAudioAsync(r.OutputPath, bgm, TotalDurationOf(cuts) + (outro is null ? 0 : BrandOutro.DurationSec), duck, ct);
             if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
             if (bgmSkip is null && outro is null && bgmAudioTask is null)
             {
@@ -914,7 +915,7 @@ public sealed partial class FFmpegVideoStitchService
             if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
         }
         // ⚡ 번인과 동시에 만든 BGM 오디오 → 무손실 먹스. 실패하면 종전 직렬 믹스(덕킹 · 리미터 · 레거시 폴백 전부 포함)로 한 번 더.
-        if (bgmAudioTask is not null && r.OutputPath is not null)
+        if (bgmAudioTask is not null && outro is null && r.OutputPath is not null)
         {
             var (audio, mastered) = await bgmAudioTask.ConfigureAwait(false);
             if (ct.IsCancellationRequested) { if (audio is not null) TryDelete(audio); return r with { Ok = false, Message = "취소됨" }; }
@@ -940,6 +941,20 @@ public sealed partial class FFmpegVideoStitchService
                 // ⏱ 아웃트로 덧붙임 후 실측 길이(ffprobe)로 atrim·afade=t=out 을 실제 파일 끝(본편+1.5초)에 정렬 — 측정 실패/이상치는 계획 길이 유지.
                 if (appended) total = await MeasureFinalDurationAsync(r.OutputPath, total, ct).ConfigureAwait(false);
                 if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
+                // ⚡ 19차 — 번인·아웃트로와 동시에 만든 BGM 오디오(계획 = 본편 + 1.5초): 아웃트로가 붙고 실측 길이가 계획과 허용오차 안이면 무손실 먹스.
+                //    아웃트로 실패 · 길이 어긋남 · 오디오 실패 = 버리고 아래 종전 직렬 믹스(실측 길이 정렬 · 덕킹 · 리미터 · 폴백 전부)
+                if (bgmAudioTask is not null)
+                {
+                    var (audio, mastered) = await bgmAudioTask.ConfigureAwait(false);
+                    var planned = TotalDurationOf(cuts) + BrandOutro.DurationSec;
+                    if (audio is not null && appended && Math.Abs(total - planned) <= ParallelOutroAudioToleranceSec && !ct.IsCancellationRequested)
+                    {
+                        bgmMixed = await MuxBgmAudioAsync(r.OutputPath, audio, total, ct).ConfigureAwait(false);   // 성공 · 실패 모두 오디오 임시 파일 정리
+                        _lastBgmMastered = bgmMixed && mastered;
+                    }
+                    else if (audio is not null) TryDelete(audio);
+                    if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
+                }
                 var bedLate = clipMixed ? null : clipBed;
                 if (sfxPlan is not null) bgmMixed = sfxMixed = await MixMasterWithSfxAsync(r.OutputPath, bgm, sfxPlan, total, muxed, duck, ct, bedLate).ConfigureAwait(false);
                 if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
@@ -1446,6 +1461,15 @@ public sealed partial class FFmpegVideoStitchService
     /// 종전: 라우드니스 실측 → 믹스(영상 복사) → 번인이 직렬. 실패 시 종전 직렬 믹스로 폴백. false = 종전.
     /// </summary>
     public bool ParallelAudioMastering { get; init; } = true;
+
+    /// <summary>
+    /// ⚡ 19차 — 브랜드 아웃트로 ON 에서도 병렬 BGM 오디오 마스터(계획 길이 = 본편 + <see cref="BrandOutro.DurationSec"/>)를 쓴다(기본 ON · <see cref="ParallelAudioMastering"/> 도 켜져 있어야 함).
+    /// 아웃트로 덧붙임 뒤 실측 길이가 계획과 <see cref="ParallelOutroAudioToleranceSec"/> 넘게 다르거나 아웃트로가 실패하면 버리고 종전 직렬 믹스. false = 18차 동작.
+    /// </summary>
+    public bool ParallelOutroAudio { get; init; } = true;
+
+    /// <summary>병렬 BGM 오디오(아웃트로 포함) 먹스 허용오차(초) — 24fps 1프레임(0.042초) + AAC 프레임 여유. 넘으면 종전 직렬(실측 길이 정렬).</summary>
+    public const double ParallelOutroAudioToleranceSec = 0.05;
 
     /// <summary>병렬 BGM 오디오 단독 임시 산출물 접미사(세션 폴더).</summary>
     public const string BgmAudioTempSuffix = ".bgma.m4a";
