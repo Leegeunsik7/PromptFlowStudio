@@ -1804,6 +1804,7 @@ public sealed class PhotoStoryService
             {
                 stitcher.OutroCacheDir = cacheDir;   // ♻ 아웃트로 단독 클립(로고 · 문구 · 규격 · 인코더 키)
                 stitcher.BurnCacheDir = cacheDir;    // ♻ 번인 결과(본편 해시 + 자막 + 그레인/필터 + 인코더 키) — BGM · 로고만 바꾼 재렌더는 번인 생략
+                stitcher.BgmAudioCacheDir = cacheDir;   // ♻ 26차 — BGM 마스터 오디오(BGM 내용 + 길이 · 볼륨 · 덕킹 구간 키) — 로고 · 아웃트로 문구만 바꾼 재렌더는 2패스 실측 · 마스터 생략
                 // ♻ 휩 팬 묶음 · 모션 세그먼트도 (입력 컷 내용 키 + 인자)로 캐시 — 자막만 바꾼 재렌더에서 세그먼트 재인코딩 생략
                 var keyByClip = new Dictionary<string, string>(n, StringComparer.OrdinalIgnoreCase);
                 for (var i = 0; i < n; i++) if (contentKeys[i] is { } ck) keyByClip[Path.GetFullPath(clips[i])] = ck;
@@ -1838,6 +1839,7 @@ public sealed class PhotoStoryService
             if (state[5] > 0) tail += " · 🧠 깊이 맵 2.5D " + state[5].ToString(inv) + "컷";
             if (stitcher.SegmentCacheHits > 0) tail += " · ♻ 합본 세그먼트 " + stitcher.SegmentCacheHits.ToString(inv) + "개 재사용";
             if (stitcher.BurnCacheHits > 0) tail += " · ♻ 번인 캐시 재사용(재인코딩 생략)";
+            if (stitcher.BgmAudioCacheHits > 0) tail += " · ♻ BGM 마스터 재사용(재마스터 생략)";   // 복원본이 최종본에 먹스된 경우에만 센다(직렬 믹스로 떨어진 실행 = 0)
             if (stitcher.OutroLosslessJoins > 0) tail += stitcher.OutroCacheHits > 0 ? " · 아웃트로 무손실 결합(클립 캐시 재사용)" : " · 아웃트로 무손실 결합";
             if (atmosphere is { Reused: > 0 }) tail += " · 🌫 대기 레이어 캐시 재사용";
             var (ow, oh) = profile.OutputSize(project.Vertical);

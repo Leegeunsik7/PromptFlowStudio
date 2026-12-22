@@ -1043,11 +1043,14 @@ public sealed partial class FFmpegVideoStitchService
 
     /// <summary>
     /// 🏁 무손실 덧붙임 — ① 본편 결합 프로브 · 전제 확인 ② 단독 클립(♻ 캐시 적중이면 렌더 생략 · 무결성 검증) ③ 규격 비교 ④ concat <c>-c copy</c>
-    /// (+ <paramref name="audioPath"/> 가 있고 계획 길이가 허용오차 안이면 BGM 마스터 오디오 먹스까지 한 번에) ⑤ 결과 실측(프레임 = 본편 + 36 · PTS 균일 · 코덱 설정 동일) 후 합본 자리 교체.
-    /// 어느 단계든 실패 · 불일치 · 시간 초과 · 취소면 임시 산출물을 지우고 본편을 그대로 둔다. <paramref name="audioPath"/> 파일은 호출자가 정리한다.
+    /// (+ <paramref name="audioTask"/> 의 오디오가 있고 계획 길이가 허용오차 안이면 BGM 마스터 오디오 먹스까지 한 번에) ⑤ 결과 실측(프레임 = 본편 + 36 · PTS 균일 · 코덱 설정 동일) 후 합본 자리 교체.
+    /// 어느 단계든 실패 · 불일치 · 시간 초과 · 취소면 임시 산출물을 지우고 본편을 그대로 둔다. <paramref name="audioTask"/> 의 오디오 파일은 호출자가 정리한다
+    /// (준비 단계에서 실패하면 이 메서드는 오디오를 기다리지 않고 돌아간다 — 호출자가 끝까지 기다린다).
     /// </summary>
-    private async Task<OutroJoinResult> AppendBrandOutroLosslessAsync(string videoPath, BrandOutro outro, OutroEncode encode, string? audioPath, double audioPlannedSec, TimeSpan timeout, CancellationToken ct)
+    private async Task<OutroJoinResult> AppendBrandOutroLosslessAsync(string videoPath, BrandOutro outro, OutroEncode encode, Task<(string? AudioPath, bool Mastered)>? audioTask,
+                                                                      double audioPlannedSec, TimeSpan timeout, CancellationToken ct)
     {
+        var startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
         var ffmpeg = SafeResolve();
         var prober = EffectiveJoinProber;
         if (ffmpeg is null || prober is null) return new(BrandOutroOutcome.Failed, false);
@@ -1126,6 +1129,22 @@ public sealed partial class FFmpegVideoStitchService
             }
 
             var total = (main.Frames + OutroFrames) / (double)MotionFilterCompiler.StandardFps;
+            // ⚡ 26차 — 오디오는 클립 준비가 끝난 여기서 처음 기다린다(준비 단계가 오디오 마스터 꼬리와 겹친다). 오디오 대기 시간은 아웃트로 제한 시간에 넣지 않는다
+            //    (종전: 오디오를 다 기다린 뒤에 제한 시간이 시작) — 대기 동안 타이머를 멈췄다가 남은 시간으로 다시 건다.
+            string? audioPath = null;
+            if (audioTask is not null)
+            {
+                if (gt.IsCancellationRequested) return Canceled();
+                var spent = System.Diagnostics.Stopwatch.GetElapsedTime(startedAt);
+                if (timeout > TimeSpan.Zero) guard.CancelAfter(Timeout.InfiniteTimeSpan);
+                (audioPath, _) = await audioTask.ConfigureAwait(false);
+                if (ct.IsCancellationRequested) return Canceled();
+                if (timeout > TimeSpan.Zero)
+                {
+                    var remaining = timeout - spent;
+                    guard.CancelAfter(remaining > TimeSpan.FromMilliseconds(1) ? remaining : TimeSpan.FromMilliseconds(1));
+                }
+            }
             // 병렬 BGM 오디오(계획 = 본편 + 1.5초)는 무음 본편 + 허용오차 안일 때만 같은 실행에서 먹스 — 아니면 영상만 붙이고 호출자가 종전 직렬 믹스
             var muxAudio = audioPath is not null && !main.HasAudio && File.Exists(audioPath) && Math.Abs(total - audioPlannedSec) <= ParallelOutroAudioToleranceSec;
             File.WriteAllText(list, BuildConcatList([full, clip], [main.Frames / (double)MotionFilterCompiler.StandardFps, 0]), new UTF8Encoding(false));

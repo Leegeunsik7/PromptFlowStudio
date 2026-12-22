@@ -756,6 +756,7 @@ public sealed partial class FFmpegVideoStitchService
     private async Task<VideoStitchResult> StitchCutsInSessionAsync(IReadOnlyList<StitchCut> cuts, string outputPath, ITtsSynthesisService? tts, SubtitleGeneratorService? subtitles, StitchBgm? bgm, bool burnSubtitles, string? videoFilter,
                                                                    PromptFlowStudio.Services.AI.TransitionSfxClip? transitionSfx, CancellationToken ct)
     {
+        _bgmAudioRestored = false;
         _lastVideoEncode = null;   // 🏁 이번 합본의 마지막 본편 인코딩 설정(무손실 아웃트로 클립 기준) — 번인 · 그레인 · 마스터 필터 패스가 채운다
         // ⚡ 하이브리드 합본 — 모션/휩 팬 컷만 표준 규격으로 렌더, 표준 컷은 직통 복사. 미적용/실패(Result null)면 아래 종전 경로.
         var hybrid = await TryHybridStitchAsync(cuts, outputPath, ct).ConfigureAwait(false);
@@ -922,6 +923,7 @@ public sealed partial class FFmpegVideoStitchService
             if (ct.IsCancellationRequested) { if (audio is not null) TryDelete(audio); return r with { Ok = false, Message = "취소됨" }; }
             bgmMixed = audio is not null && await MuxBgmAudioAsync(r.OutputPath, audio, TotalDurationOf(cuts), ct).ConfigureAwait(false);
             _lastBgmMastered = bgmMixed && mastered;
+            NoteBgmAudioMuxed(bgmMixed);
             if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
             if (!bgmMixed) bgmMixed = await MixBgmAsync(r.OutputPath, bgm!, TotalDurationOf(cuts), muxed, duck, ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
@@ -938,19 +940,20 @@ public sealed partial class FFmpegVideoStitchService
             //    불일치 · 실패 = 본편 유지(아웃트로 누락). 조건 밖(주입 실행기 · 본편 인코딩 없음)은 종전 concat 재인코딩.
             if (LosslessOutro && _lastVideoEncode is { } lastEncode && EffectiveJoinProber is not null)
             {
+                // ⚡ 26차 — 병렬 BGM 오디오를 여기서 먼저 기다리지 않는다: 본편 결합 프로브 · 아웃트로 클립 준비(렌더/캐시 복원 · 규격 비교)는 오디오가 필요 없으므로
+                //    오디오 마스터 꼬리와 겹치고, 결합 직전에만 오디오를 기다린다(실측: 오디오가 번인보다 ≈0.6초 늦게 끝난다 → 그만큼 직렬 대기 제거).
+                var joinAudioTask = bgmAudioTask;
+                bgmAudioTask = null;   // 여기서 소비 — 아래 종전 먹스 분기는 건너뛴다
+                var join = await AppendBrandOutroLosslessAsync(r.OutputPath, outro, lastEncode, bgm is not null && bgmSkip is null ? joinAudioTask : null,
+                    TotalDurationOf(cuts) + BrandOutro.DurationSec, outroTimeout, ct).ConfigureAwait(false);
                 string? joinAudio = null;
                 var joinMastered = false;
-                if (bgmAudioTask is not null)
-                {
-                    (joinAudio, joinMastered) = await bgmAudioTask.ConfigureAwait(false);
-                    bgmAudioTask = null;   // 여기서 소비 — 아래 종전 먹스 분기는 건너뛴다
-                    if (ct.IsCancellationRequested) { if (joinAudio is not null) TryDelete(joinAudio); return r with { Ok = false, Message = "취소됨" }; }
-                }
-                var join = await AppendBrandOutroLosslessAsync(r.OutputPath, outro, lastEncode, bgm is not null && bgmSkip is null ? joinAudio : null,
-                    TotalDurationOf(cuts) + BrandOutro.DurationSec, outroTimeout, ct).ConfigureAwait(false);
+                // 결합에서 이미 기다렸거나(완료), 준비 단계 실패 · 취소로 아직 도는 중 — 끝까지 기다려 임시 파일을 정리한다(세션 폴더 삭제 전에 쓰기 종료)
+                if (joinAudioTask is not null) (joinAudio, joinMastered) = await joinAudioTask.ConfigureAwait(false);
                 if (joinAudio is not null) TryDelete(joinAudio);   // 먹스됐든 아니든 오디오 임시 파일 정리(안 됐으면 아래 종전 직렬 믹스)
+                if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
                 outroOutcome = join.Outcome;
-                if (join.AudioMuxed) { bgmMixed = true; _lastBgmMastered = joinMastered; }
+                if (join.AudioMuxed) { bgmMixed = true; _lastBgmMastered = joinMastered; NoteBgmAudioMuxed(true); }
             }
             else outroOutcome = await AppendBrandOutroAsync(r.OutputPath, outro, muxed || clipMixed, outroTimeout, ct).ConfigureAwait(false);
             appended = outroOutcome == BrandOutroOutcome.Appended;
@@ -971,6 +974,7 @@ public sealed partial class FFmpegVideoStitchService
                     {
                         bgmMixed = await MuxBgmAudioAsync(r.OutputPath, audio, total, ct).ConfigureAwait(false);   // 성공 · 실패 모두 오디오 임시 파일 정리
                         _lastBgmMastered = bgmMixed && mastered;
+                        NoteBgmAudioMuxed(bgmMixed);
                     }
                     else if (audio is not null) TryDelete(audio);
                     if (ct.IsCancellationRequested) return r with { Ok = false, Message = "취소됨" };
@@ -1528,6 +1532,51 @@ public sealed partial class FFmpegVideoStitchService
                 "-t", d.ToString("0.###", inv), "-movflags", "+faststart", outputPath];
     }
 
+    // ───────────── ♻ 26차 — BGM 마스터 오디오 캐시 ─────────────
+
+    /// <summary>
+    /// ♻ BGM 마스터 오디오 캐시 폴더(컷 캐시 폴더 공유 · 같은 상한) — null = 끔(기본). 병렬 BGM 오디오 단독 마스터(덕킹 · 리미터 · 2패스 −14 LUFS) 결과를
+    /// <c>(BGM 파일 내용 해시 + 마스터 인자(길이 · 볼륨 · 덕킹 구간 · 필터 그래프) + 라우드니스 방식 + ffmpeg 지문)</c> 키로 보관한다.
+    /// 자막 문구(덕킹 구간) · 컷 길이 · BGM 파일 · 볼륨이 바뀌면 키가 달라 정상 재마스터. 영상은 읽지 않는 오디오 단독 패스라 영상 변경과는 무관하다.
+    /// </summary>
+    public string? BgmAudioCacheDir { get; set; }
+
+    private int _bgmAudioCacheHits;
+    private volatile bool _bgmAudioRestored;
+
+    /// <summary>이번 인스턴스에서 캐시 복원본이 최종본에 실제로 먹스된 BGM 마스터 오디오 수(복원했지만 직렬 믹스로 떨어진 실행은 세지 않는다).</summary>
+    public int BgmAudioCacheHits => Volatile.Read(ref _bgmAudioCacheHits);
+
+    /// <summary>병렬 BGM 오디오 먹스 결과 기록 — 먹스된 오디오가 캐시 복원본이었으면 적중 1회.</summary>
+    private void NoteBgmAudioMuxed(bool muxed)
+    {
+        if (muxed && _bgmAudioRestored) Interlocked.Increment(ref _bgmAudioCacheHits);
+    }
+
+    /// <summary>이 마스터 인자가 2패스(실측 → 선형 정규화)로 돌 계획인지 — <see cref="WithMeasuredLoudnessAsync"/> 와 같은 조건(프리뷰 아님 · 실측기 있음 · 마스터 출력단 있음).</summary>
+    private bool LoudnessTwoPassPlanned(IReadOnlyList<string> mixArgs)
+        => !FastPreview && (LoudnessProber is not null || _defaultRunner) && BuildLoudnessMeasureArgs(mixArgs) is not null;
+
+    /// <summary>
+    /// BGM 마스터 오디오 캐시 키 — 실측 전 인자에서 BGM 경로 · 출력 경로를 고정 표지로 바꾸고 BGM 내용 해시 · ffmpeg 지문 · 라우드니스 방식(1패스/2패스)을 합친다.
+    /// 2패스 실측값은 같은 입력 · 같은 인자 · 같은 ffmpeg 의 결정적 함수라 키에 넣지 않는다. BGM 해시 · ffmpeg 지문이 없으면 null(캐시 안 함).
+    /// </summary>
+    public static string? ComputeBgmAudioKey(IReadOnlyList<string> preMeasureArgs, string bgmPath, string outputPath, string? bgmHash, string? ffmpegFingerprint, bool twoPass)
+    {
+        ArgumentNullException.ThrowIfNull(preMeasureArgs);
+        if (string.IsNullOrEmpty(bgmHash) || string.IsNullOrEmpty(ffmpegFingerprint)) return null;
+        var parts = new string[preMeasureArgs.Count + 3];
+        parts[0] = bgmHash;
+        parts[1] = ffmpegFingerprint;
+        parts[2] = twoPass ? "2pass" : "1pass";
+        for (var i = 0; i < preMeasureArgs.Count; i++)
+        {
+            var a = preMeasureArgs[i];
+            parts[i + 3] = string.Equals(a, bgmPath, StringComparison.Ordinal) ? "<bgm>" : string.Equals(a, outputPath, StringComparison.Ordinal) ? "<out>" : a;
+        }
+        return PhotoStoryCutCache.ComputeBlobKey(PhotoStoryCutCache.BgmAudioPrefix, PhotoStoryCutCache.BgmAudioKeySchema, parts);
+    }
+
     /// <summary>
     /// ⚡ 병렬 BGM 오디오 단독 마스터 — 실측(2패스) 포함 오디오 파일 생성. 실패 · 취소 = (null, false)(임시 파일 정리) → 호출자가 종전 직렬 믹스로 폴백.
     /// </summary>
@@ -1539,9 +1588,29 @@ public sealed partial class FFmpegVideoStitchService
         var ok = false;
         try
         {
-            var args = await WithMeasuredLoudnessAsync(ffmpeg, BuildBgmAudioOnlyArgs(Path.GetFullPath(bgm.Path), durationSec, bgm.VolumePct, duck, outp), ct).ConfigureAwait(false);
+            var bgmFull = Path.GetFullPath(bgm.Path);
+            var pre = BuildBgmAudioOnlyArgs(bgmFull, durationSec, bgm.VolumePct, duck, outp);
+            // ♻ 26차 — 마스터 오디오 캐시: 같은 BGM 내용 · 길이 · 볼륨 · 덕킹 구간 · 라우드니스 방식이면 실측(2패스) + 렌더를 통째로 생략
+            var cacheDir = BgmAudioCacheDir is { Length: > 0 } cd ? cd : null;
+            var twoPass = LoudnessTwoPassPlanned(pre);
+            string? key = null;
+            if (cacheDir is not null)
+            {
+                try { key = ComputeBgmAudioKey(pre, bgmFull, outp, PhotoStoryCutCache.FileSha256(bgmFull), PhotoStoryCutCache.SourceFingerprint(ffmpeg), twoPass); }
+                catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException) { Program.Log("Stitch.BgmAudioKey", ex); key = null; }
+            }
+            if (key is not null && !ct.IsCancellationRequested && PhotoStoryCutCache.TryRestoreVerified(cacheDir!, key, outp))
+            {
+                _bgmAudioRestored = true;   // 적중 수는 이 오디오가 실제로 먹스됐을 때만 센다(NoteBgmAudioMuxed)
+                ok = true;
+                return (outp, true);
+            }
+            var args = await WithMeasuredLoudnessAsync(ffmpeg, pre, ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested) return (null, false);
             ok = await _run(ffmpeg, args, ct).ConfigureAwait(false) && File.Exists(outp) && new FileInfo(outp).Length > 0;
+            // 보관은 계획한 방식 그대로 끝났을 때만 — 2패스 계획인데 실측이 실패해 1패스로 떨어진 결과를 2패스 키로 넣지 않는다
+            if (ok && key is not null && !ct.IsCancellationRequested && (!twoPass || !ReferenceEquals(args, pre)) && PhotoStoryCutCache.StoreVerified(cacheDir!, key, outp))
+                PhotoStoryCutCache.Trim(cacheDir!);
             return ok ? (outp, true) : (null, false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { return (null, false); }

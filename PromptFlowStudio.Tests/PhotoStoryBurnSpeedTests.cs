@@ -60,16 +60,16 @@ public sealed class PhotoStoryBurnSpeedTests : IDisposable
     // ───────────── ② NVENC 마스터 프리셋 ─────────────
 
     [Fact]
-    public void Nvenc_MasterPreset_IsP2_FastAndSlowMappingsUnchanged()
+    public void Nvenc_MasterPreset_IsP3_FastAndSlowMappingsUnchanged()
     {
-        Assert.Equal("p2", GpuEncodeRunner.MasterPreset);
-        Assert.Equal("p2", GpuEncodeRunner.MapPreset("veryfast"));
-        Assert.Equal("p2", GpuEncodeRunner.MapPreset("fast"));
+        Assert.Equal("p3", GpuEncodeRunner.MasterPreset);   // 26차 p2 → p3(시간 동일 · SSIM/PSNR 소폭 ↑ 실측)
+        Assert.Equal("p3", GpuEncodeRunner.MapPreset("veryfast"));
+        Assert.Equal("p3", GpuEncodeRunner.MapPreset("fast"));
         Assert.Equal("p1", GpuEncodeRunner.MapPreset("ultrafast"));
         Assert.Equal("p6", GpuEncodeRunner.MapPreset("slow"));
         var burn = FFmpegVideoStitchService.BuildSubtitleBurnArgs("v.mp4", "s.srt", null, "o.mp4");
         var gpu = GpuEncodeRunner.RewriteForNvenc(burn)!;
-        Assert.Equal("p2", gpu[Array.IndexOf(gpu, "-preset") + 1]);
+        Assert.Equal("p3", gpu[Array.IndexOf(gpu, "-preset") + 1]);
         Assert.Equal("18", gpu[Array.IndexOf(gpu, "-cq") + 1]);   // 🛡 CQ 18 — 납품본 화질 p4 이상(얇은 자막 띠 · 어두운 계조)
         Assert.DoesNotContain("-spatial-aq", gpu);                  // spatial AQ 는 얇은 자막 외곽선 띠 SSIM 을 깎는다(실측)
         Assert.DoesNotContain("-rc-lookahead", gpu);                // lookahead 는 번인 +1초 이상 — p2 속도 유지

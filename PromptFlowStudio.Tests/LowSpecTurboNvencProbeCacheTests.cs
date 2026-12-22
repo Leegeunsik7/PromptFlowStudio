@@ -55,7 +55,7 @@ public sealed class LowSpecTurboNvencProbeCacheTests : IDisposable
 
         Assert.NotNull(gpu);
         Assert.Equal("h264_nvenc", ValueAfter(gpu!, "-c:v"));
-        Assert.Equal("p2", ValueAfter(gpu!, "-preset"));   // 마스터링 기본 p2(속도·화질 균형 실측)
+        Assert.Equal("p3", ValueAfter(gpu!, "-preset"));   // 마스터링 기본 p3(26차 — p2 와 시간 동일 · 화질 소폭 ↑ 실측)
         Assert.Equal("18", ValueAfter(gpu!, "-cq"));        // 🛡 CQ 18 — p2 속도 유지 · 화질 p4 이상(실측)
         Assert.Equal("vbr", ValueAfter(gpu!, "-rc"));
         Assert.Equal("0", ValueAfter(gpu!, "-b:v"));

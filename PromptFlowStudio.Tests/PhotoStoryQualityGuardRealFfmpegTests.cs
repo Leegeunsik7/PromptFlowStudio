@@ -818,21 +818,40 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
         var profile = PhotoStoryRenderProfile.MasterFor(project);
 
         // 기준본(전 단계 무손실 · CPU) — 폴더에 1회 생성 · 양쪽 코드가 같은 파일과 비교
-        var reference = Path.Combine(outDir, "b19_ref.mp4");
+        // 26차 — 필터 체인이 다른 코드끼리 잴 때는 코드별 기준본(PFS_B19_REF=파일 이름 · 확장자 제외)을 따로 둔다(다른 체인의 기준본 = 필터 차이를 손실로 잰다)
+        var reference = Path.Combine(outDir, (Environment.GetEnvironmentVariable("PFS_B19_REF") is { Length: > 0 } refName ? refName : "b19_ref") + ".mp4");
         if (!File.Exists(reference))
         {
-            var rr = await RenderAsync(ff, project, reference, AppGpu(ff, enabled: false), profile with { Preset = "ultrafast", Crf = 0 }, intermediate: false, null, lossless: true, bgm: bgm);
+            // ⚠ 26차 실측 — 종전 기준본(intermediate: false)은 그레인이 컷마다 따로 걸려(컷별 난수열) 측정 대상(번인 패스에서 타임라인 전체에 1회)과 그레인 실현값이 다르다.
+            //    그 기준본 대비 SSIM/PSNR 은 그레인을 뭉갤수록 높아진다(무그레인 0.9735 > 무손실 번인 0.9604) → 같은 바이트끼리의 회귀 비교로만 유효하고 화질 우열 판정에는 쓸 수 없다.
+            //    PFS_B19_REFGRAIN=burn = 그레인을 측정 대상과 같은 자리(번인 패스)에 건 전 단계 무손실 기준본(파이프라인 손실만 잰다) — 기본은 19 · 24차 수치와 이어지는 종전 기준본.
+            var grainAtBurn = Environment.GetEnvironmentVariable("PFS_B19_REFGRAIN") == "burn";
+            var rr = await RenderAsync(ff, project, reference, AppGpu(ff, enabled: false), profile with { Preset = "ultrafast", Crf = 0 }, intermediate: grainAtBurn, null, lossless: true, bgm: bgm);
             Assert.True(rr.Result.Ok, rr.Result.Message);
         }
 
         var detector = new HardwareAccelDetector(() => ff);
         await detector.DetectAsync();   // 앱은 시작 때 미리 감지
+        var argDump = Environment.GetEnvironmentVariable("PFS_B19_ARGS") == "1" ? new StringBuilder() : null;
+        var keep = Environment.GetEnvironmentVariable("PFS_B19_KEEP") == "1";   // 산출물 · 캐시 폴더 · 번인 입력 보존(화질 · 크기 점검용)
         GpuEncodeRunner Traced(List<(string Stage, double S, double E, string Out)> tl, Stopwatch clock)
             => new(detector, async (exe, args, c) =>
             {
+                if (keep && args[^1].EndsWith(".sub.mp4", StringComparison.OrdinalIgnoreCase))   // 번인 입력(합본 결과 · 모션 자막 ASS) 보존 — 번인 인코딩 변형 재현용
+                    for (var i = 0; i + 1 < args.Count; i++)
+                    {
+                        if (args[i] == "-i") File.Copy(args[i + 1], Path.Combine(outDir, "b19_burnin_" + tag + ".mp4"), true);
+                        else if (args[i] == "-vf" && args[i + 1].IndexOf("filename='", StringComparison.Ordinal) is >= 0 and var at)
+                        {
+                            var ass = args[i + 1][(at + 10)..];
+                            ass = ass[..ass.IndexOf('\'')].Replace("\\:", ":", StringComparison.Ordinal);
+                            if (File.Exists(ass)) File.Copy(ass, Path.Combine(outDir, "b19_burnin_" + tag + ".ass"), true);
+                        }
+                    }
                 var s = clock.Elapsed.TotalSeconds;
                 var run = await RunAsync(exe, args);
                 lock (tl) tl.Add((Stage19(args[^1]), s, clock.Elapsed.TotalSeconds, Path.GetFileName(args[^1]) + (args.Contains("h264_nvenc") ? " [nvenc]" : "")));
+                if (argDump is not null) lock (argDump) argDump.Append(string.Join("\n", args)).Append("\n----\n");   // 재현용 실제 실행 인자(1줄 1인자)
                 if (run.Code != 0) _output.WriteLine("FFMPEG FAIL " + Path.GetFileName(args[^1]) + ": " + run.Err);
                 return run.Code == 0;
             }, true, async (f, vp, c) =>
@@ -876,24 +895,29 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
                 var (distinct, uniform) = await PtsIntegrityAsync(ff, output);
                 var ssim = await SsimAsync(ff, output, reference);
                 var psnr = await PsnrAsync(ff, output, reference);
+                var (rRate, avgRate) = await FrameRatesAsync(ff, output);
+                var (lufs, truePeak) = await LoudnessAsync(ff, output);
                 results.Append(tag).Append(' ').Append(kind).Append(" r=").Append(r.ToString(Inv)).Append(" total=").Append(sec.ToString("0.000", Inv))
                        .Append(" cutWall=").Append(cutS == double.MaxValue ? "0" : (cutE - cutS).ToString("0.000", Inv));
                 foreach (var (k, v) in sums) results.Append(' ').Append(k).Append('=').Append(v.ToString("0.000", Inv));
                 results.Append(" frames=").Append(frames.ToString(Inv)).Append(" pts=").Append(distinct.ToString(Inv)).Append(uniform ? "/uniform" : "/GAP")
                        .Append(" ssim=").Append(ssim.ToString("0.0000", Inv)).Append(" psnr=").Append(psnr.ToString("0.00", Inv))
-                       .Append(" reused=").Append(ReusedCuts(res).ToString(Inv)).Append('\n');
+                       .Append(" reused=").Append(ReusedCuts(res).ToString(Inv))
+                       .Append(" rfr=").Append(rRate).Append(" afr=").Append(avgRate)
+                       .Append(" lufs=").Append(lufs.ToString("0.00", Inv)).Append(" tp=").Append(truePeak.ToString("0.00", Inv)).Append('\n');
                 timeline.Append("== ").Append(tag).Append(' ').Append(kind).Append(" r=").Append(r.ToString(Inv)).Append(" total=").Append(sec.ToString("0.00", Inv)).Append('\n');
                 foreach (var x in tl)
                     timeline.Append("   ").Append(x.Stage).Append(' ').Append(x.S.ToString("0.00", Inv)).Append('~').Append(x.E.ToString("0.00", Inv))
                             .Append(" (").Append((x.E - x.S).ToString("0.00", Inv)).Append("s) ").Append(x.Out).Append('\n');
                 timeline.Append("   msg=").Append(res.Message.Replace('\n', ' ')).Append('\n');
-                File.Delete(output);
+                if (!keep) File.Delete(output);
             }
-            Directory.Delete(cacheDir, recursive: true);
+            if (!keep) Directory.Delete(cacheDir, recursive: true);
         }
         _output.WriteLine(results.ToString());
         File.AppendAllText(Path.Combine(outDir, "b19_results.txt"), results.ToString());
         File.AppendAllText(Path.Combine(outDir, "b19_timeline_" + tag + ".txt"), timeline.ToString());
+        if (argDump is not null) File.WriteAllText(Path.Combine(outDir, "b19_args_" + tag + ".txt"), argDump.ToString());
     }
 
     /// <summary>
@@ -939,6 +963,32 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
 
     private static Task<double?> ProbeViaCache(string f, string v, CancellationToken c)
         => (Task<double?>)typeof(GpuEncodeRunner).GetMethod("ProbeDurationAsync", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, new object[] { f, v, c })!;
+
+    /// <summary>첫 영상 스트림의 (<c>r_frame_rate</c>, <c>avg_frame_rate</c>) — 실패는 ("?", "?").</summary>
+    private static async Task<(string R, string Avg)> FrameRatesAsync(string ff, string path)
+    {
+        var r = await RunAsync(Ffprobe(ff), ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate,avg_frame_rate", "-of", "csv=p=0", path]);
+        var parts = r.Out.Trim().Split('\n')[0].Trim().TrimEnd(',').Split(',');
+        return r.Code == 0 && parts.Length >= 2 ? (parts[0].Trim(), parts[1].Trim()) : ("?", "?");
+    }
+
+    /// <summary>EBU R128 실측(<c>ebur128=peak=true</c> 요약) — (통합 라우드니스 LUFS, 트루 피크 dBTP). 오디오 없음 · 실패는 NaN.</summary>
+    private static async Task<(double Lufs, double TruePeak)> LoudnessAsync(string ff, string path)
+    {
+        var r = await RunAsync(ff, ["-hide_banner", "-nostats", "-i", path, "-vn", "-af", "ebur128=peak=true", "-f", "null", "-"]);
+        var at = r.Err.LastIndexOf("Summary:", StringComparison.Ordinal);
+        if (r.Code != 0 || at < 0) return (double.NaN, double.NaN);
+        var summary = r.Err[at..];
+        static double After(string text, string label)
+        {
+            var i = text.IndexOf(label, StringComparison.Ordinal);
+            if (i < 0) return double.NaN;
+            var s = text[(i + label.Length)..].TrimStart();
+            var end = s.IndexOf(' ');
+            return double.TryParse(end < 0 ? s : s[..end], NumberStyles.Float, Inv, out var v) ? v : double.NaN;
+        }
+        return (After(summary, "I:"), After(summary, "Peak:"));
+    }
 
     /// <summary>전체 평균 PSNR(dB) — 실패는 NaN.</summary>
     private static async Task<double> PsnrAsync(string ff, string distorted, string reference)

@@ -330,7 +330,9 @@ public static class PhotoStoryCutCache
     public const string OutroPrefix = "outro_", OutroKeySchema = "pfs-outro-v1";
     /// <summary>📝 24차 — 번인 결과(마스터 필터 · 그레인 · 자막이 입혀진 본편) 캐시 키 접두 · 스키마.</summary>
     public const string BurnPrefix = "burn_", BurnKeySchema = "pfs-burn-v1";
-    /// <summary>무결성 사이드카 접미사 — <c>sha256:{64자}|{크기}</c>. 검증 복원(<see cref="TryRestoreVerified"/>)이 항목 손상을 가려낸다.</summary>
+    /// <summary>🎚 26차 — BGM 마스터 오디오(덕킹 · 리미터 · −14 LUFS · AAC) 캐시 키 접두 · 스키마. 항목 파일 접미사는 다른 블롭과 같다(내용은 M4A — ffmpeg 는 내용으로 판별).</summary>
+    public const string BgmAudioPrefix = "bgma_", BgmAudioKeySchema = "pfs-bgma-v1";
+    /// <summary>무결성 사이드카 접미사 —<c>sha256:{64자}|{크기}</c>. 검증 복원(<see cref="TryRestoreVerified"/>)이 항목 손상을 가려낸다.</summary>
     public const string IntegrityExtension = ".sum";
 
     /// <summary>접두 + SHA-256(스키마 + 조각들) 키 — 조각은 구분자(US)로 이어 붙인다. 접두가 달라 컷 · 세그먼트 키와 겹치지 않는다.</summary>
