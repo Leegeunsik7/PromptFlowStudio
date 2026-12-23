@@ -33,10 +33,19 @@ public sealed partial class FFmpegVideoStitchService
     /// <summary>📺 EBU R128 라우드니스 정규화 — 통합 −14 LUFS · 트루 피크 −1.0 dBTP · 라우드니스 범위 11 LU(스트리밍 플랫폼 공통 목표).</summary>
     public const string LoudnessNormalizeFilter = "loudnorm=I=-14:TP=-1.0:LRA=11";
     /// <summary>
-    /// 오디오 최종 출력단 — 리미터(피크 안전망) → <see cref="LoudnessNormalizeFilter"/> → 44.1kHz 복원.
+    /// 📺 30차 — 출력단 트루 피크 안전 리미터(천장 0.75 ≈ −2.5 dBFS · 어택 1ms · 메이크업 게인 없음). 납품 상한은 −1.0 dBTP
+    /// (<see cref="PhotoStoryDeliveryGate.MaxTruePeakDb"/>)인데 <c>loudnorm TP=-1.0</c> 뒤의 44.1kHz 복원 · AAC 192k 인코딩 오버슈트로 완성 파일이 상한을 넘었다
+    /// (실측: 킥 드럼형 BGM −0.3 ~ 0.0 dBTP → 이 리미터 뒤 −1.3 dBTP). <c>loudnorm</c> 목표 자체를 낮추면 2패스 선형 정규화가 동적 모드로 떨어져
+    /// 덕킹(−8dB)이 줄어들므로(실측 8 → 5dB) 목표는 그대로 두고 뒤에서 피크만 누른다. 잡음 버스트 같은 극단 소스는 그래도 넘을 수 있다 → 납품 게이트가 실측으로 잡는다.
+    /// </summary>
+    public const string MasterTruePeakGuardFilter = "alimiter=limit=0.75:attack=1:release=50:level=0";
+    /// <summary>출력단 꼬리 — 44.1kHz 복원 → <see cref="MasterTruePeakGuardFilter"/>.</summary>
+    private const string MasterOutputTail = ",aresample=44100," + MasterTruePeakGuardFilter;
+    /// <summary>
+    /// 오디오 최종 출력단 — 리미터(피크 안전망) → <see cref="LoudnessNormalizeFilter"/> → 44.1kHz 복원 → <see cref="MasterTruePeakGuardFilter"/>.
     /// <c>loudnorm</c> 은 트루 피크 측정을 위해 내부에서 192kHz 로 올리므로 뒤에서 표준 샘플레이트로 되돌린다(AAC 192kHz 출력 방지).
     /// </summary>
-    public const string MasterOutputChain = MasterLimiterFilter + "," + LoudnessNormalizeFilter + ",aresample=44100";
+    public const string MasterOutputChain = MasterLimiterFilter + "," + LoudnessNormalizeFilter + MasterOutputTail;
 
     /// <summary><c>loudnorm</c> 1차 측정값(입력 통합 라우드니스 · 트루 피크 · 라우드니스 범위 · 게이트 임계 · 목표 오프셋).</summary>
     public sealed record LoudnessMeasurement(double InputI, double InputTp, double InputLra, double InputThresh, double TargetOffset);
@@ -274,7 +283,7 @@ public sealed partial class FFmpegVideoStitchService
         for (var i = 0; i < args.Length - 1; i++)
         {
             if (args[i] != "-filter_complex" || !args[i + 1].EndsWith(MasterTail, StringComparison.Ordinal)) continue;
-            args[i + 1] = args[i + 1][..^MasterTail.Length] + MasterLimiterFilter + "," + BuildLinearLoudnessFilter(m) + ",aresample=44100[aout]";
+            args[i + 1] = args[i + 1][..^MasterTail.Length] + MasterLimiterFilter + "," + BuildLinearLoudnessFilter(m) + MasterOutputTail + "[aout]";
             break;
         }
         return args;

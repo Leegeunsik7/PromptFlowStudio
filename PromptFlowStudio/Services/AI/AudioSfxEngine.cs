@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using PromptFlowStudio.Services.Engines;
 using PromptFlowStudio.Services.Media;
+using PromptFlowStudio.Services.SmartPublishing;   // ProceduralViralSoundFxSynthesizer(내장 합성 전환 효과음)
 
 namespace PromptFlowStudio.Services.AI;
 
@@ -246,6 +247,74 @@ public static class AudioSfxEngine
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex) { Program.Log("AudioSfxEngine.ResolveTransitionSfx", ex); return null; }
+    }
+
+    /// <summary>내장 합성 전환 효과음 파일명(효과음 캐시 폴더) — 합성 파라미터가 바뀌면 접미 버전을 올린다.</summary>
+    public const string BuiltInTransitionSfxFile = "builtin_whoosh_v1.wav";
+
+    /// <summary>
+    /// 🔊 30차 — 전환 효과음 확보 + 내장 폴백: <see cref="ResolveTransitionSfxAsync"/>(Openverse 캐시 → 로컬 Sfx)가 null 이면 내장 합성 휘쉬(<see cref="EnsureBuiltInTransitionSfx"/>)를 쓴다.
+    /// 종전: 첫 실행(Openverse 검색 캐시 없음 · 검색 예산 1초 초과 → 백그라운드 워밍) + 로컬 Sfx 폴더 비어 있음 = null → 첫 본 렌더에만 효과음이 빠지고
+    /// 워밍이 끝난 두 번째 렌더부터 들어갔다. 내장 합성은 네트워크 · 외부 파일이 필요 없어 첫 렌더에도 반드시 실린다(합성 실패 = null → 납품 게이트가 누락으로 보고).
+    /// </summary>
+    public static async Task<TransitionSfxClip?> ResolveTransitionSfxOrBuiltInAsync(OpenverseSfxProvider? openverse, string? openverseCacheDir = null, Func<string?>? localFallback = null, CancellationToken ct = default)
+    {
+        var clip = await ResolveTransitionSfxAsync(openverse, openverseCacheDir, localFallback, ct).ConfigureAwait(false);
+        if (clip is not null) return clip;
+        ct.ThrowIfCancellationRequested();
+        return EnsureBuiltInTransitionSfx(openverseCacheDir) is { } path ? new TransitionSfxClip(path, null, "내장 합성 효과음") : null;
+    }
+
+    /// <summary>
+    /// 내장 합성 휘쉬(<see cref="ProceduralViralSoundFxSynthesizer"/> · 결정적 · 48kHz 모노 16-bit WAV 0.42초)를 <paramref name="cacheDir"/> 에 준비하고 경로를 돌려준다.
+    /// 이미 같은 크기로 있으면 그대로 쓰고, 없거나 크기가 다르면(잘린 파일) 임시 파일에 쓴 뒤 교체한다. IO 실패는 null(예외 격리).
+    /// </summary>
+    public static string? EnsureBuiltInTransitionSfx(string? cacheDir = null)
+    {
+        try
+        {
+            var dir = string.IsNullOrWhiteSpace(cacheDir) ? DefaultOpenverseCacheDir() : cacheDir;
+            var path = Path.Combine(dir, BuiltInTransitionSfxFile);
+            var n = ProceduralViralSoundFxSynthesizer.LengthSamples[(int)ViralSfxKind.Whoosh];
+            const int Header = 44;
+            var bytes = Header + n * 2;
+            if (File.Exists(path) && new FileInfo(path).Length == bytes) return path;
+            var pcm = new float[n];
+            ProceduralViralSoundFxSynthesizer.Render(ViralSfxKind.Whoosh, pcm, 0xF00Du);
+            var wav = new byte[bytes];
+            var w = wav.AsSpan();
+            "RIFF"u8.CopyTo(w);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(w[4..], bytes - 8);
+            "WAVEfmt "u8.CopyTo(w[8..]);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(w[16..], 16);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(w[20..], 1);                                   // PCM
+            System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(w[22..], 1);                                   // 모노
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(w[24..], ProceduralViralSoundFxSynthesizer.Fs);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(w[28..], ProceduralViralSoundFxSynthesizer.Fs * 2);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(w[32..], 2);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(w[34..], 16);
+            "data"u8.CopyTo(w[36..]);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(w[40..], n * 2);
+            for (var i = 0; i < n; i++)
+                System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(w[(Header + i * 2)..], (short)Math.Round(Math.Clamp(pcm[i], -1f, 1f) * 0.7f * short.MaxValue));
+            Directory.CreateDirectory(dir);
+            var tmp = path + "." + Guid.NewGuid().ToString("N") + ".part";
+            try
+            {
+                File.WriteAllBytes(tmp, wav);
+                File.Move(tmp, path, overwrite: true);
+            }
+            finally
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
+            return path;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            Program.Log("AudioSfxEngine.BuiltInTransitionSfx", ex);
+            return null;
+        }
     }
 
     /// <summary>SFX 키 → Openverse 검색어(영문). 기본 키는 앰비언스로 검색.</summary>

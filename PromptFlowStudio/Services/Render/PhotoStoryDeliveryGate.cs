@@ -29,6 +29,8 @@ public enum PhotoStoryDeliveryIssue
     Unreadable = 256,
     /// <summary>🏁 29차 — 아웃트로 로고를 지정했는데 파일이 없거나 손상돼 로고 없이(또는 아웃트로 없이) 완성됨.</summary>
     OutroLogoMissing = 512,
+    /// <summary>📺 30차 — 완성 파일의 실측 트루 피크(<c>ebur128</c>)가 <see cref="PhotoStoryDeliveryGate.MaxTruePeakDb"/>(−1.0 dBTP)를 넘음.</summary>
+    TruePeakExceeded = 1024,
 }
 
 /// <summary>사용자가 요청한 납품 구성 — 이 요소들이 전부 완성본에 실려야 '납품 가능'.</summary>
@@ -50,6 +52,8 @@ public sealed record PhotoStoryDeliveryProbe(int Width, int Height, bool HasAudi
     public int Frames { get; init; }
     /// <summary>🎞 정렬한 PTS 간격이 전부 같은지(CFR 균일) — <see cref="Frames"/> 가 0 이면 의미 없음.</summary>
     public bool PtsUniform { get; init; }
+    /// <summary>📺 30차 — 완성 파일 오디오의 실측 트루 피크(dBTP · <c>ebur128=peak=true</c>). null = 실측 안 함(오디오 없음 · 측정 실패 → 판정 생략).</summary>
+    public double? TruePeakDb { get; init; }
 }
 
 /// <summary>
@@ -76,6 +80,9 @@ public sealed record PhotoStoryDeliveryReport(bool Probed, PhotoStoryDeliveryIss
 
     /// <summary>🧠 상태 칩 등급 — <c>ok</c>(깊이 맵이 실리고 대체 없음) · <c>info</c>(타원 대체 있음 · 깊이 맵 없음) · <c>off</c>(2.5D 꺼짐) · 빈 문자열(미판정).</summary>
     public string DepthStateLevel { get; init; } = "";
+
+    /// <summary>📺 30차 — 판정에 쓴 실측 트루 피크(dBTP) — 실측하지 않았으면 null.</summary>
+    public double? TruePeakDb { get; init; }
 }
 
 /// <summary>
@@ -90,6 +97,8 @@ public static class PhotoStoryDeliveryGate
     public const double DurationToleranceSec = 0.75;
     /// <summary>길이 허용 오차(비율) — 긴 영상은 절대 오차 대신 이 비율까지 허용.</summary>
     public const double DurationToleranceRatio = 0.03;
+    /// <summary>📺 30차 — 납품 트루 피크 상한(dBTP). 완성 파일 실측이 이 값을 넘으면 '납품 가능' 이 아니라 '확인 필요'.</summary>
+    public const double MaxTruePeakDb = -1.0;
 
     /// <summary>
     /// 요청 구성 산출 — BGM 선택 여부 · 자막 문구 유무 · 아웃트로(켜져 있고 문구/로고가 실제로 있음) · 전환 효과음(켜져 있고 전환 포인트가 있음) ·
@@ -171,13 +180,19 @@ public static class PhotoStoryDeliveryGate
                 if (expected.Width > 0 && expected.Height > 0 && (probe.Width != expected.Width || probe.Height != expected.Height)) issues |= PhotoStoryDeliveryIssue.ResolutionMismatch;
                 var want = expected.DurationSec + (stitch.OutroAppended ? BrandOutro.DurationSec : 0);
                 if (want > 0 && Math.Abs(probe.DurationSec - want) > Math.Max(DurationToleranceSec, want * DurationToleranceRatio)) issues |= PhotoStoryDeliveryIssue.DurationDrift;
+                // 📺 30차 — 마스터 체인은 −1.0 dBTP 아래를 목표로 하지만 AAC 인코딩 · 폴백 믹스(리미터 없음)에서 넘을 수 있다 → 완성 파일 실측으로 판정
+                if (probe.HasAudio && probe.TruePeakDb is { } tp && double.IsFinite(tp) && tp > MaxTruePeakDb) issues |= PhotoStoryDeliveryIssue.TruePeakExceeded;
             }
         }
-        return new PhotoStoryDeliveryReport(probeAttempted, issues, Describe(issues, probeAttempted));
+        var truePeak = probeAttempted && probe is { HasAudio: true, TruePeakDb: { } measured } && double.IsFinite(measured) ? measured : (double?)null;
+        return new PhotoStoryDeliveryReport(probeAttempted, issues, Describe(issues, probeAttempted, truePeak)) { TruePeakDb = truePeak };
     }
 
     /// <summary>결함 → 사용자 문구. 결함이 없으면 통과 문구.</summary>
-    public static string Describe(PhotoStoryDeliveryIssue issues, bool probed)
+    public static string Describe(PhotoStoryDeliveryIssue issues, bool probed) => Describe(issues, probed, truePeakDb: null);
+
+    /// <summary>결함 → 사용자 문구 — <paramref name="truePeakDb"/> 가 있으면 트루 피크 초과 문구에 실측값을 싣는다(<c>트루 피크 −0.3 dBTP(상한 −1.0 초과)</c>).</summary>
+    public static string Describe(PhotoStoryDeliveryIssue issues, bool probed, double? truePeakDb)
     {
         if (issues == PhotoStoryDeliveryIssue.None) return probed ? "✅ 납품 검수 통과(요청 구성 · 완성 파일 실측 일치)" : "✅ 납품 검수 통과(요청 구성 전부 적용)";
         var sb = new StringBuilder(96);
@@ -197,7 +212,30 @@ public static class PhotoStoryDeliveryGate
         Add(PhotoStoryDeliveryIssue.AudioStreamMissing, "오디오 트랙 없음");
         Add(PhotoStoryDeliveryIssue.DurationDrift, "영상 길이가 구성과 다름");
         Add(PhotoStoryDeliveryIssue.ResolutionMismatch, "해상도가 요청과 다름");
+        Add(PhotoStoryDeliveryIssue.TruePeakExceeded, truePeakDb is { } tp && double.IsFinite(tp)
+            ? "트루 피크 " + tp.ToString("0.0", CultureInfo.InvariantCulture) + " dBTP(상한 −1.0 초과)"
+            : "트루 피크 상한 −1.0 dBTP 초과");
         return "⚠ 납품 전 확인 필요 — " + sb.ToString();
+    }
+
+    /// <summary>
+    /// 📺 30차 — <c>ebur128=peak=true</c> 요약(stderr)에서 트루 피크(dBFS = dBTP)를 읽는다: 마지막 <c>Summary:</c> 뒤 <c>True peak:</c> 의 <c>Peak:</c> 값.
+    /// 요약 없음 · 무음(<c>-inf</c>) · 형식 위반은 null.
+    /// </summary>
+    public static double? ParseEbur128TruePeak(string? stderr)
+    {
+        if (string.IsNullOrEmpty(stderr)) return null;
+        var at = stderr.LastIndexOf("Summary:", StringComparison.Ordinal);
+        if (at < 0) return null;
+        at = stderr.IndexOf("True peak:", at, StringComparison.Ordinal);
+        if (at < 0) return null;
+        const string label = "Peak:";
+        at = stderr.IndexOf(label, at + "True peak:".Length, StringComparison.Ordinal);
+        if (at < 0) return null;
+        var s = stderr.AsSpan(at + label.Length).TrimStart();
+        var end = s.IndexOfAny(' ', '\r', '\n');
+        if (end >= 0) s = s[..end];
+        return double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var v) && double.IsFinite(v) ? v : null;
     }
 
     /// <summary>
@@ -297,13 +335,31 @@ public static class PhotoStoryDeliveryGate
     {
         // ⚡ 29차 — 규격 프로브와 패킷 PTS 프로브는 서로 독립(둘 다 헤더 읽기) → 겹쳐 실행(종전 직렬: 프로세스 기동 2회분 대기 · CPU 부하 구간에서 더 길다)
         var ptsTask = ProbePacketPtsAsync(ffmpeg, videoPath, ct);   // 예외 없음(실패 · 시간 초과 · 취소 = 0)
+        var peakTask = ProbeTruePeakAsync(ffmpeg, videoPath, ct);   // 📺 30차 — 예외 없음(오디오 없음 · 실패 · 시간 초과 · 취소 = null)
         MediaSpec? spec;
         try { spec = await new MediaProbeService(() => ffmpeg).ProbeAsync(videoPath, ct).ConfigureAwait(false); }
-        finally { await ptsTask.ConfigureAwait(false); }   // 규격 프로브가 던져도 PTS 프로브를 끝까지 회수(떠도는 태스크 없음)
+        finally { await Task.WhenAll(ptsTask, peakTask).ConfigureAwait(false); }   // 규격 프로브가 던져도 나머지 프로브를 끝까지 회수(떠도는 태스크 없음)
         ct.ThrowIfCancellationRequested();   // 종전 의미 유지 — 취소는 호출자에게 전파
         if (spec is null) return null;
-        var probe = new PhotoStoryDeliveryProbe(spec.Width, spec.Height, spec.HasAudio, spec.DurationSec);
+        var probe = new PhotoStoryDeliveryProbe(spec.Width, spec.Height, spec.HasAudio, spec.DurationSec) { TruePeakDb = spec.HasAudio ? peakTask.Result : null };
         return ptsTask.Result is { Distinct: > 0 } pts ? probe with { Frames = pts.Distinct, PtsUniform = pts.Uniform } : probe;
+    }
+
+    /// <summary>
+    /// 📺 30차 — 완성 파일 트루 피크 실측(ffmpeg <c>ebur128=peak=true</c> · 오디오만 디코딩 · 30초 제한). 오디오 없음 · 실패 · 시간 초과 · 취소는 null. 예외를 던지지 않는다.
+    /// </summary>
+    private static async Task<double?> ProbeTruePeakAsync(string ffmpeg, string videoPath, CancellationToken ct)
+    {
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(30));
+            var r = await SystemProcessRunner.Shared.RunAsync(ffmpeg,
+                ["-hide_banner", "-nostats", "-i", videoPath, "-vn", "-map", "0:a:0", "-af", "ebur128=peak=true:framelog=verbose", "-f", "null", "-"], ct: cts.Token).ConfigureAwait(false);
+            return r.Ok ? ParseEbur128TruePeak(r.StdErr) : null;
+        }
+        catch (OperationCanceledException) { return null; }   // 시간 초과 = 판정 생략 · 호출자 취소는 호출부가 다시 던진다
+        catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("PhotoStory.TruePeakProbe", ex); return null; }
     }
 
     /// <summary>🎞 패킷 PTS 실측(ffprobe · 디코딩 없음 · 20초 제한) — 실패 · 시간 초과 · 취소는 (0, false). 예외를 던지지 않는다.</summary>

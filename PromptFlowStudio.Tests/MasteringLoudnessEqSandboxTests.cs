@@ -57,7 +57,8 @@ public sealed class MasteringLoudnessEqSandboxTests : IDisposable
         Assert.Equal("cas=strength=0.35", FFmpegVideoStitchService.AdaptiveSharpenFilter);
         Assert.Equal("gradfun=strength=1.2:radius=8,cas=strength=0.35", FFmpegVideoStitchService.AdaptiveQualityChain);
         // 리미터(피크 안전망) → loudnorm → 표준 샘플레이트 복원(loudnorm 내부 192kHz 가 AAC 출력으로 새지 않게)
-        Assert.Equal(FFmpegVideoStitchService.MasterLimiterFilter + ",loudnorm=I=-14:TP=-1.0:LRA=11,aresample=44100", FFmpegVideoStitchService.MasterOutputChain);
+        // 📺 30차 — 끝에 트루 피크 안전 리미터(AAC 오버슈트 마진 · loudnorm 목표는 그대로 → 2패스 선형 판정 불변)
+        Assert.Equal(FFmpegVideoStitchService.MasterLimiterFilter + ",loudnorm=I=-14:TP=-1.0:LRA=11,aresample=44100," + FFmpegVideoStitchService.MasterTruePeakGuardFilter, FFmpegVideoStitchService.MasterOutputChain);
     }
 
     [Fact]
@@ -224,7 +225,7 @@ public sealed class MasteringLoudnessEqSandboxTests : IDisposable
         Assert.DoesNotContain("o.bgm.mp4", measure);                                                        // 측정은 파일을 만들지 않는다
 
         var applied = FFmpegVideoStitchService.ApplyMeasuredLoudness(mix, m);
-        Assert.EndsWith(FFmpegVideoStitchService.MasterLimiterFilter + "," + FFmpegVideoStitchService.BuildLinearLoudnessFilter(m) + ",aresample=44100[aout]", Graph(applied));
+        Assert.EndsWith(FFmpegVideoStitchService.MasterLimiterFilter + "," + FFmpegVideoStitchService.BuildLinearLoudnessFilter(m) + ",aresample=44100," + FFmpegVideoStitchService.MasterTruePeakGuardFilter + "[aout]", Graph(applied));
         Assert.Equal(mix.Length, applied.Length);
         for (var i = 0; i < mix.Length; i++) if (mix[i] != Graph(mix)) Assert.Equal(mix[i], applied[i]);     // 그래프 출력단 외에는 동일
         Assert.NotSame(mix, applied);
@@ -254,7 +255,7 @@ public sealed class MasteringLoudnessEqSandboxTests : IDisposable
         Assert.NotNull(probed);
         Assert.Contains("print_format=json", Graph(probed!));
         var mix = Assert.Single(calls, a => a[^1].EndsWith(FFmpegVideoStitchService.BgmTempSuffix, StringComparison.Ordinal));
-        Assert.Contains("measured_I=-20.5:measured_TP=-3.2:measured_LRA=5:measured_thresh=-30.6:offset=0.1:linear=true,aresample=44100[aout]", Graph(mix));
+        Assert.Contains("measured_I=-20.5:measured_TP=-3.2:measured_LRA=5:measured_thresh=-30.6:offset=0.1:linear=true,aresample=44100," + FFmpegVideoStitchService.MasterTruePeakGuardFilter + "[aout]", Graph(mix));
 
         // 측정 실패(null) · 측정기 예외 → 단일 패스 loudnorm 으로 계속(합본은 성공)
         foreach (var prober in new FFmpegVideoStitchService.FfmpegLoudnessProber[]

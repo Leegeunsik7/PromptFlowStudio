@@ -29,7 +29,8 @@ public sealed class PhotoStoryViewModel : IDisposable
     {
         _service = service ?? throw new ArgumentNullException(nameof(service));
         _bgmLibrary = bgmLibrary ?? new BuiltInBgmLibraryService();
-        _resolveSfx = resolveSfx ?? (static ct => AudioSfxEngine.ResolveTransitionSfxAsync(OpenverseSfxProvider.Shared, ct: ct));
+        // 🔊 30차 — Openverse 캐시가 비어 있는 첫 렌더(검색 예산 초과 → 워밍)에도 효과음이 빠지지 않게 내장 합성 폴백까지 포함
+        _resolveSfx = resolveSfx ?? (static ct => AudioSfxEngine.ResolveTransitionSfxOrBuiltInAsync(OpenverseSfxProvider.Shared, ct: ct));
     }
 
     /// <summary>상태 변경 알림(카드 편집 · 진행률 · 완료).</summary>
