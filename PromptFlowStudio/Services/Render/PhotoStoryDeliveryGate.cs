@@ -81,6 +81,17 @@ public sealed record PhotoStoryDeliveryReport(bool Probed, PhotoStoryDeliveryIss
     /// <summary>🧠 상태 칩 등급 — <c>ok</c>(깊이 맵이 실리고 대체 없음) · <c>info</c>(타원 대체 있음 · 깊이 맵 없음) · <c>off</c>(2.5D 꺼짐) · 빈 문자열(미판정).</summary>
     public string DepthStateLevel { get; init; } = "";
 
+    /// <summary>
+    /// 🧠 31차 — 2.5D 강도 구분(칩 보조 문구): <c>분리 강 2컷</c>(깊이 윤곽 마스크 + 광원 스윕) · <c>폴백 약 1컷</c>(피사체 중심 타원 · 스윕 없음). 2.5D 대상 컷이 없거나 미판정이면 빈 문자열.
+    /// </summary>
+    public string DepthStrengthKo { get; init; } = "";
+
+    /// <summary>🧠 31차 — 타원으로 대체된 사유를 컷 수와 함께(<c>사이드카 없음 1컷 · 헤더 검사 실패 1컷</c>) — 대체가 없으면 빈 문자열.</summary>
+    public string DepthFallbackReasonKo { get; init; } = "";
+
+    /// <summary>🎬 31차 — 영상(Wan) 컷 혼용 가드 문구(<see cref="WanMixReport.SummaryKo"/>) — 영상 컷이 없으면 빈 문자열. 확인 항목이 있을 때만 <see cref="SummaryKo"/> 끝에도 붙는다.</summary>
+    public string VideoMixNoteKo { get; init; } = "";
+
     /// <summary>📺 30차 — 판정에 쓴 실측 트루 피크(dBTP) — 실측하지 않았으면 null.</summary>
     public double? TruePeakDb { get; init; }
 }
@@ -154,6 +165,51 @@ public static class PhotoStoryDeliveryGate
             : source == PhotoStoryDepthSource.Sidecar ? "타원 마스크(사이드카 없음)"
             : source == PhotoStoryDepthSource.Measured ? "타원 마스크(실측 결과 없음)" : "타원 마스크(공급자 없음)";
         return report with { DepthStateKo = none, DepthStateLevel = "info" };
+    }
+
+    /// <summary>
+    /// 🧠 31차 — <see cref="WithDepthState(PhotoStoryDeliveryReport, PhotoStoryDepthSource, bool, int, int)"/> + 강도 · 사유 구분.
+    /// <paramref name="dualCuts"/> = 2.5D 가 걸리는 사진 컷 수(패럴랙스 · 오빗). 깊이 맵이 실린 컷은 '분리 강'(윤곽 마스크 + 광원 스윕), 나머지는 '폴백 약'(타원 · 스윕 없음)이고
+    /// 폴백 사유를 컷 수로 나눈다 — 공급자가 깊이 맵을 주지 않은 컷(사이드카 없음 · 실측 결과 없음 · 공급자 없음) + <paramref name="diagnostics"/> 의 대체 사유(헤더 검사 실패 · 실패 기억 · 컷 렌더 실패).
+    /// 대상 컷이 0 이면 <c>2.5D 대상 컷 없음</c>(off). 종전 칩 문구(<see cref="PhotoStoryDeliveryReport.DepthStateKo"/>)는 그대로다.
+    /// </summary>
+    public static PhotoStoryDeliveryReport WithDepthState(PhotoStoryDeliveryReport report, PhotoStoryDepthSource source, bool dualLayer, int depthCuts, DepthMaskDiagnostics? diagnostics, int dualCuts)
+    {
+        var fallbacks = diagnostics?.EllipseFallbacks ?? 0;
+        var r = WithDepthState(report, source, dualLayer, depthCuts, fallbacks);
+        if (!dualLayer) return r;
+        var inv = CultureInfo.InvariantCulture;
+        int maps = Math.Max(0, depthCuts), total = Math.Max(dualCuts, maps);
+        if (total <= 0) return r with { DepthStateKo = "2.5D 대상 컷 없음", DepthStateLevel = "off" };
+        var weak = total - maps;
+        var strength = maps > 0 && weak > 0 ? "분리 강 " + maps.ToString(inv) + "컷 · 폴백 약 " + weak.ToString(inv) + "컷"
+                     : maps > 0 ? "분리 강 " + maps.ToString(inv) + "컷" : "폴백 약 " + weak.ToString(inv) + "컷";
+        var reason = "";
+        if (weak > 0)
+        {
+            var sb = new System.Text.StringBuilder(64);
+            void Part(int count, string label)
+            {
+                if (count <= 0) return;
+                if (sb.Length > 0) sb.Append(" · ");
+                sb.Append(label).Append(' ').Append(count.ToString(inv)).Append('컷');
+            }
+            int hr = diagnostics?.HeaderRejected ?? 0, kb = diagnostics?.KnownBadContent ?? 0, cf = diagnostics?.CutRenderFailed ?? 0;
+            Part(Math.Max(0, weak - hr - kb - cf), source == PhotoStoryDepthSource.Sidecar ? "사이드카 없음" : source == PhotoStoryDepthSource.Measured ? "실측 결과 없음" : "공급자 없음");
+            Part(hr, "헤더 검사 실패");
+            Part(kb, "실패 기억");
+            Part(cf, "컷 렌더 실패");
+            reason = sb.ToString();
+        }
+        return r with { DepthStrengthKo = strength, DepthFallbackReasonKo = reason };
+    }
+
+    /// <summary>🎬 31차 — 영상(Wan) 컷 혼용 가드 문구를 싣는다(정보 · 납품 판정 불변). 확인 항목(권장 초과 · 연속 · 슬롯 중복 · 규격 위반)이 있을 때만 요약 끝에도 붙인다.</summary>
+    public static PhotoStoryDeliveryReport WithVideoMixNote(PhotoStoryDeliveryReport report, WanMixReport? mix)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+        if (mix?.SummaryKo is not { Length: > 0 } note) return report;
+        return mix.HasWarning ? report with { VideoMixNoteKo = note, SummaryKo = report.SummaryKo + " · " + note } : report with { VideoMixNoteKo = note };
     }
 
     /// <summary>

@@ -19,8 +19,31 @@ public readonly record struct StillMotionStyle(bool Dynamic, bool Handheld)
     /// null = 기하학적 타원 마스크(종전 그래프와 문자열까지 동일). 이중 레이어가 걸리는 컷에서만 쓰인다.
     /// </summary>
     public string? DepthMaskChain { get; init; }
+    /// <summary>
+    /// 🎚 31차 — 컷 경계 속도를 잇는 가감속(<see cref="CutEase"/>). 컷 전체 진행도로 움직이는 모션(줌 인/아웃 · 다이내믹 오빗/패럴랙스)에만 걸린다.
+    /// <c>default</c>(꺼짐) = 종전 식과 문자열까지 동일.
+    /// </summary>
+    public CutEase Ease { get; init; }
     public static StillMotionStyle Classic => default;
     public static StillMotionStyle Cinematic => new(true, true);
+}
+
+/// <summary>
+/// 🎚 31차 — 컷 경계 가감속. 종전 easeInOutSine/Cubic 은 컷 시작·끝 속도가 0 이라 컷마다 카메라가 섰다가 출발해 '정지 사진을 이어 붙인' 티가 난다.
+/// 3차 에르미트 곡선으로 시작 속도 <see cref="HeadVelocity"/> · 끝 속도 <see cref="TailVelocity"/>(평균 속도 = 1 기준)를 지정해
+/// 컷이 '이미 움직이는 중'에 시작하고 움직이는 채로 다음 컷에 넘긴다. 🥁 비트에 맞춘 경계의 뒤 컷은 머리 속도를 키워(감속 진입) 박자에 카메라 임팩트가 실린다.
+/// 속도는 0~<see cref="MaxVelocity"/> 로 제한 — 두 속도 제곱합 ≤ 9 이면 단조 증가(역주행 없음).
+/// </summary>
+public readonly record struct CutEase(bool Enabled, double HeadVelocity, double TailVelocity)
+{
+    public const double MaxVelocity = 2.1;
+    /// <summary>이어 달리는 경계(기본) · 🥁 비트 경계 뒤 컷 머리 · 비트 경계 앞 컷 꼬리 · 🌀 휩 팬 전환에 물린 쪽 · 영상 첫 컷 머리 · 마지막 컷 꼬리(안착).</summary>
+    public const double CarryVelocity = 0.55, BeatHeadVelocity = 1.6, BeatTailVelocity = 0.8, WhipVelocity = 1.2, OpenVelocity = 0.3, SettleVelocity = 0;
+    public static CutEase None => default;
+    public static CutEase Carry => new(true, CarryVelocity, CarryVelocity);
+    public double V0 => Clamp(HeadVelocity);
+    public double V1 => Clamp(TailVelocity);
+    private static double Clamp(double v) => double.IsFinite(v) ? Math.Clamp(v, 0, MaxVelocity) : 0;
 }
 
 /// <summary>
@@ -489,7 +512,9 @@ public static class MotionFilterCompiler
     public static string? CompileStill(string? motionKey, int width, int height, double fps, double durationSec, double focalX, double focalY, StillMotionStyle style)
     {
         var dual = style.DualLayer && IsDualLayerKey(motionKey);
-        if (!style.Dynamic && !style.Handheld && !dual) return CompileStill(motionKey, width, height, fps, durationSec, focalX, focalY);
+        if (style.Ease.Enabled && !EaseApplies(motionKey, style)) style = style with { Ease = CutEase.None };   // 🎚 대상 모션이 아니면 종전 식 그대로
+        var eased = style.Ease.Enabled;
+        if (!style.Dynamic && !style.Handheld && !dual && !eased) return CompileStill(motionKey, width, height, fps, durationSec, focalX, focalY);
         if (width < 16 || height < 16 || !double.IsFinite(fps) || fps < 1 || fps > 240 || !double.IsFinite(durationSec) || durationSec <= 0) return null;
         var frames = StillFrameCount(durationSec, fps);
         var n = frames.ToString(Inv);
@@ -500,7 +525,7 @@ public static class MotionFilterCompiler
         var zoomIn = string.Equals(motionKey, ZoomInKey, StringComparison.OrdinalIgnoreCase);
         if (zoomIn || string.Equals(motionKey, ZoomOutKey, StringComparison.OrdinalIgnoreCase))
         {
-            var e = style.Dynamic ? CubicInOutExpr(p) : "(1-cos(PI*" + p + "))/2";
+            var e = eased ? HermiteEaseExpr(p, style.Ease) : style.Dynamic ? CubicInOutExpr(p) : "(1-cos(PI*" + p + "))/2";
             var amt = Num(style.Dynamic ? DynamicZoomAmount : SmoothZoomAmount);
             z = zoomIn ? "1+" + amt + "*(" + e + ")" : "1+" + amt + "*(1-(" + e + "))";
             x = FocalOffsetExpr(true, fx);
@@ -512,7 +537,7 @@ public static class MotionFilterCompiler
             if (preset is null) return null;
             if (style.Dynamic && preset.Kind == CinematicMotionKind.Orbit)
             {
-                var e = CubicInOutExpr(p);
+                var e = eased ? HermiteEaseExpr(p, style.Ease) : CubicInOutExpr(p);
                 var a = "2*PI*(" + e + ")";
                 z = Num(DynamicOrbitZoom) + "+" + Num(DynamicOrbitBreath) + "*sin(PI*(" + e + "))";
                 x = "(iw-iw/zoom)*(" + Num(fx) + "+" + Num(Math.Min(fx, 1 - fx)) + "*cos(" + a + "))";
@@ -520,7 +545,7 @@ public static class MotionFilterCompiler
             }
             else if (style.Dynamic && preset.Kind == CinematicMotionKind.Parallax)
             {
-                var e = CubicInOutExpr(p);
+                var e = eased ? HermiteEaseExpr(p, style.Ease) : CubicInOutExpr(p);
                 z = Num(DynamicParallaxBaseZoom) + "+" + Num(DynamicParallaxExtraZoom) + "*(" + e + ")";
                 x = "(iw-iw/zoom)*(" + e + ")";
                 y = FocalOffsetExpr(false, fy);
@@ -556,6 +581,32 @@ public static class MotionFilterCompiler
 
     private static string CubicInOutExpr(string p) => "if(lt(" + p + ",0.5),4*pow(" + p + ",3),1-pow(-2*" + p + "+2,3)/2)";
 
+    // ───────────── 🎚 31차 — 컷 경계 속도를 잇는 에르미트 가감속 ─────────────
+
+    /// <summary>🎚 <see cref="CutEase"/> 가 걸리는 모션 — 컷 전체 진행도로 움직이는 줌 인/아웃(모든 스타일) · 다이내믹 오빗/패럴랙스. 그 외(짧은 프리셋 식)는 종전 그대로.</summary>
+    public static bool EaseApplies(string? motionKey, StillMotionStyle style)
+    {
+        if (string.Equals(motionKey, ZoomInKey, StringComparison.OrdinalIgnoreCase) || string.Equals(motionKey, ZoomOutKey, StringComparison.OrdinalIgnoreCase)) return true;
+        return style.Dynamic && CinematicMotionPresets.FindByKey(motionKey) is { Kind: CinematicMotionKind.Orbit or CinematicMotionKind.Parallax };
+    }
+
+    /// <summary>
+    /// C# 기준 구현 — 진행도 <paramref name="p"/>(0..1)의 에르미트 가감속 값(0 → 1 · 시작 기울기 V0 · 끝 기울기 V1).
+    /// <c>E(p) = p·(V0 + p·((3 − 2·V0 − V1) + p·(V0 + V1 − 2)))</c> — 필터 식(<c>HermiteEaseExpr</c>)과 1:1.
+    /// </summary>
+    public static double HermiteEase(double p, CutEase ease)
+    {
+        p = double.IsFinite(p) ? Math.Clamp(p, 0, 1) : 0;
+        double v0 = ease.V0, v1 = ease.V1;
+        return p * (v0 + p * ((3 - 2 * v0 - v1) + p * (v0 + v1 - 2)));
+    }
+
+    private static string HermiteEaseExpr(string p, CutEase ease)
+    {
+        double v0 = ease.V0, v1 = ease.V1;
+        return p + "*(" + Num(v0) + "+" + p + "*(" + Num(3 - 2 * v0 - v1) + "+" + p + "*(" + Num(v0 + v1 - 2) + ")))";
+    }
+
     // ───────────── 🧊 2.5D 전경-배경 이중 레이어 패럴랙스(VRAM 0 · zoompan 2회 + 저해상도 마스크) ─────────────
 
     /// <summary>
@@ -563,6 +614,27 @@ public static class MotionFilterCompiler
     /// 배경은 원래 궤적 그대로 둔다 — 인페인팅 없는 2.5D 라 두 레이어 차이가 크면 피사체 윤곽이 이중으로 보이므로(실측: 줌 차 0.1 = 1080p 에서 ~170px 고스트) 차이를 1080p 최대 ~45px 로 묶는다.
     /// </summary>
     public const double DualLayerFgPush = 0.03, DualLayerBgBlurSigma = 1.2;
+    /// <summary>
+    /// 🧠 31차 — 깊이 맵(사이드카 · 실측) 컷 전용 미세 광원 스윕: 전경(깊이 맵 밝은 곳)에만 실리는 대각 가우시안 띠가 컷 길이 동안 화면을 한 번 지난다(휘도 screen · 색차 유지).
+    /// 띠 반폭(화면 비율) · screen 세기 · 띠 중심 이동 여유(시작 −여유 → 끝 1+여유). 저해상도(1/12) 마스크에서 만들어 추가 비용은 프레임당 screen 합성 1회.
+    /// 타원 폴백 컷에는 걸지 않는다(타원은 피사체 윤곽이 아니라 빛이 허공에 뜬다) — 그래서 폴백 컷 그래프는 종전과 문자열까지 동일.
+    /// </summary>
+    public const double DepthSweepWidth = 0.16, DepthSweepOpacity = 0.30, DepthSweepMargin = 0.2;
+
+    /// <summary>C# 기준 구현 — 컷 시작 후 <paramref name="tSec"/> 초 광원 스윕 띠 중심(대각 좌표 <c>0.75·u + 0.25·v</c>).</summary>
+    public static double DepthSweepCenter(double tSec, double durationSec)
+        => double.IsFinite(tSec) && double.IsFinite(durationSec) && durationSec > 0 ? (1 + 2 * DepthSweepMargin) * tSec / durationSec - DepthSweepMargin : -DepthSweepMargin;
+
+    /// <summary>C# 기준 구현 — 깊이 값(0..255 · 흰색 = 전경) <paramref name="depth"/> 인 화면 위치(<paramref name="u"/>,<paramref name="v"/> 0..1)의 스윕 레이어 밝기(0..255).</summary>
+    public static double DepthSweepLevel(double depth, double u, double v, double tSec, double durationSec)
+        => Math.Clamp(depth, 0, 255) * Math.Exp(-Math.Pow((u * 0.75 + v * 0.25 - DepthSweepCenter(tSec, durationSec)) / DepthSweepWidth, 2));
+
+    /// <summary>스윕 레이어 geq 식 — <see cref="DepthSweepLevel"/> 와 1:1(<c>p(X,Y)</c> = 저해상도 깊이 마스크 · <c>T</c> = 컷 로컬 초).</summary>
+    public static string DepthSweepExpr(double durationSec)
+    {
+        var d = Num(double.IsFinite(durationSec) && durationSec > 0 ? durationSec : 1);
+        return "p(X,Y)*exp(-pow((X/W*0.75+Y/H*0.25-(" + Num(1 + 2 * DepthSweepMargin) + "*T/" + d + "-" + Num(DepthSweepMargin) + "))/" + Num(DepthSweepWidth) + ",2))";
+    }
     /// <summary>전경 마스크 타원 반경(출력 폭/높이 비율) · 가장자리 페더 폭 · 마스크 생성 해상도 축소 배율(저해상도 geq → 업스케일 = 자연스러운 페더 + 초저비용).</summary>
     public const double DualMaskRadiusX = 0.30, DualMaskRadiusY = 0.38, DualMaskFeather = 0.45;
     public const int DualMaskDownscale = 12;
@@ -621,7 +693,12 @@ public static class MotionFilterCompiler
             //    마스크가 피사체 윤곽을 따라 함께 움직여 타원보다 정확하다. 저해상도 zoompan 이라 추가 비용은 타원 geq 와 같은 수준(VRAM 0).
             sb.Append(depthMaskChain).Append(",format=gray,zoompan=z='").Append(fgZoom).Append("':x='").Append(x).Append("':y='").Append(y)
               .Append("':d=").Append(n).Append(":s=").Append(mw.ToString(Inv)).Append('x').Append(mh.ToString(Inv)).Append(tailFps)
-              .Append(",format=gray,gblur=sigma=").Append(Num(DepthMaskFeatherSigma)).Append(":steps=1,scale=").Append(w.ToString(Inv)).Append(':').Append(h.ToString(Inv)).Append(":flags=bicubic[pdm];");
+              .Append(",format=gray,gblur=sigma=").Append(Num(DepthMaskFeatherSigma)).Append(":steps=1,split=2[pdml][pdsl];[pdml]scale=").Append(w.ToString(Inv)).Append(':').Append(h.ToString(Inv)).Append(":flags=bicubic[pdm];")
+              // 🧠 31차 — 같은 저해상도 깊이 마스크 × 대각 가우시안 띠 = 전경에만 실리는 광원 스윕 레이어(색차 128 = 중립 · 회색조 → yuv420p 는 값 그대로: 실측 0 → 0 · 255 → 255)
+              .Append("[pdsl]format=yuv420p,geq=lum='").Append(DepthSweepExpr(frames / fps)).Append("':cb=128:cr=128,scale=").Append(w.ToString(Inv)).Append(':').Append(h.ToString(Inv)).Append(":flags=bilinear[pdsw];")
+              .Append("[pdfo][pdm]alphamerge[pdfa];[pdbo][pdfa]overlay=0:0:shortest=1,setsar=1,format=yuv420p[pdc];[pdc][pdsw]blend=c0_mode=screen:c0_opacity=").Append(Num(DepthSweepOpacity))
+              .Append(LumaOnlyChromaKeep).Append(":shortest=1,setsar=1,format=yuv420p");
+            return sb.ToString();
         }
         sb.Append("[pdfo][pdm]alphamerge[pdfa];[pdbo][pdfa]overlay=0:0:shortest=1,setsar=1,format=yuv420p");
         return sb.ToString();

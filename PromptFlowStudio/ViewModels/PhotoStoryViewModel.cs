@@ -387,6 +387,7 @@ public sealed class PhotoStoryViewModel : IDisposable
             if (PhotoStoryComposer.SnapRhythmToBeats(plan, analysis) is { } snapped)
             {
                 PhotoStoryComposer.ApplyRhythm(Project.Cards, snapped.Plan);
+                PhotoStoryComposer.ApplyBeatSnapFlags(Project.Cards, snapped.Snap);   // 🥁 31차 — 비트 경계 뒤 컷 머리 가감속 = 박자 임팩트
                 note = " · 🥁 비트 스냅 " + snapped.Snap.Snapped.ToString(inv) + "/" + plan.DurationsSec.Length.ToString(inv) + "컷"
                      + (analysis!.Bpm > 0 ? "(" + analysis.Bpm.ToString("0", inv) + " BPM)" : "")
                      + (Math.Abs(snapped.Snap.TotalDriftSec) >= 0.05 ? " · 길이 편차 " + snapped.Snap.TotalDriftSec.ToString("+0.0#;-0.0#", inv) + "초" : "");

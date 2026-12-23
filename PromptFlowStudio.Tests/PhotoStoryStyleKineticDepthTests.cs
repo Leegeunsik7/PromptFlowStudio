@@ -306,15 +306,18 @@ public sealed class PhotoStoryStyleKineticDepthTests : IDisposable
         Assert.Contains("crop=1920:1080:x='clip(iw*0.6", DepthMaskChain.Build(@"C:\d\p.depth.png", 1920, 1080, fill: true, 0.6, 0.4));
 
         var depth = MotionFilterCompiler.CompileStill("parallax", 1920, 1080, 24, 3.0, 0.6, 0.4, Dual with { DepthMaskChain = chain })!;
-        Assert.DoesNotContain("geq=lum=", depth);
+        // 31차 — 깊이 맵 컷에는 광원 스윕용 geq 가 하나 생긴다(타원 마스크 geq 는 여전히 없음) · 추적 마스크는 split 로 스윕과 공유
+        Assert.Equal(1, depth.Split("geq=lum=").Length - 1);
+        Assert.Contains("geq=lum='p(X,Y)*exp(", depth);
         Assert.Contains(chain + ",format=gray,zoompan=z='", depth);
-        Assert.Contains(":s=160x90:fps=24,format=gray,gblur=sigma=0.8:steps=1,scale=1920:1080:flags=bicubic[pdm];", depth);   // 1/12 저해상도 추적
+        Assert.Contains(":s=160x90:fps=24,format=gray,gblur=sigma=0.8:steps=1,split=2[pdml][pdsl];[pdml]scale=1920:1080:flags=bicubic[pdm];", depth);   // 1/12 저해상도 추적
         Assert.Equal(3, depth.Split("zoompan=").Length - 1);                                                         // 배경 · 전경 · 마스크
         // 마스크 zoompan 은 전경과 같은 궤적(같은 z/x/y 식)
         var fg = depth[depth.IndexOf("[pdf]zoompan=", StringComparison.Ordinal)..];
         var fgExpr = fg[..fg.IndexOf(":d=", StringComparison.Ordinal)]["[pdf]".Length..];
         Assert.Contains(chain + ",format=gray," + fgExpr, depth);
-        Assert.EndsWith("[pdfo][pdm]alphamerge[pdfa];[pdbo][pdfa]overlay=0:0:shortest=1,setsar=1,format=yuv420p", depth);
+        Assert.Contains("[pdfo][pdm]alphamerge[pdfa];[pdbo][pdfa]overlay=0:0:shortest=1,setsar=1,format=yuv420p[pdc];[pdc][pdsw]blend=c0_mode=screen", depth);   // 31차 — 합성 뒤 광원 스윕
+        Assert.EndsWith(":shortest=1,setsar=1,format=yuv420p", depth);
         // 이중 레이어가 아닌 키 · 꺼짐 = 깊이 체인 무시
         Assert.Equal(MotionFilterCompiler.CompileStill("zoom_in", 1920, 1080, 24, 3.0, 0.6, 0.4, Dual), MotionFilterCompiler.CompileStill("zoom_in", 1920, 1080, 24, 3.0, 0.6, 0.4, Dual with { DepthMaskChain = chain }));
     }

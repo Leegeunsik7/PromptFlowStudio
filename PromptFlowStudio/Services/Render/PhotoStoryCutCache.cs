@@ -326,6 +326,8 @@ public static class PhotoStoryCutCache
         }
     }
 
+    /// <summary>🎬 31차 — 사진 ↔ 영상 경계 디졸브를 입힌 영상 컷 클립 캐시 키 접두 · 스키마(자기 컷 키 + 이웃 컷 키 + 프레임 수 + 인코딩 인자). 컷 · burn_ · bgma_ · outro_ 키와 접두가 달라 겹치지 않는다.</summary>
+    public const string EdgePrefix = "edge_", EdgeKeySchema = "pfs-edge-v1";
     /// <summary>🏁 24차 — 브랜드 아웃트로 단독 클립 캐시 키 접두 · 스키마(카드 규격 · 인코딩 인자 구성이 바뀌면 올려 일괄 무효화).</summary>
     public const string OutroPrefix = "outro_", OutroKeySchema = "pfs-outro-v1";
     /// <summary>📝 24차 — 번인 결과(마스터 필터 · 그레인 · 자막이 입혀진 본편) 캐시 키 접두 · 스키마.</summary>

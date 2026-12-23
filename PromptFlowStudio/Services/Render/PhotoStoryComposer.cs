@@ -22,6 +22,8 @@ public sealed class PhotoStoryCard
     public double DurationSec { get; set; } = PhotoStoryComposer.DefaultCutSec;
     public string Caption { get; set; } = "";
     public string MotionKey { get; set; } = MotionFilterCompiler.ZoomInKey;
+    /// <summary>🥁 31차 — 이 카드의 끝 경계가 BGM 비트에 맞춰졌는지(비트 스냅이 길이를 정한 카드). 다음 컷 머리 가감속(<see cref="CutEase"/>)을 박자 임팩트로 바꾼다. 고정 리듬 = false.</summary>
+    public bool BeatSnapped { get; set; }
 }
 
 /// <summary>📸 포토 스토리 구성(저장/불러오기 단위 · <c>*.photostory.json</c>).</summary>
@@ -51,6 +53,11 @@ public sealed class PhotoStoryProject
     public bool FilmGrainSubtle { get; set; }
     /// <summary>💬 CF급 모션 자막 — 0.25초 페이드인 + 미세 슬라이드업 등장 · 끝 0.15초 페이드아웃 퇴장 · 어절 단위 균형 2줄 줄바꿈. false = 종전 고정 자막과 동일.</summary>
     public bool KineticCaptions { get; set; } = true;
+    /// <summary>
+    /// 🎚 31차 — 컷 경계 가감속. 줌 인/아웃 · 다이내믹 오빗/패럴랙스 사진 컷이 속도 0 에서 출발 · 정지하지 않고 경계 속도를 이어 간다(<see cref="CutEase"/> ·
+    /// 🥁 비트 스냅 경계 뒤 컷은 감속 진입). false = 종전 easeInOutSine/Cubic(컷마다 정지 → 출발).
+    /// </summary>
+    public bool BoundaryEasing { get; set; } = true;
     /// <summary>
     /// ⚡ 고속 렌더 — 본 렌더 컷의 무거운 연산(캔버스 · 2.5D · 블룸 · 대기 · 밴딩 제거)을 720p 로 하고, 컷 끝에서 1080p 업스케일 + cas 선예도 + 그레인으로 마감(결과는 같은 1080p).
     /// false = 컷마다 1080p 직접 렌더(종전). ⚡ 초고속 프리뷰(480p)와는 별개.
@@ -240,6 +247,8 @@ public sealed record PhotoStoryBeatSnap(double[] DurationsSec, int Snapped, doub
     public double TotalDriftSec { get; init; }
     /// <summary>🥁 스냅한 경계와 고른 비트 사이 최대 오차(초) — 프레임 정렬 잔차(24fps 에서 최대 약 0.021초).</summary>
     public double MaxBeatErrorSec { get; init; }
+    /// <summary>🥁 31차 — 컷별 적중 표지(그 카드의 끝 경계를 비트에 맞췄는가 · 길이 = 카드 수). 경계 가감속(<see cref="CutEase"/>)의 박자 임팩트 판정에 쓴다.</summary>
+    public bool[] SnappedCuts { get; init; } = Array.Empty<bool>();
 }
 
 /// <summary>
@@ -518,7 +527,36 @@ public static class PhotoStoryComposer
         {
             cards[i].MotionKey = plan.MotionKeys[i];
             cards[i].DurationSec = ClampDuration(plan.DurationsSec[i]);
+            cards[i].BeatSnapped = false;   // 🥁 길이를 다시 정했다 — 비트 표지는 ApplyBeatSnapFlags 가 스냅 결과로 다시 세운다
         }
+    }
+
+    /// <summary>🥁 31차 — 비트 스냅 결과의 컷별 적중 표지를 카드에 반영(<see cref="PhotoStoryCard.BeatSnapped"/> · 길이가 다르면 겹치는 앞부분만).</summary>
+    public static void ApplyBeatSnapFlags(IReadOnlyList<PhotoStoryCard> cards, PhotoStoryBeatSnap snap)
+    {
+        ArgumentNullException.ThrowIfNull(cards);
+        ArgumentNullException.ThrowIfNull(snap);
+        for (var i = 0; i < cards.Count; i++) cards[i].BeatSnapped = i < snap.SnappedCuts.Length && snap.SnappedCuts[i];
+    }
+
+    /// <summary>
+    /// 🎚 31차 — 카드 <paramref name="index"/> 의 경계 가감속. 머리: 첫 컷 = 느린 출발 · 🌀 휩 팬 진입 = 전환 관성 · 앞 경계가 🥁 비트 = 감속 진입(임팩트) · 그 외 이어 달리기.
+    /// 꼬리: 마지막 컷 = 안착(속도 0) · 다음이 휩 팬 = 전환으로 가속 · 🥁 비트로 끝나는 컷 = 박자를 향해 가속 · 그 외 이어 달리기.
+    /// <paramref name="enabled"/> false · 범위 밖 = <see cref="CutEase.None"/>(종전 식).
+    /// </summary>
+    public static CutEase CutEaseFor(IReadOnlyList<PhotoStoryCard> cards, int index, bool enabled)
+    {
+        ArgumentNullException.ThrowIfNull(cards);
+        var n = cards.Count;
+        if (!enabled || index < 0 || index >= n) return CutEase.None;
+        static bool Whip(PhotoStoryCard c) => string.Equals(c.MotionKey, CinematicMotionPresets.WhipPan.Key, StringComparison.OrdinalIgnoreCase);
+        var head = index == 0 ? CutEase.OpenVelocity
+                 : Whip(cards[index]) ? CutEase.WhipVelocity
+                 : cards[index - 1].BeatSnapped ? CutEase.BeatHeadVelocity : CutEase.CarryVelocity;
+        var tail = index == n - 1 ? CutEase.SettleVelocity
+                 : Whip(cards[index + 1]) ? CutEase.WhipVelocity
+                 : cards[index].BeatSnapped ? CutEase.BeatTailVelocity : CutEase.CarryVelocity;
+        return new CutEase(true, head, tail);
     }
 
     /// <summary>
@@ -542,6 +580,7 @@ public static class PhotoStoryComposer
         const double fps = MotionFilterCompiler.StandardFps;
         int minFrames = (int)Math.Ceiling(minSec * fps - 1e-9), maxFrames = (int)Math.Floor(maxSec * fps + 1e-9);
         var snapped = 0;
+        var hit = new bool[n];
         double elapsed = 0;          // 앞 카드 실제 길이 누적 − 지나온 휩 팬 겹침
         double plannedElapsed = 0;   // 🥁 29차 — 같은 누적을 '계획 길이' 로(경계 목표의 기준선 · 앞 컷의 스냅 오차가 뒤 컷 목표로 넘어가지 않는다)
         double maxErr = 0;
@@ -572,6 +611,7 @@ public static class PhotoStoryComposer
                 {
                     frames = bestFrames;
                     snapped++;
+                    hit[k] = true;
                     maxErr = Math.Max(maxErr, Math.Abs(elapsed + frames / fps - lead - bestBeat));
                 }
             }
@@ -585,6 +625,7 @@ public static class PhotoStoryComposer
         {
             TotalDriftSec = Math.Round(elapsed - plannedElapsed, 3, MidpointRounding.AwayFromZero),
             MaxBeatErrorSec = Math.Round(maxErr, 4, MidpointRounding.AwayFromZero),
+            SnappedCuts = hit,
         };
     }
 
@@ -841,6 +882,14 @@ public static class PhotoStoryComposer
     /// </summary>
     public static string[]? BuildStillClipArgs(string imagePath, string? motionKey, double durationSec, int width, int height, bool cinematicGrade, string outputPath,
                                                PhotoStoryRenderProfile profile, bool fill, SubjectFocalPoint focal, string? toneFilter, PhotoStoryLook look, string? depthMapPath)
+        => BuildStillClipArgs(imagePath, motionKey, durationSec, width, height, cinematicGrade, outputPath, profile, fill, focal, toneFilter, look, depthMapPath, CutEase.None);
+
+    /// <summary>
+    /// <see cref="BuildStillClipArgs(string, string?, double, int, int, bool, string, PhotoStoryRenderProfile, bool, SubjectFocalPoint, string?, PhotoStoryLook, string?)"/> +
+    /// 🎚 31차 컷 경계 가감속(<paramref name="ease"/> — <see cref="CutEaseFor"/>). <see cref="CutEase.None"/> = 종전 인자와 동일.
+    /// </summary>
+    public static string[]? BuildStillClipArgs(string imagePath, string? motionKey, double durationSec, int width, int height, bool cinematicGrade, string outputPath,
+                                               PhotoStoryRenderProfile profile, bool fill, SubjectFocalPoint focal, string? toneFilter, PhotoStoryLook look, string? depthMapPath, CutEase ease)
     {
         ArgumentNullException.ThrowIfNull(imagePath);
         ArgumentNullException.ThrowIfNull(outputPath);
@@ -850,7 +899,7 @@ public static class PhotoStoryComposer
         var tracked = focal.Confidence > 0 && focal.Aspect > 0;
         var (cx, cy) = tracked ? ImageFocalPointAnalyzer.MapToCanvas(focal, w, h, fill) : (0.5, 0.5);
         var key = NormalizeMotionKey(motionKey);
-        var style = look.MotionStyle;
+        var style = ease.Enabled ? look.MotionStyle with { Ease = ease } : look.MotionStyle;
         if (!string.IsNullOrWhiteSpace(depthMapPath) && look.DualLayer && MotionFilterCompiler.IsDualLayerKey(key))
             style = style with { DepthMaskChain = DepthMaskChain.Build(depthMapPath, w, h, fill, tracked ? focal.X : 0.5, tracked ? focal.Y : 0.5, imagePath) };   // 📐 비율 불일치 = 원본 비율로 정규화
         var motion = MotionFilterCompiler.CompileStill(key, w, h, MotionFilterCompiler.StandardFps, d, cx, cy, style);
@@ -928,6 +977,59 @@ public static class PhotoStoryComposer
                   + ToneSegment(toneFilter) + FinishSegment(cinematicGrade, profile, lowResAiVideo) + OverlaySegment(look, cinematicGrade, d, w, h, profile)
                   + BuildUpscaleTail(profile, w, h, look) + ",format=" + MotionFilterCompiler.StandardPixFmt + "[psv]";
         return ClipArgs(videoPath, graph, frames, profile, outputPath);
+    }
+
+    /// <summary>
+    /// 🎬 31차 — 사진 ↔ 영상 경계 디졸브 패스 인자(프레임 수 불변). 이미 렌더한 영상 컷 클립 <paramref name="clipPath"/>(<paramref name="frames"/> 프레임)의
+    /// 머리 <see cref="WanCutSlotGuard.EdgeDissolveFrames"/> 프레임에 앞 컷 클립의 마지막 프레임을, 꼬리 같은 수 프레임에 뒤 컷 클립의 첫 프레임을 섞는다
+    /// (<see cref="WanCutSlotGuard.EdgeSelfWeight"/> · <c>blend</c> 를 그 프레임 구간에만 켜고 나머지는 원본 통과). 컷 길이 · 규격(24fps · 무음 · 타임스케일)은 컷 클립과 같다.
+    /// 두 이웃이 모두 null 이거나 프레임이 2K 이하면 null(패스 생략).
+    /// </summary>
+    public static string[]? BuildVideoEdgeDissolveArgs(string clipPath, string? prevClipPath, string? nextClipPath, int frames, PhotoStoryRenderProfile profile, string outputPath)
+    {
+        ArgumentNullException.ThrowIfNull(clipPath);
+        ArgumentNullException.ThrowIfNull(profile);
+        ArgumentNullException.ThrowIfNull(outputPath);
+        const int k = WanCutSlotGuard.EdgeDissolveFrames;
+        if ((prevClipPath is null && nextClipPath is null) || frames <= 2 * k) return null;
+        var a = new List<string>(40) { "-y", "-hide_banner", "-loglevel", "error", "-i", clipPath };
+        var g = new StringBuilder(480);
+        var ks = k.ToString(Inv);
+        var den = (k + 1).ToString(Inv);
+        var fpsText = MotionFilterCompiler.StandardFps.ToString(Inv);
+        var fmt = ",format=" + MotionFilterCompiler.StandardPixFmt;
+        var cur = "[0:v]";
+        var input = 1;
+        if (prevClipPath is not null)
+        {
+            // 앞 컷의 마지막 프레임 — 끝 0.5초만 읽어 뒤집은 첫 프레임(프레임 1장 · 이후는 blend 가 마지막 프레임을 되풀이)
+            a.AddRange(["-sseof", "-0.5", "-i", prevClipPath]);
+            g.Append('[').Append(input.ToString(Inv)).Append(":v]reverse,trim=end_frame=1,setpts=PTS-STARTPTS").Append(fmt).Append("[peh];")
+             // 프레임 번호는 blend 식의 N 이 아니라 T×fps 로 구한다 — 실측(ffmpeg 9.0): 식의 N 은 1부터 세어 첫 프레임이 2/7 로 시작하고 마지막 프레임이 0 이 됐다
+             .Append(cur).Append("setpts=PTS-STARTPTS").Append(fmt).Append("[pe0];[pe0][peh]blend=all_expr='A*(T*").Append(fpsText).Append("+1)/").Append(den)
+             .Append("+B*(1-(T*").Append(fpsText).Append("+1)/").Append(den).Append(")':enable='lt(n,").Append(ks).Append(")'[pe1];");
+            cur = "[pe1]";
+            input++;
+        }
+        if (nextClipPath is not null)
+        {
+            var f = frames.ToString(Inv);
+            a.AddRange(["-i", nextClipPath]);
+            g.Append('[').Append(input.ToString(Inv)).Append(":v]trim=end_frame=1,setpts=PTS-STARTPTS").Append(fmt).Append("[pet];")
+             .Append(cur).Append(prevClipPath is null ? "setpts=PTS-STARTPTS" + fmt + "[pe2];[pe2]" : "").Append("[pet]blend=all_expr='A*(").Append(f).Append("-T*").Append(fpsText).Append(")/").Append(den)
+             .Append("+B*(1-(").Append(f).Append("-T*").Append(fpsText).Append(")/").Append(den).Append(")':enable='gte(n,").Append((frames - k).ToString(Inv)).Append(")'[pe3];");
+            cur = "[pe3]";
+        }
+        g.Append(cur).Append("format=").Append(MotionFilterCompiler.StandardPixFmt).Append("[psv]");
+        a.AddRange(["-filter_complex", g.ToString(), "-map", "[psv]", "-frames:v", frames.ToString(Inv), "-c:v", "libx264", "-preset", profile.Preset]);
+        if (!string.IsNullOrEmpty(profile.Tune)) { a.Add("-tune"); a.Add(profile.Tune); }
+        a.AddRange(new[]
+        {
+            "-crf", profile.Crf.ToString(Inv), "-pix_fmt", MotionFilterCompiler.StandardPixFmt,
+            "-r", MotionFilterCompiler.StandardFps.ToString(Inv), "-video_track_timescale", MotionFilterCompiler.StandardTimescale.ToString(Inv),
+            "-an", "-movflags", "+faststart", outputPath,
+        });
+        return a.ToArray();
     }
 
     private static string[] ClipArgs(string inputPath, string graph, string frames, PhotoStoryRenderProfile profile, string outputPath)
@@ -1231,6 +1333,7 @@ public sealed class PhotoStoryService
         _stitcherFactory = stitcherFactory ?? (outro => new FFmpegVideoStitchService(resolveFfmpeg, runner) { BrandOutroProvider = () => outro });
         PrewarmClipProbes = runner is null;
         PrerenderAtmosphereLayers = runner is null;
+        VideoEdgeDissolve = runner is null;
     }
 
     /// <summary>
@@ -1246,6 +1349,16 @@ public sealed class PhotoStoryService
     /// 기본 = 기본 실행기일 때만(주입 실행기는 합본 프로브도 꺼져 있어 의미 없음 · 테스트 프로세스 0회 유지).
     /// </summary>
     public bool PrewarmClipProbes { get; init; }
+
+    /// <summary>
+    /// 🎬 31차 — 사진 ↔ 영상(Wan) 컷 경계 디졸브 패스(<see cref="PhotoStoryComposer.BuildVideoEdgeDissolveArgs"/> · 프레임 수 불변). 컷 렌더가 모두 끝난 뒤 영상 컷 클립만 다시 쓴다
+    /// (사진 컷 · 컷 캐시 · burn_/bgma_/아웃트로 캐시는 그대로). 실패 = 디졸브 없는 원래 클립 유지(부분 구제).
+    /// 기본 = 기본 실행기일 때만(주입 실행기 테스트의 실행 횟수 · 인자 유지).
+    /// </summary>
+    public bool VideoEdgeDissolve { get; init; }
+
+    /// <summary>🔗 31차 — 피사체 + 색조 분석을 사진당 ffmpeg 1회로 합친다(<see cref="PhotoStoryJointAnalyzer"/> · 기본 ON · 기본 분석기 둘이 모두 쓰일 때만). false = 종전(분석기별 ffmpeg).</summary>
+    public bool JointPhotoAnalysis { get; init; } = true;
 
     /// <summary>
     /// ⚡ 중간 컷 경량 인코딩(기본 ON) — 자막 번인이 걸려 합본이 어차피 1회 재인코딩될 때만 컷을 <see cref="PhotoStoryRenderProfile.AsIntermediate"/>
@@ -1497,15 +1610,23 @@ public sealed class PhotoStoryService
         var tracked = focal.Confidence > 0 && focal.Aspect > 0 && !focal.IsCenter;
         var motionKey = PhotoStoryComposer.InCutMotionKey(cards, i);
         var depthMap = look.DualLayer && MotionFilterCompiler.IsDualLayerKey(motionKey) ? await depthAsync(media).ConfigureAwait(false) : null;
-        var args = PhotoStoryComposer.BuildStillClipArgs(media, motionKey, cards[i].DurationSec, w, h, project.CinematicGrade, clipPath, cutProfile, project.FillFrame, focal, toneFilter, look, depthMap);
+        var ease = PhotoStoryComposer.CutEaseFor(cards, i, project.BoundaryEasing);   // 🎚 31차 — 경계 속도를 잇는 가감속(예측과 같은 계산)
+        var args = PhotoStoryComposer.BuildStillClipArgs(media, motionKey, cards[i].DurationSec, w, h, project.CinematicGrade, clipPath, cutProfile, project.FillFrame, focal, toneFilter, look, depthMap, ease);
         var normalized = depthMap is not null && args is not null && DepthMaskChain.AspectNormalizeSize(depthMap, media) is not null;   // 📐 체인 조립과 같은 판정(진단용)
         return new CutPlan(args, depthMap, tracked, normalized);
     }
 
     /// <summary>♻ 컷 캐시 키 — 소스 지문 + (깊이 맵을 쓴 컷이면) 깊이 맵 내용 해시 + 렌더 인자. 지문을 못 구하면 null(캐시 안 함).</summary>
-    internal static string? CutCacheKey(string media, string? depthMap, IReadOnlyList<string> args, string clipPath)
+    public static string? CutCacheKey(string media, string? depthMap, IReadOnlyList<string> args, string clipPath)
     {
         if (PhotoStoryCutCache.SourceFingerprint(media) is not { } fp) return null;
+        // 🎬 31차 — Wan 슬롯 파일(slotNN_vK.mp4)은 경로 · 수정 시각 대신 슬롯 · 버전 표지 + 내용 해시로 키를 만든다: 버전이 다르면 내용이 같아도 다른 키,
+        //    같은 버전을 다른 내용으로 덮어쓰면 다른 키, 같은 내용을 다시 저장(시각만 바뀜)하면 같은 키(불필요한 재렌더 없음). 해시 불가(없음 · 64MB 초과) = 캐시 안 함
+        if (WanCutSlotGuard.CacheTag(media) is { } slotTag)
+        {
+            if (PhotoStoryCutCache.ContentFingerprint(media) is not { } sfp) return null;
+            fp = slotTag + "|" + sfp;
+        }
         if (depthMap is null) return PhotoStoryCutCache.ComputeKey(fp, args, media, clipPath);
         return PhotoStoryCutCache.ContentFingerprint(depthMap) is { } dfp ? PhotoStoryCutCache.ComputeKey(fp + "|depth:" + dfp, args, media, clipPath) : null;
     }
@@ -1693,12 +1814,17 @@ public sealed class PhotoStoryService
                 for (var i = 0; i < n; i++)
                     atmosphere.Prime(PhotoStoryComposer.OverlaySegment(primeLook, project.CinematicGrade, PhotoStoryComposer.ClampDuration(cards[i].DurationSec), w, h, profile));
             }
+            // 🔗 31차 — 기본 분석기 둘(피사체 · 색조)이 모두 켜져 있으면 사진마다 ffmpeg 1회(디코드 1회)로 합친다(주입 분석기 · 한쪽만 켜짐 = 종전 경로)
+            var joint = JointPhotoAnalysis && _defaultRunner && FocalAnalyzer is null && ToneAnalyzer is null && project.SubjectFraming && project.AutoColorHarmonize && n >= 2
+                ? new PhotoStoryJointAnalysis() : null;
             var focalAnalyzer = MemoFocal(!project.SubjectFraming ? null
-                : FocalAnalyzer ?? (_defaultRunner ? static (ff, img, dir, c) => ImageFocalPointAnalyzer.AnalyzeFileAsync(ff, img, dir, c) : null));
+                : FocalAnalyzer ?? (joint is not null ? joint.FocalAsync
+                    : _defaultRunner ? static (ff, img, dir, c) => ImageFocalPointAnalyzer.AnalyzeFileAsync(ff, img, dir, c) : null));
 
             // ⓪ 사전 분석 — 🎨 색감 통일(전체 컷 기준 톤) · 🎙 영상 컷 원본 오디오 유효 음량 판별
             var toneAnalyzer = MemoTone(!project.AutoColorHarmonize || n < 2 ? null
-                : ToneAnalyzer ?? (_defaultRunner ? static (ff, media, dir, c) => SceneColorHarmonizer.AnalyzeFileAsync(ff, media, dir, c) : null));
+                : ToneAnalyzer ?? (joint is not null ? (ff, media, dir, c) => PhotoStoryComposer.IsSupportedVideo(media) ? SceneColorHarmonizer.AnalyzeFileAsync(ff, media, dir, c) : joint.ToneAsync(ff, media, dir, c)
+                    : _defaultRunner ? static (ff, media, dir, c) => SceneColorHarmonizer.AnalyzeFileAsync(ff, media, dir, c) : null));
             var hasVideo = false;
             for (var i = 0; i < n && !hasVideo; i++) hasVideo = cards[i].IsVideo;
             var audioProber = !project.KeepVideoAudio || !hasVideo ? null
@@ -1729,7 +1855,8 @@ public sealed class PhotoStoryService
             var cacheDir = CutCacheDir;
             progress?.Report(new PhotoStoryProgress("사진 클립 렌더", 0, n));
             var baseLimit = CutRenderLimit > 0 ? CutRenderLimit : CutRenderConcurrency(profile.FastPreview);
-            var limit = loadSampler is null ? baseLimit : RenderLoadGovernor.ThrottleCutLimit(baseLimit, startLoad, profile.FastPreview);
+            var cutFreeBytes = RenderLoadGovernor.CutFreeBytes(profile.FastPreview, profile.UpscaleMaster);   // 🧯 31차 — ⚡ 고속 렌더(720p 연산)는 1GB 가 아니라 실측 기반 예산
+            var limit = loadSampler is null ? baseLimit : RenderLoadGovernor.ThrottleCutLimit(baseLimit, startLoad, cutFreeBytes);
             var load = new[] { 0, 0 };   // 🧯 [0] = 지금 ffmpeg 를 돌리는 컷 수 · [1] = 메모리 부족으로 기다린 컷 수
             // 🧯 새 컷을 띄우기 직전 — 빈 메모리가 컷 1개 예산보다 적으면 진행 중인 컷이 끝날 때까지 대기. 돌아올 때는 실행 수(load[0])를 이미 올린 상태.
             //    멈춤 없음: 도는 컷이 없으면 부족해도 1개는 진행(0 → 1 원자적 선점 — 기다리던 컷이 한꺼번에 풀리지 않는다) · 15초가 지나면 그대로 진행.
@@ -1738,7 +1865,7 @@ public sealed class PhotoStoryService
                 if (loadSampler is not null)
                     for (var polls = 0; polls < RenderLoadGovernor.MemoryHoldMaxPolls; polls++)
                     {
-                        if (RenderLoadGovernor.MemoryAllowsAnotherCut(SafeLoad(loadSampler).AvailablePhysicalBytes, profile.FastPreview)) break;
+                        if (RenderLoadGovernor.MemoryAllowsAnotherCut(SafeLoad(loadSampler).AvailablePhysicalBytes, cutFreeBytes)) break;
                         if (Interlocked.CompareExchange(ref load[0], 1, 0) == 0) return;
                         if (polls == 0) Interlocked.Increment(ref load[1]);
                         await Task.Delay(RenderLoadGovernor.MemoryHoldPoll, ct).ConfigureAwait(false);
@@ -1848,6 +1975,73 @@ public sealed class PhotoStoryService
                     ? (state[1] + 1).ToString(CultureInfo.InvariantCulture) + "번 영상을 타임라인 규격으로 변환하지 못했습니다(" + Path.GetFileName(cards[state[1]].ImagePath) + ") — 손상되었거나 지원하지 않는 동영상입니다."
                     : (state[1] + 1).ToString(CultureInfo.InvariantCulture) + "번 사진을 영상으로 변환하지 못했습니다(" + Path.GetFileName(cards[state[1]].ImagePath) + ") — 손상되었거나 지원하지 않는 이미지입니다.");
 
+            // ①-b 🎬 31차 — 영상(Wan) 컷 혼용 가드: 구성 점검 · 컷 클립 규격(해상도 · 24fps · 무음) 대조 · 사진 ↔ 영상 경계 디졸브(프레임 수 불변)
+            var wanMix = WanCutSlotGuard.Inspect(cards);
+            if (wanMix.VideoCuts > 0)
+            {
+                var (cw, chh) = profile.OutputSize(project.Vertical);
+                var violations = 0;
+                for (var i = 0; i < n; i++)
+                    if (cards[i].IsVideo && prewarm[i] is { IsCompletedSuccessfully: true } pt && !WanCutSlotGuard.IsNormalized(pt.Result?.Probe, cw, chh)) violations++;
+                var edge = new[] { 0, 0 };   // [0] = 디졸브를 입힌 컷 수 · [1] = 실패(원래 클립 유지)
+                async Task DissolveEdgeAsync(int i, bool head, bool tail)
+                {
+                    try { await gate.WaitAsync(ct).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { return; }
+                    var temp = clips[i] + ".edge.mp4";
+                    try
+                    {
+                        var frames = MotionFilterCompiler.StillFrameCount(PhotoStoryComposer.ClampDuration(cards[i].DurationSec), MotionFilterCompiler.StandardFps);
+                        var args = PhotoStoryComposer.BuildVideoEdgeDissolveArgs(clips[i], head ? clips[i - 1] : null, tail ? clips[i + 1] : null, frames, cutProfile, temp);
+                        if (args is null) return;
+                        // ♻ 디졸브 결과 = (자기 컷 키 + 이웃 컷 키 + 프레임 수 + 인코딩 인자) — 세 컷이 모두 캐시 내용과 같은 바이트일 때만 보관/복원
+                        string? ekey = null;
+                        if (cacheDir is not null && contentKeys[i] is { } self && (!head || contentKeys[i - 1] is not null) && (!tail || contentKeys[i + 1] is not null))
+                            ekey = PhotoStoryCutCache.ComputeBlobKey(PhotoStoryCutCache.EdgePrefix, PhotoStoryCutCache.EdgeKeySchema,
+                                [self, head ? contentKeys[i - 1]! : "-", tail ? contentKeys[i + 1]! : "-", frames.ToString(CultureInfo.InvariantCulture),
+                                 cutProfile.Preset, cutProfile.Crf.ToString(CultureInfo.InvariantCulture), cutProfile.Tune ?? ""]);
+                        if (ekey is not null && PhotoStoryCutCache.TryRestore(cacheDir!, ekey, clips[i]))
+                        {
+                            contentKeys[i] = ekey;
+                            Interlocked.Increment(ref edge[0]);
+                            return;
+                        }
+                        var ok = await _run(ffmpeg, args, ct).ConfigureAwait(false) && File.Exists(temp) && new FileInfo(temp).Length > 0;
+                        if (!ok || ct.IsCancellationRequested) { Interlocked.Increment(ref edge[1]); return; }   // 실패 = 디졸브 없는 원래 클립 유지(부분 구제)
+                        File.Move(temp, clips[i], overwrite: true);
+                        contentKeys[i] = ekey is not null && PhotoStoryCutCache.Store(cacheDir!, ekey, clips[i]) ? ekey : null;   // 클립 내용이 바뀌었다 — 보관 못 하면 세그먼트 캐시 입력 키 없음
+                        Interlocked.Increment(ref edge[0]);
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+                    {
+                        Program.Log("PhotoStory.EdgeDissolve", ex);
+                        Interlocked.Increment(ref edge[1]);
+                    }
+                    finally
+                    {
+                        try { if (File.Exists(temp)) File.Delete(temp); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                        gate.Release();
+                    }
+                }
+                if (VideoEdgeDissolve)
+                {
+                    var edgeTasks = new List<Task>(2);
+                    for (var i = 0; i < n; i++)
+                    {
+                        var (edgeHead, edgeTail) = WanCutSlotGuard.EdgeDissolveSides(cards, i);
+                        if (edgeHead || edgeTail) edgeTasks.Add(DissolveEdgeAsync(i, edgeHead, edgeTail));
+                    }
+                    if (edgeTasks.Count > 0)
+                    {
+                        progress?.Report(new PhotoStoryProgress("영상 컷 경계 디졸브", n, n));
+                        await Task.WhenAll(edgeTasks).ConfigureAwait(false);
+                        if (ct.IsCancellationRequested) return Fail("취소됨");
+                    }
+                }
+                wanMix = wanMix with { EdgeDissolvedCuts = edge[0], SpecViolations = violations };
+            }
+
             // ② 합본·마스터링 직결 — 휩 팬 하이브리드 · 자막 번인(백드롭 · 고유명사 사전) · BGM 덕킹/EQ/−14 LUFS · 전환 효과음 · 브랜드 아웃트로
             progress?.Report(new PhotoStoryProgress("합본 · 마스터링", n, n));
             var cuts = PhotoStoryComposer.BuildStitchCuts(cards, clips);
@@ -1892,6 +2086,8 @@ public sealed class PhotoStoryService
                 : "📸 포토 스토리 " + n.ToString(inv) + "장 · " + elapsed.ToString("0.0", inv) + "초 만에 완성 — ";
             var tail = "";
             if (videos > 0) tail += " · 🎬 AI 영상 " + videos.ToString(inv) + "컷 + 스틸 " + (n - videos).ToString(inv) + "컷 하이브리드";
+            // 🎬 31차 — 영상 컷 혼용 가드 결과(슬롯 캐시 분리 · 경계 디졸브 · 확인 항목이 있을 때만)
+            if (wanMix.SlotCuts > 0 || wanMix.EdgeDissolvedCuts > 0 || wanMix.HasWarning) tail += " · " + wanMix.SummaryKo;
             if (state[3] > 0) tail += " · 🎯 피사체 프레이밍 " + state[3].ToString(inv) + "장";
             if (harmonized > 0) tail += " · 🎨 색감 통일 " + harmonized.ToString(inv) + "컷";
             if (state[4] > 0) tail += " · ♻ 컷 캐시 " + state[4].ToString(inv) + "컷 재사용" + (state[0] > 0 ? "(🗂 프로브 생략 " + state[0].ToString(inv) + "컷)" : "");
@@ -1928,7 +2124,11 @@ public sealed class PhotoStoryService
             report = PhotoStoryDeliveryGate.WithCacheNote(report, cacheDir is not null, state[4], n);
             report = PhotoStoryDeliveryGate.WithFrameNote(report, probe, PhotoStoryDeliveryGate.ExpectedFrames(cards, r.OutroAppended));
             report = PhotoStoryDeliveryGate.WithDepthNote(report, depthDiag);
-            report = PhotoStoryDeliveryGate.WithDepthState(report, PhotoStoryDeliveryGate.DepthSourceOf(DepthMaskProvider), look.DualLayer, state[5], depthDiag.EllipseFallbacks);   // 🧠 칩 값(요약 문구 불변)
+            var dualCuts = 0;   // 🧠 31차 — 2.5D 가 실제로 걸리는 사진 컷 수(패럴랙스 · 오빗) → 칩이 '분리 강(깊이 윤곽 + 광원 스윕)' 과 '폴백 약(타원)' 을 컷 수로 구분
+            for (var i = 0; i < n && look.DualLayer; i++)
+                if (!cards[i].IsVideo && MotionFilterCompiler.IsDualLayerKey(PhotoStoryComposer.InCutMotionKey(cards, i))) dualCuts++;
+            report = PhotoStoryDeliveryGate.WithDepthState(report, PhotoStoryDeliveryGate.DepthSourceOf(DepthMaskProvider), look.DualLayer, state[5], depthDiag, dualCuts);   // 🧠 칩 값(요약 문구 불변)
+            report = PhotoStoryDeliveryGate.WithVideoMixNote(report, wanMix);
             return new PhotoStoryResult(true, r.OutputPath, head + r.Message + tail + " · " + report.SummaryKo, n, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds) { Delivery = report };
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { return Fail("취소됨"); }

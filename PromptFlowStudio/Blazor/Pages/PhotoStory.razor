@@ -354,6 +354,12 @@
                     <span class="pst-chip-arrow" aria-hidden="true">→</span>
                     <span class="pst-chip @depthLevel" data-pst-chip="depth" data-pst-depth-state="@depthLevel" title="@(delivery.DepthNoteKo.Length > 0 ? delivery.DepthNoteKo : "2.5D 전경 마스크 출처 — 실측(깊이 모델) · 사이드카(사진 옆 *.depth.png) · 타원 대체. 타원으로 대체하거나 비율을 보정한 컷은 없습니다")">
                         <span class="pst-chip-k">🧠 깊이 맵</span><span class="pst-chip-v">@(depthValue)</span>
+                        @* 31차 — 강도 구분: 분리 강 = 깊이 윤곽 마스크 + 광원 스윕 · 폴백 약 = 피사체 중심 타원(스윕 없음) + 대체 사유(컷 수) *@
+                        @if (delivery.DepthStrengthKo.Length > 0)
+                        {
+                            <span class="pst-chip-sub" data-pst-depth-strength="@(delivery.DepthFallbackReasonKo.Length > 0 ? "fallback" : "full")"
+                                  title="분리 강 = 깊이 맵 윤곽 마스크 + 전경 광원 스윕 · 폴백 약 = 피사체 중심 타원 마스크(광원 스윕 없음)">@(delivery.DepthStrengthKo)@(delivery.DepthFallbackReasonKo.Length > 0 ? " — " + delivery.DepthFallbackReasonKo : "")</span>
+                        }
                     </span>
                 </span>
             </div>
@@ -447,6 +453,7 @@
     .pst-chip{display:inline-flex; align-items:center; gap:7px; padding:5px 10px; border-radius:999px; border:1px solid var(--line); background:var(--card-2); font:700 11.5px Pretendard,'Malgun Gothic',sans-serif; color:var(--text-secondary); line-height:1.4em; max-width:100%}
     .pst-chip-k{font:800 10.5px var(--mono); color:var(--text-muted); white-space:nowrap}
     .pst-chip-v{color:var(--text-primary); word-break:keep-all}
+    .pst-chip-sub{font:600 10.5px Pretendard,'Malgun Gothic',sans-serif; color:var(--text-muted); word-break:keep-all; min-width:0}
     .pst-chip.ok{border-color:color-mix(in srgb,#22c55e 45%,var(--line)); background:color-mix(in srgb,#22c55e 8%,transparent)}
     .pst-chip.ok .pst-chip-v{color:#22c55e}
     .pst-chip.warn{border-color:color-mix(in srgb,#f59e0b 55%,var(--line)); background:color-mix(in srgb,#f59e0b 10%,transparent)}

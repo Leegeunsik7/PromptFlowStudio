@@ -416,8 +416,12 @@ public sealed class PhotoStoryTests : IDisposable
         Assert.StartsWith(".story_full.mp4" + PhotoStoryService.WorkDirInfix, Path.GetFileName(workDir));
         Assert.Contains("pow(", Graph(stills[0]));                                          // 오프닝 오버슈트
         Assert.Contains("cos(2*PI*(", Graph(stills[2]));                                    // 전개 오빗
-        Assert.Contains("+1+0.2*(if(lt(", Graph(stills[4]));                                // 휩 팬 '전환' 카드는 컷 안에서 줌인(🎥 다이내믹 기본 ON)
-        Assert.Contains("+1+0.2*(1-(if(lt(", Graph(stills[19]));                            // 엔딩 줌아웃
+        // 31차 — 🎚 경계 가감속 기본 ON: 줌 컷의 3차 가감속(if(lt(…) 이 경계 속도를 잇는 에르미트 식으로 바뀐다
+        Assert.Contains("+1+0.2*(", Graph(stills[4]));                                      // 휩 팬 '전환' 카드는 컷 안에서 줌인(🎥 다이내믹 기본 ON)
+        Assert.Contains("*(1.2+", Graph(stills[4]));                                        //   머리 속도 = 휩 팬 전환 관성(CutEase.WhipVelocity)
+        Assert.DoesNotContain("+1+0.2*(if(lt(", Graph(stills[4]));
+        Assert.Contains("+1+0.2*(1-(", Graph(stills[19]));                                  // 엔딩 줌아웃
+        Assert.DoesNotContain("+1+0.2*(1-(if(lt(", Graph(stills[19]));
         Assert.All(stills, a => Assert.Contains("z='0.03+0.006*sin(", Graph(a)));            // 🤲 핸드헬드 기본 ON
         Assert.All(stills, a => Assert.Contains(":eval=frame,format=yuv420p,split=2[pbm][pbg];", Graph(a)));   // ✨ 라이트 릭 + 🌟 블룸 기본 ON
         Assert.All(stills, a => Assert.Contains(":shortest=1,format=yuv420p[psv]", Graph(a)));   // 🌫 대기 → (🎞 그레인은 자막 번인 패스로)
