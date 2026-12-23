@@ -1,6 +1,6 @@
 # STATUS (2026-12-23) 📸 포토 스토리 30차 — 트루 피크 납품 게이트 · 출력단 안전 리미터 · 첫 렌더 효과음 폴백
 ## 기준
-- 코드 9a4df33(30차 · 로컬 · **push 안 함**) · origin/master = origin/main = 2fa2ff3(29차까지)
+- 코드 9a4df33(30차 · **push 완료**) · origin/master = origin/main = 4bf1a55(30차까지) 기준 · 이후 문서 커밋(cd379d6 · 본 3행 현행화)도 양쪽 push
 ## 변경(30차)
 - 📺 납품 게이트: 완성 파일 `ebur128 peak=true` 실측 → **TP > −1.0 dBTP 면 `TruePeakExceeded`**(`✅ 납품 가능` → `⚠ 확인 필요` · 문구에 실측값) · 실측 실패/무음은 판정 생략
 - 🎚 마스터 출력단 끝에 `alimiter=limit=0.75:attack=1`(`MasterTruePeakGuardFilter`) — BGM 믹스 · 효과음 3트랙 · BGM 교체 재렌더(`bgma_`) 공통. `loudnorm` 은 `TP=-1.0` 유지
