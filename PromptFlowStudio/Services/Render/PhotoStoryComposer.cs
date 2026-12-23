@@ -49,7 +49,7 @@ public sealed class PhotoStoryProject
     public bool HighlightBloom { get; set; } = true;
     /// <summary>🎞 미세 필름 그레인 — 필름 질감을 더 약하게(🏢 기업 신뢰형 프리셋). false = 기본 그레인.</summary>
     public bool FilmGrainSubtle { get; set; }
-    /// <summary>💬 CF급 모션 자막 — 0.25초 페이드인 + 미세 슬라이드업 등장 · 어절 단위 균형 2줄 줄바꿈. false = 종전 고정 자막과 동일.</summary>
+    /// <summary>💬 CF급 모션 자막 — 0.25초 페이드인 + 미세 슬라이드업 등장 · 끝 0.15초 페이드아웃 퇴장 · 어절 단위 균형 2줄 줄바꿈. false = 종전 고정 자막과 동일.</summary>
     public bool KineticCaptions { get; set; } = true;
     /// <summary>
     /// ⚡ 고속 렌더 — 본 렌더 컷의 무거운 연산(캔버스 · 2.5D · 블룸 · 대기 · 밴딩 제거)을 720p 로 하고, 컷 끝에서 1080p 업스케일 + cas 선예도 + 그레인으로 마감(결과는 같은 1080p).

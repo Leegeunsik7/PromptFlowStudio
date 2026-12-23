@@ -1016,7 +1016,7 @@ public sealed partial class FFmpegVideoStitchService
 
     /// <summary>
     /// 💬 모션 자막(기본 false = 종전 SRT + <c>force_style</c> 고정 자막과 인자·문구까지 동일). true 면 번인 시 같은 스타일의 ASS 를 만들어
-    /// 자막마다 <see cref="KineticFadeInMs"/> 페이드인 + <see cref="KineticSlideUp"/> 단위 슬라이드업으로 등장시키고, 긴 1줄 자막은
+    /// 자막마다 <see cref="KineticFadeInMs"/> 페이드인 + <see cref="KineticSlideUp"/> 단위 슬라이드업으로 등장시키고(끝은 <see cref="KineticFadeOutMs"/> 페이드아웃 — 27차), 긴 1줄 자막은
     /// <see cref="BalanceCaptionLines"/> 로 어절 단위 균형 2줄을 만든다(합본 옆 .srt 도 같은 문구). ASS 기록·번인 실패는 종전 SRT 번인으로 폴백.
     /// libass 오버라이드 태그만 쓰므로 추가 디코드·필터 패스가 없다(저사양 부하 동일).
     /// </summary>
@@ -1033,14 +1033,32 @@ public sealed partial class FFmpegVideoStitchService
     /// <summary>모션 자막 임시 ASS 접미사(합본 옆 · 번인 후 삭제).</summary>
     public const string KineticAssSuffix = ".kinetic.ass";
 
+    /// <summary>
+    /// 💬 27차 — 퇴장 페이드아웃 길이(ms). 종전에는 자막이 컷 끝에서 한 프레임에 사라졌다(등장만 부드럽고 퇴장은 뚝 끊김).
+    /// 끝 0.15초(24fps ≈ 4프레임) 동안 박스째 사라지게 해 다음 자막의 등장 · 컷 전환과 이어지게 한다. 위치 이동은 없다(안착 위치 그대로 — 고정 자막과 같은 자리).
+    /// </summary>
+    public const int KineticFadeOutMs = 150;
+    /// <summary>퇴장 페이드를 거는 최소 자막 길이(초) — 미만(등장 0.25 + 퇴장 0.15 를 빼면 읽을 시간이 0.6초도 안 남는 자막)은 종전 태그 그대로.</summary>
+    public const double KineticFadeOutMinSec = 1.0;
+
     /// <summary>자막 1개 등장 태그 — 하단 중앙(an2) 기준점에서 <see cref="KineticSlideUp"/> 아래 → 제자리로 <see cref="KineticFadeInMs"/> 동안 이동 + 페이드인.</summary>
-    public static string KineticOverrideTag()
+    public static string KineticOverrideTag() => KineticOverrideTag(fadeOut: false);
+
+    /// <summary>
+    /// <see cref="KineticOverrideTag()"/> + 자막 길이별 퇴장 — <see cref="KineticFadeOutMinSec"/> 이상이면 끝 <see cref="KineticFadeOutMs"/> 페이드아웃,
+    /// 미만 · 비정상 값이면 종전 태그와 문자열까지 동일.
+    /// </summary>
+    public static string KineticOverrideTag(double durationSec)
+        => KineticOverrideTag(fadeOut: double.IsFinite(durationSec) && durationSec >= KineticFadeOutMinSec);
+
+    private static string KineticOverrideTag(bool fadeOut)
     {
         var inv = CultureInfo.InvariantCulture;
         var x = (AssPlayResX / 2).ToString(inv);
         var y = AssPlayResY - CaptionMarginV;
         var ms = KineticFadeInMs.ToString(inv);
-        return "{\\fad(" + ms + ",0)\\move(" + x + "," + (y + KineticSlideUp).ToString(inv) + "," + x + "," + y.ToString(inv) + ",0," + ms + ")}";
+        var outMs = fadeOut ? KineticFadeOutMs.ToString(inv) : "0";
+        return "{\\fad(" + ms + "," + outMs + ")\\move(" + x + "," + (y + KineticSlideUp).ToString(inv) + "," + x + "," + y.ToString(inv) + ",0," + ms + ")}";
     }
 
     /// <summary>ASS 타임코드 <c>H:MM:SS.cc</c>(센티초 반올림 · 음수 0).</summary>
@@ -1063,14 +1081,15 @@ public sealed partial class FFmpegVideoStitchService
         ArgumentNullException.ThrowIfNull(cuts);
         var inv = CultureInfo.InvariantCulture;
         var events = new StringBuilder(cuts.Count * 96);
-        var tag = KineticOverrideTag();
+        string tagIn = KineticOverrideTag(fadeOut: false), tagInOut = KineticOverrideTag(fadeOut: true);   // 태그 2종을 한 번만 조립
         var start = 0.0;
         for (var i = 0; i < cuts.Count; i++)
         {
             var dur = cuts[i].DurationSec > 0 && double.IsFinite(cuts[i].DurationSec) ? cuts[i].DurationSec : 0;
             var text = AssText(cuts[i].Script);
             if (text.Length > 0 && dur > 0)
-                events.Append("Dialogue: 0,").Append(FormatAssTime(start)).Append(',').Append(FormatAssTime(start + dur)).Append(",Default,,0,0,0,,").Append(tag).Append(text).Append('\n');
+                events.Append("Dialogue: 0,").Append(FormatAssTime(start)).Append(',').Append(FormatAssTime(start + dur)).Append(",Default,,0,0,0,,")
+                      .Append(dur >= KineticFadeOutMinSec ? tagInOut : tagIn).Append(text).Append('\n');   // 💬 27차 — 충분히 긴 자막만 퇴장 페이드
             start += dur;
         }
         if (events.Length == 0) return "";

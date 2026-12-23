@@ -189,9 +189,15 @@ public sealed class PhotoStoryStyleKineticDepthTests : IDisposable
         Assert.Contains("PlayResX: 384\nPlayResY: 288", ass);
         Assert.Contains("Style: Default,Malgun Gothic,16,&H00FFFFFF,&H00FFFFFF,&H73000000,&H73000000,0,0,0,0,100,100,0,0,3,6,0,2,10,10,68,1", ass);
         Assert.Equal("{\\fad(250,0)\\move(192,228,192,220,0,250)}", FFmpegVideoStitchService.KineticOverrideTag());
-        Assert.Contains("Dialogue: 0,0:00:00.00,0:00:02.50,Default,,0,0,0,,{\\fad(250,0)\\move(192,228,192,220,0,250)}첫 장면\\N둘째 줄\n", ass);
-        Assert.Contains("Dialogue: 0,0:00:03.75,0:00:06.75,Default,,0,0,0,,{\\fad(250,0)\\move(192,228,192,220,0,250)}괄호 ｛x｝ 와 ＼N 보호\n", ass);   // 빈 컷은 시간만 소비
+        // 27차 — 1.0초 이상 자막은 끝 0.15초 퇴장 페이드(위치 이동 없음) · 그보다 짧으면 종전 태그 그대로
+        Assert.Equal("{\\fad(250,150)\\move(192,228,192,220,0,250)}", FFmpegVideoStitchService.KineticOverrideTag(2.5));
+        Assert.Equal(FFmpegVideoStitchService.KineticOverrideTag(2.5), FFmpegVideoStitchService.KineticOverrideTag(FFmpegVideoStitchService.KineticFadeOutMinSec));
+        Assert.Equal(FFmpegVideoStitchService.KineticOverrideTag(), FFmpegVideoStitchService.KineticOverrideTag(0.99));
+        Assert.Equal(FFmpegVideoStitchService.KineticOverrideTag(), FFmpegVideoStitchService.KineticOverrideTag(double.NaN));
+        Assert.Contains("Dialogue: 0,0:00:00.00,0:00:02.50,Default,,0,0,0,,{\\fad(250,150)\\move(192,228,192,220,0,250)}첫 장면\\N둘째 줄\n", ass);
+        Assert.Contains("Dialogue: 0,0:00:03.75,0:00:06.75,Default,,0,0,0,,{\\fad(250,150)\\move(192,228,192,220,0,250)}괄호 ｛x｝ 와 ＼N 보호\n", ass);   // 빈 컷은 시간만 소비
         Assert.Equal(2, ass.Split("Dialogue:").Length - 1);
+        Assert.Contains(",Default,,0,0,0,,{\\fad(250,0)\\move(192,228,192,220,0,250)}짧음\n", FFmpegVideoStitchService.BuildKineticAss(new[] { new SubtitleCut(0.8, "짧음") }, "x"));
         Assert.Equal("", FFmpegVideoStitchService.BuildKineticAss(new[] { new SubtitleCut(2, "") }, "x"));
         Assert.Equal("1:02:03.46", FFmpegVideoStitchService.FormatAssTime(3723.456));
         // 스타일 값 정리(구분자 제거)
