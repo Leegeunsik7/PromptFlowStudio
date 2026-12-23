@@ -77,8 +77,31 @@ public sealed class PhotoStoryViewModel : IDisposable
     private void Commit()
     {
         var snapshot = PhotoStoryComposer.Snapshot(Project);
-        lock (_gate) _history.Commit(snapshot);
+        lock (_gate)
+        {
+            _history.Commit(snapshot);
+            _currentSnapshot = snapshot;
+        }
+        _ = RenderLoadGovernor.Sample();   // 🧯 편집 시점마다 CPU 표본 구간을 갱신 — 렌더 시작 때 '직전 편집 ~ 지금' 부하를 바로 쓴다(예외 없음 · 시스템 호출 2회)
         ScheduleCachePlan(snapshot);
+    }
+
+    // ───────────── 🛡 29차 — 편집 후 검수 무효화(체크리스트 '재검수 필요') ─────────────
+
+    private string? _currentSnapshot, _renderedSnapshot, _previewedSnapshot;
+
+    /// <summary>
+    /// 🛡 직전 본 렌더(<see cref="LastOutputPath"/> · <see cref="LastDelivery"/>) 뒤에 구성이 바뀌었는가 — 자막 · 컷 순서/길이/모션 · BGM · 아웃트로 · 옵션 어느 것이든.
+    /// true 면 납품 검수 결과는 지금 구성의 것이 아니다(화면 = '재검수 필요'). 편집을 되돌려 렌더한 구성과 같아지면 다시 false.
+    /// </summary>
+    public bool DeliveryStale => LastOutputPath is not null && IsStale(_renderedSnapshot);
+
+    /// <summary>🛡 직전 ⚡ 프리뷰(<see cref="LastPreviewPath"/>) 뒤에 구성이 바뀌었는가 — <see cref="DeliveryStale"/> 와 같은 기준.</summary>
+    public bool PreviewStale => LastPreviewPath is not null && IsStale(_previewedSnapshot);
+
+    private bool IsStale(string? checkedSnapshot)
+    {
+        lock (_gate) return checkedSnapshot is not null && !string.Equals(checkedSnapshot, _currentSnapshot, StringComparison.Ordinal);
     }
 
     // ───────────── ♻ 렌더 전 컷 캐시 예측(디바운스 · 단일 실행) ─────────────
@@ -207,6 +230,7 @@ public sealed class PhotoStoryViewModel : IDisposable
             restored = PhotoStoryComposer.RestoreSnapshot(undo ? _history.Undo() : _history.Redo());
             if (restored is null) return false;
             Project = restored;
+            _currentSnapshot = PhotoStoryComposer.Snapshot(restored);   // 🛡 되돌린 구성 기준으로 검수 무효화 재판정
             left = undo ? _history.UndoCount : _history.RedoCount;
         }
         var inv = CultureInfo.InvariantCulture;
@@ -363,7 +387,8 @@ public sealed class PhotoStoryViewModel : IDisposable
             {
                 PhotoStoryComposer.ApplyRhythm(Project.Cards, snapped.Plan);
                 note = " · 🥁 비트 스냅 " + snapped.Snap.Snapped.ToString(inv) + "/" + plan.DurationsSec.Length.ToString(inv) + "컷"
-                     + (analysis!.Bpm > 0 ? "(" + analysis.Bpm.ToString("0", inv) + " BPM)" : "");
+                     + (analysis!.Bpm > 0 ? "(" + analysis.Bpm.ToString("0", inv) + " BPM)" : "")
+                     + (Math.Abs(snapped.Snap.TotalDriftSec) >= 0.05 ? " · 길이 편차 " + snapped.Snap.TotalDriftSec.ToString("+0.0#;-0.0#", inv) + "초" : "");
             }
             else note = " · 🥁 " + (skip ?? (analysis is null ? "비트 분석 불가" : "비트 미검출")) + " — 고정 리듬 유지";
         }
@@ -377,7 +402,7 @@ public sealed class PhotoStoryViewModel : IDisposable
         {
             lock (_gate)
             {
-                _history.Commit(PhotoStoryComposer.Snapshot(Project));   // 고정 리듬 + 비트 스냅 = 실행 취소 1단계
+                _history.Commit(_currentSnapshot = PhotoStoryComposer.Snapshot(Project));   // 고정 리듬 + 비트 스냅 = 실행 취소 1단계(🛡 검수 무효화 기준도 갱신)
                 IsBusy = false;
                 if (ReferenceEquals(_cts, cts)) _cts = null;
             }
@@ -512,15 +537,26 @@ public sealed class PhotoStoryViewModel : IDisposable
         Raise();
 
         PhotoStoryResult result;
+        string? renderedSnapshot = null;
         try
         {
             var ct = cts.Token;
             PhotoStoryComposer.Sanitize(Project);
             Commit();
+            lock (_gate) renderedSnapshot = _currentSnapshot;   // 🛡 이 렌더가 검수하는 구성(성공하면 무효화 판정의 기준)
             var output = string.IsNullOrWhiteSpace(outputPath) ? PhotoStoryComposer.BuildOutputPath(DefaultFolder, DateTime.Now, profile) : outputPath!;
-            var (bgm, bgmSkip) = await ResolveBgmAsync(ct).ConfigureAwait(false);
-            TransitionSfxClip? sfx = null;
-            if (Project.TransitionSfx && WhipTransitionCount > 0) sfx = await _resolveSfx(ct).ConfigureAwait(false);
+            // ⚡ 29차 — 전환 효과음 확보(Openverse 캐시 · 네트워크)와 BGM 확보(프리셋 합성 · 파일 검증)는 서로 독립 → 겹쳐 기다린다(종전 직렬)
+            var sfxTask = Project.TransitionSfx && WhipTransitionCount > 0 ? _resolveSfx(ct) : null;
+            StitchBgm? bgm;
+            string? bgmSkip;
+            try { (bgm, bgmSkip) = await ResolveBgmAsync(ct).ConfigureAwait(false); }
+            catch
+            {
+                // BGM 쪽이 먼저 던지면 효과음 태스크의 예외를 회수해 둔다(관찰되지 않은 태스크 예외 방지) — 원래 예외는 그대로 전파
+                _ = sfxTask?.ContinueWith(static t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                throw;
+            }
+            var sfx = sfxTask is null ? null : await sfxTask.ConfigureAwait(false);
             var progress = new InlineProgress(p =>
             {
                 ProgressStage = p.Stage;
@@ -546,11 +582,16 @@ public sealed class PhotoStoryViewModel : IDisposable
             }
             cts.Dispose();
         }
-        if (preview) LastPreviewPath = result.Ok ? result.OutputPath : null;
+        if (preview)
+        {
+            LastPreviewPath = result.Ok ? result.OutputPath : null;
+            _previewedSnapshot = result.Ok ? renderedSnapshot : null;
+        }
         else
         {
             LastOutputPath = result.Ok ? result.OutputPath : null;
             LastDelivery = result.Ok ? result.Delivery : null;
+            _renderedSnapshot = result.Ok ? renderedSnapshot : null;
         }
         // 🛡 요청한 요소(BGM · 자막 · 아웃트로 · 효과음 · 원본 오디오)가 빠진 완성본은 성공이어도 경고색으로 — 납품 전에 반드시 눈에 띄게
         SetStatus(result.Message, error: !result.Ok || result.Delivery is { IsDeliverable: false });

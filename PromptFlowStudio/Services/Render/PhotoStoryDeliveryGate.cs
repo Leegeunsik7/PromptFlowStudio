@@ -27,10 +27,21 @@ public enum PhotoStoryDeliveryIssue
     ResolutionMismatch = 128,
     /// <summary>완성 파일을 읽을 수 없음(손상).</summary>
     Unreadable = 256,
+    /// <summary>🏁 29차 — 아웃트로 로고를 지정했는데 파일이 없거나 손상돼 로고 없이(또는 아웃트로 없이) 완성됨.</summary>
+    OutroLogoMissing = 512,
 }
 
 /// <summary>사용자가 요청한 납품 구성 — 이 요소들이 전부 완성본에 실려야 '납품 가능'.</summary>
-public sealed record PhotoStoryDeliveryExpectation(bool Bgm, bool Subtitles, bool Outro, bool TransitionSfx, bool ClipAudio, int Width, int Height, double DurationSec);
+public sealed record PhotoStoryDeliveryExpectation(bool Bgm, bool Subtitles, bool Outro, bool TransitionSfx, bool ClipAudio, int Width, int Height, double DurationSec)
+{
+    /// <summary>🏁 29차 — 아웃트로가 켜져 있고 로고 경로가 지정됨.</summary>
+    public bool OutroLogoRequested { get; init; }
+    /// <summary>🏁 지정한 로고 파일이 실제로 있고 검사(<see cref="BrandOutro.IsLogoFileValid"/>)를 통과함 — <see cref="OutroLogoRequested"/> 가 false 면 의미 없음.</summary>
+    public bool OutroLogoUsable { get; init; }
+}
+
+/// <summary>🧠 29차 — 2.5D 전경 마스크의 출처: 타원(공급자 없음) · 사이드카 파일 · 실측(깊이 모델 등 그 밖의 공급자).</summary>
+public enum PhotoStoryDepthSource { Ellipse = 0, Sidecar = 1, Measured = 2 }
 
 /// <summary>완성 파일 실측(ffprobe) — 해상도 · 오디오 스트림 유무 · 길이(초).</summary>
 public sealed record PhotoStoryDeliveryProbe(int Width, int Height, bool HasAudio, double DurationSec)
@@ -57,6 +68,14 @@ public sealed record PhotoStoryDeliveryReport(bool Probed, PhotoStoryDeliveryIss
 
     /// <summary>🎞 14차 — 프레임 균일성(실측 프레임/이론 프레임 · PTS 균일, 정보) — 프레임을 실측하지 않았으면 빈 문자열.</summary>
     public string FrameNoteKo { get; init; } = "";
+
+    /// <summary>
+    /// 🧠 29차 — 깊이 맵 상태 칩 값(실측 · 사이드카 · 타원 대체 컷 수 · 2.5D 꺼짐) — 판정하지 않았으면 빈 문자열. <see cref="SummaryKo"/> 에는 붙지 않는다(칩 전용).
+    /// </summary>
+    public string DepthStateKo { get; init; } = "";
+
+    /// <summary>🧠 상태 칩 등급 — <c>ok</c>(깊이 맵이 실리고 대체 없음) · <c>info</c>(타원 대체 있음 · 깊이 맵 없음) · <c>off</c>(2.5D 꺼짐) · 빈 문자열(미판정).</summary>
+    public string DepthStateLevel { get; init; } = "";
 }
 
 /// <summary>
@@ -83,8 +102,49 @@ public static class PhotoStoryDeliveryGate
         var bgm = !string.IsNullOrWhiteSpace(project.BgmId) && !string.Equals(project.BgmId, BuiltInBgmLibraryService.NoneId, StringComparison.OrdinalIgnoreCase);
         var outro = PhotoStoryService.BuildBrandOutro(project) is { } o && o.IsUsable(fileExists ?? File.Exists);
         var sfx = project.TransitionSfx && PhotoStoryComposer.WhipCutIndices(cards).Length > 0;
+        // 🏁 29차 — 로고 노출 정합: 로고를 지정했는데 파일이 없으면 문구만으로 아웃트로가 붙어 '통과' 하던 틈을 막는다(주입 판정기 = 존재 여부만 · 기본 = 헤더/본문 검사까지)
+        var logoPath = project.BrandOutro && !string.IsNullOrWhiteSpace(project.OutroLogoPath) ? project.OutroLogoPath : null;
+        var logoUsable = false;
+        if (logoPath is not null)
+        {
+            try { logoUsable = fileExists is not null ? fileExists(logoPath) : File.Exists(logoPath) && BrandOutro.IsLogoFileValid(logoPath); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
+        }
         return new PhotoStoryDeliveryExpectation(bgm, PhotoStoryComposer.HasAnyCaption(cards), outro, sfx, audibleVideoCuts > 0,
-            width, height, PhotoStoryComposer.EstimateSeconds(cards, brandOutro: false));
+            width, height, PhotoStoryComposer.EstimateSeconds(cards, brandOutro: false)) { OutroLogoRequested = logoPath is not null, OutroLogoUsable = logoUsable };
+    }
+
+    /// <summary>🧠 29차 — 공급자 → 마스크 출처(null · 타원 공급자 = 타원 · 사이드카 공급자 = 사이드카 · 그 밖 = 실측).</summary>
+    public static PhotoStoryDepthSource DepthSourceOf(IDepthMaskProvider? provider) => provider switch
+    {
+        null or EllipseDepthMaskProvider => PhotoStoryDepthSource.Ellipse,
+        SidecarDepthMapProvider => PhotoStoryDepthSource.Sidecar,
+        _ => PhotoStoryDepthSource.Measured,
+    };
+
+    /// <summary>
+    /// 🧠 29차 — 깊이 맵 상태 칩 값(정보 · 결함 · 요약 문구 불변). <paramref name="depthCuts"/> = 깊이 맵 마스크가 실제로 실린 컷 수 ·
+    /// <paramref name="fallbackCuts"/> = 공급자가 준 깊이 맵이 타원으로 대체된 컷 수(헤더 거부 · 실패 기억 · 컷 렌더 실패).
+    ///   ▸ 2.5D 꺼짐 = <c>2.5D 꺼짐</c>(off) ▸ 깊이 맵 실림 = <c>사이드카 3컷</c> · <c>실측 3컷</c>(+ <c> · 타원 대체 1컷</c> → info)
+    ///   ▸ 실린 컷 없음 = <c>타원 대체 N컷(깊이 맵 불량)</c> · <c>타원 마스크(사이드카 없음)</c> · <c>타원 마스크(공급자 없음)</c>(info)
+    /// </summary>
+    public static PhotoStoryDeliveryReport WithDepthState(PhotoStoryDeliveryReport report, PhotoStoryDepthSource source, bool dualLayer, int depthCuts, int fallbackCuts)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+        if (!dualLayer) return report with { DepthStateKo = "2.5D 꺼짐", DepthStateLevel = "off" };
+        var inv = CultureInfo.InvariantCulture;
+        int maps = Math.Max(0, depthCuts), fallbacks = Math.Max(0, fallbackCuts);
+        if (maps > 0)
+        {
+            var text = (source == PhotoStoryDepthSource.Measured ? "실측 " : "사이드카 ") + maps.ToString(inv) + "컷";
+            return fallbacks > 0
+                ? report with { DepthStateKo = text + " · 타원 대체 " + fallbacks.ToString(inv) + "컷", DepthStateLevel = "info" }
+                : report with { DepthStateKo = text, DepthStateLevel = "ok" };
+        }
+        var none = fallbacks > 0 ? "타원 대체 " + fallbacks.ToString(inv) + "컷(깊이 맵 불량)"
+            : source == PhotoStoryDepthSource.Sidecar ? "타원 마스크(사이드카 없음)"
+            : source == PhotoStoryDepthSource.Measured ? "타원 마스크(실측 결과 없음)" : "타원 마스크(공급자 없음)";
+        return report with { DepthStateKo = none, DepthStateLevel = "info" };
     }
 
     /// <summary>
@@ -99,6 +159,7 @@ public static class PhotoStoryDeliveryGate
         if (expected.Bgm && !stitch.BgmMixed) issues |= PhotoStoryDeliveryIssue.BgmMissing;
         if (expected.Subtitles && !stitch.SubtitlesBurned) issues |= PhotoStoryDeliveryIssue.SubtitlesMissing;
         if (expected.Outro && !stitch.OutroAppended) issues |= PhotoStoryDeliveryIssue.OutroMissing;
+        if (expected.OutroLogoRequested && !expected.OutroLogoUsable) issues |= PhotoStoryDeliveryIssue.OutroLogoMissing;
         if (expected.TransitionSfx && !stitch.SfxMixed) issues |= PhotoStoryDeliveryIssue.TransitionSfxMissing;
         if (expected.ClipAudio && !stitch.ClipAudioMixed) issues |= PhotoStoryDeliveryIssue.ClipAudioMissing;
         if (probeAttempted)
@@ -130,6 +191,7 @@ public static class PhotoStoryDeliveryGate
         Add(PhotoStoryDeliveryIssue.BgmMissing, "배경 음악 누락");
         Add(PhotoStoryDeliveryIssue.SubtitlesMissing, "자막 번인 누락");
         Add(PhotoStoryDeliveryIssue.OutroMissing, "브랜드 아웃트로 누락");
+        Add(PhotoStoryDeliveryIssue.OutroLogoMissing, "아웃트로 로고 누락(파일 없음 · 손상)");
         Add(PhotoStoryDeliveryIssue.TransitionSfxMissing, "전환 효과음 누락");
         Add(PhotoStoryDeliveryIssue.ClipAudioMissing, "영상 원본 오디오 누락");
         Add(PhotoStoryDeliveryIssue.AudioStreamMissing, "오디오 트랙 없음");
@@ -233,19 +295,29 @@ public static class PhotoStoryDeliveryGate
     /// </summary>
     public static async Task<PhotoStoryDeliveryProbe?> ProbeFileAsync(string ffmpeg, string videoPath, CancellationToken ct = default)
     {
-        var spec = await new MediaProbeService(() => ffmpeg).ProbeAsync(videoPath, ct).ConfigureAwait(false);
+        // ⚡ 29차 — 규격 프로브와 패킷 PTS 프로브는 서로 독립(둘 다 헤더 읽기) → 겹쳐 실행(종전 직렬: 프로세스 기동 2회분 대기 · CPU 부하 구간에서 더 길다)
+        var ptsTask = ProbePacketPtsAsync(ffmpeg, videoPath, ct);   // 예외 없음(실패 · 시간 초과 · 취소 = 0)
+        MediaSpec? spec;
+        try { spec = await new MediaProbeService(() => ffmpeg).ProbeAsync(videoPath, ct).ConfigureAwait(false); }
+        finally { await ptsTask.ConfigureAwait(false); }   // 규격 프로브가 던져도 PTS 프로브를 끝까지 회수(떠도는 태스크 없음)
+        ct.ThrowIfCancellationRequested();   // 종전 의미 유지 — 취소는 호출자에게 전파
         if (spec is null) return null;
         var probe = new PhotoStoryDeliveryProbe(spec.Width, spec.Height, spec.HasAudio, spec.DurationSec);
+        return ptsTask.Result is { Distinct: > 0 } pts ? probe with { Frames = pts.Distinct, PtsUniform = pts.Uniform } : probe;
+    }
+
+    /// <summary>🎞 패킷 PTS 실측(ffprobe · 디코딩 없음 · 20초 제한) — 실패 · 시간 초과 · 취소는 (0, false). 예외를 던지지 않는다.</summary>
+    private static async Task<(int Distinct, bool Uniform)> ProbePacketPtsAsync(string ffmpeg, string videoPath, CancellationToken ct)
+    {
         try
         {
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             cts.CancelAfter(TimeSpan.FromSeconds(20));
             var r = await SystemProcessRunner.Shared.RunAsync(MediaProbeService.ResolveProbe(ffmpeg),
                 ["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts", "-of", "csv=p=0", videoPath], ct: cts.Token).ConfigureAwait(false);
-            if (r.Ok && ParsePacketPts(r.StdOut) is { Distinct: > 0 } pts) probe = probe with { Frames = pts.Distinct, PtsUniform = pts.Uniform };
+            return r.Ok ? ParsePacketPts(r.StdOut) : (0, false);
         }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }   // 프레임 실측 시간 초과 = 문구 생략
-        catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException) { Program.Log("PhotoStory.FrameProbe", ex); }
-        return probe;
+        catch (OperationCanceledException) { return (0, false); }   // 프레임 실측 시간 초과 = 문구 생략 · 호출자 취소는 호출부가 다시 던진다
+        catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("PhotoStory.FrameProbe", ex); return (0, false); }
     }
 }

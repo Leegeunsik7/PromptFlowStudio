@@ -162,6 +162,10 @@
         var cfOutroText = !string.IsNullOrWhiteSpace(Vm.Project.OutroCompany) || !string.IsNullOrWhiteSpace(Vm.Project.Title) || !string.IsNullOrWhiteSpace(Vm.Project.OutroSlogan);
         var cfBgmMissing = IsLocalBgm && string.IsNullOrWhiteSpace(Vm.Project.BgmPath);
         var cfDelivery = Vm.LastDelivery;
+        // 🛡 29차 — 직전 프리뷰 · 본 렌더 뒤에 자막 · 컷 · 옵션을 편집했으면 그 검수는 지금 구성의 것이 아니다 → '재검수 필요'
+        var cfPreviewStale = Vm.PreviewStale;
+        var cfDeliveryStale = cfDelivery is not null && Vm.DeliveryStale;
+        var cfLogo = OutroLogoState();   // 0 = 로고 미지정 · 1 = 파일 있음 · 2 = 지정했지만 파일 없음
     }
     <section class="pst-cf" data-pst-cf="1" aria-label="CF 작업대">
         <div class="pst-cf-head">
@@ -245,12 +249,12 @@
                     <li class="@(Vm.Count == 0 ? "todo" : cfCutsOk ? "ok" : "info")"><span class="pst-ck-k">컷 수</span><span class="pst-ck-v">@(Vm.Count)컷 · 권장 @(cfRecLo)~@(cfRecHi)컷</span></li>
                     <li class="@(cfCaptioned > 0 ? "ok" : "info")"><span class="pst-ck-k">💬 자막</span><span class="pst-ck-v">@(cfCaptioned > 0 ? cfCaptioned.ToString(CultureInfo.InvariantCulture) + "/" + Vm.Count.ToString(CultureInfo.InvariantCulture) + "컷 입력" : "없음(자막 없이 납품)")</span></li>
                     <li class="@(cfBgmMissing ? "warn" : HasBgm ? "ok" : "info")"><span class="pst-ck-k">🎵 BGM</span><span class="pst-ck-v">@(cfBgmMissing ? "음악 파일 미선택" : HasBgm ? BgmLabel() + " · " + Vm.Project.BgmVolumePct.ToString(CultureInfo.InvariantCulture) + "%" : "없음")</span></li>
-                    <li class="@(!Vm.Project.BrandOutro ? "info" : cfOutroText ? "ok" : "warn")"><span class="pst-ck-k">🏁 아웃트로</span><span class="pst-ck-v">@(!Vm.Project.BrandOutro ? "끔" : cfOutroText ? "켬 · 문구 있음" : "켬 · 이름 · 제목 · 문구가 모두 비어 있음")</span></li>
+                    <li class="@(!Vm.Project.BrandOutro ? "info" : cfLogo == 2 || !(cfOutroText || cfLogo == 1) ? "warn" : "ok")" data-pst-outro-logo="@cfLogo"><span class="pst-ck-k">🏁 아웃트로</span><span class="pst-ck-v">@(!Vm.Project.BrandOutro ? "끔" : OutroCopyText(cfOutroText, cfLogo))</span></li>
                     <li class="info"><span class="pst-ck-k">화면</span><span class="pst-ck-v">@(Vm.Project.Vertical ? "세로 1080×1920" : "가로 1920×1080")</span></li>
-                    <li class="@(Vm.LastPreviewPath is not null ? "ok" : "todo")"><span class="pst-ck-k">⚡ 프리뷰</span><span class="pst-ck-v">@(Vm.LastPreviewPath is not null ? "직전 프리뷰 파일 있음" : "미실행(선택)")</span></li>
-                    <li class="@(cfDelivery is null ? "todo" : cfDelivery.IsDeliverable ? "ok" : "warn")"><span class="pst-ck-k">🛡 본 렌더 검수</span><span class="pst-ck-v">@(cfDelivery is null ? "본 렌더 후 판정" : cfDelivery.IsDeliverable ? "직전 본 렌더 통과" : "직전 본 렌더 확인 필요")</span></li>
+                    <li class="@(Vm.LastPreviewPath is null ? "todo" : cfPreviewStale ? "stale" : "ok")" data-pst-recheck-preview="@(cfPreviewStale ? "1" : "0")"><span class="pst-ck-k">⚡ 프리뷰</span><span class="pst-ck-v">@(Vm.LastPreviewPath is null ? "미실행(선택)" : cfPreviewStale ? "재검수 필요 — 편집 전 구성의 프리뷰입니다" : "직전 프리뷰 파일 있음")</span></li>
+                    <li class="@(cfDelivery is null ? "todo" : cfDeliveryStale ? "stale" : cfDelivery.IsDeliverable ? "ok" : "warn")" data-pst-recheck-delivery="@(cfDeliveryStale ? "1" : "0")"><span class="pst-ck-k">🛡 본 렌더 검수</span><span class="pst-ck-v">@(cfDelivery is null ? "본 렌더 후 판정" : cfDeliveryStale ? "재검수 필요 — 편집 전 구성의 판정(" + (cfDelivery.IsDeliverable ? "통과" : "확인 필요") + ")입니다" : cfDelivery.IsDeliverable ? "직전 본 렌더 통과" : "직전 본 렌더 확인 필요")</span></li>
                 </ul>
-                <div class="pst-hint">프리뷰 · 본 렌더 검수는 직전 실행 기준입니다 — 그 뒤 편집했다면 다시 렌더해 확인하세요.</div>
+                <div class="pst-hint">프리뷰 · 본 렌더 검수는 직전 실행 기준입니다 — 그 뒤 자막 · 컷 · 옵션을 편집하면 자동으로 「재검수 필요」로 바뀌고, 편집을 되돌리거나 다시 렌더하면 풀립니다.</div>
             </div>
         </div>
     </section>
@@ -314,8 +318,11 @@
             var deliverable = delivery.IsDeliverable;
             var verdictText = PhotoStoryDeliveryGate.Describe(delivery.Issues, delivery.Probed);
             var frameWarn = delivery.FrameNoteKo.StartsWith("⚠", StringComparison.Ordinal);
-            <div class="pst-result" role="status" data-pst-delivery="@(deliverable ? "ok" : "warn")">
-                <span class="pst-result-cap">직전 본 렌더 실측</span>
+            var resultStale = Vm.DeliveryStale;   // 🛡 4칩은 그대로 두고(직전 실측 값) 머리말만 '편집 전 구성' 으로 바꾼다
+            var depthLevel = delivery.DepthStateLevel.Length > 0 ? delivery.DepthStateLevel : delivery.DepthNoteKo.Length > 0 ? "info" : "ok";
+            var depthValue = delivery.DepthStateKo.Length > 0 ? delivery.DepthStateKo : delivery.DepthNoteKo.Length > 0 ? "대체 · 보정 있음(상세 보기)" : "대체 · 보정 없음";
+            <div class="pst-result" role="status" data-pst-delivery="@(deliverable ? "ok" : "warn")" data-pst-result-stale="@(resultStale ? "1" : "0")">
+                <span class="pst-result-cap @(resultStale ? "stale" : "")">@(resultStale ? "직전 본 렌더 실측 · ↻ 편집 전 구성(재검수 필요)" : "직전 본 렌더 실측")</span>
                 <span class="pst-chip @(deliverable ? "ok" : "warn")" data-pst-chip="verdict" title="@verdictText">
                     <span class="pst-chip-k">판정</span><span class="pst-chip-v">@(deliverable ? "✅ 납품 가능" : "⚠ 확인 필요")</span>
                 </span>
@@ -328,8 +335,8 @@
                     <span class="pst-chip-k">🎞 프레임</span><span class="pst-chip-v">@(delivery.FrameNoteKo.Length == 0 ? "실측 없음" : StripLead(StripLead(delivery.FrameNoteKo, "🎞 프레임 "), "⚠ 프레임 "))</span>
                 </span>
                 <span class="pst-chip-arrow" aria-hidden="true">→</span>
-                <span class="pst-chip @(delivery.DepthNoteKo.Length > 0 ? "info" : "ok")" data-pst-chip="depth" title="@(delivery.DepthNoteKo.Length > 0 ? delivery.DepthNoteKo : "깊이 맵을 타원 마스크로 대체하거나 비율을 보정한 컷이 없습니다")">
-                    <span class="pst-chip-k">🧠 깊이 맵</span><span class="pst-chip-v">@(delivery.DepthNoteKo.Length > 0 ? "대체 · 보정 있음(상세 보기)" : "대체 · 보정 없음")</span>
+                <span class="pst-chip @depthLevel" data-pst-chip="depth" data-pst-depth-state="@depthLevel" title="@(delivery.DepthNoteKo.Length > 0 ? delivery.DepthNoteKo : "2.5D 전경 마스크 출처 — 실측(깊이 모델) · 사이드카(사진 옆 *.depth.png) · 타원 대체. 타원으로 대체하거나 비율을 보정한 컷은 없습니다")">
+                    <span class="pst-chip-k">🧠 깊이 맵</span><span class="pst-chip-v">@(depthValue)</span>
                 </span>
             </div>
             @if (!deliverable)
@@ -459,9 +466,11 @@
     .pst-ck li.ok::before{content:'✓'; color:#22c55e}
     .pst-ck li.warn::before{content:'!'; color:#f59e0b}
     .pst-ck li.info::before{content:'·'; color:#7dd3fc}
+    .pst-ck li.stale::before{content:'↻'; color:#f59e0b}
     .pst-ck-k{flex:none; min-width:96px; font:800 11px var(--mono); color:var(--text-muted)}
-    .pst-ck-v{min-width:0; word-break:keep-all}
-    .pst-ck li.warn .pst-ck-v{color:#f59e0b}
+    .pst-ck-v{min-width:0; word-break:keep-all; overflow-wrap:anywhere}
+    .pst-ck li.warn .pst-ck-v,.pst-ck li.stale .pst-ck-v{color:#f59e0b}
+    .pst-result-cap.stale{color:#f59e0b}
     .pst-status.clip{white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
     @@keyframes pst-pulse{ 0%,100%{opacity:1} 50%{opacity:.55} }
     .pst-prog{height:8px; border-radius:4px; background:var(--card-2); border:1px solid var(--line); overflow:hidden}
@@ -471,6 +480,9 @@
     .pst-delivery{font:800 12.5px Pretendard,'Malgun Gothic',sans-serif; padding:8px 12px; border-radius:10px; line-height:1.5em; word-break:keep-all}
     .pst-delivery.ok{color:#22c55e; border:1px solid color-mix(in srgb,#22c55e 45%,var(--line)); background:color-mix(in srgb,#22c55e 8%,transparent)}
     .pst-delivery.warn{color:#f59e0b; border:1px solid color-mix(in srgb,#f59e0b 55%,var(--line)); background:color-mix(in srgb,#f59e0b 10%,transparent)}
+    /* 반응형 검증 기준 = 데스크톱 최소 창 폭 1040px(MainForm.MinimumSize · 사이드바 250px 을 뺀 본문 ≈ 734px) — 그 폭에서 CF 작업대 2열은 체크리스트 값 칸이 ≈150px 로 좁아져 1열로 편다.
+       아래 720px 분기는 사이드바가 접히는 고배율 DPI · 모바일(MAUI 공유) 뷰포트용이다(데스크톱 100% 배율에서는 도달하지 않음). */
+    @@media (max-width:1100px){ .pst-cf-grid{grid-template-columns:minmax(0,1fr)} }
     @@media (max-width:720px){ .pst-wrap{padding:12px} .pst-field.wide{grid-column:auto} .pst-count{margin-left:0} .pst-cf-grid{grid-template-columns:minmax(0,1fr)} .pst-chip-arrow{display:none} }
     @@media (prefers-reduced-motion:reduce){ .pst-prog-bar,.pst-meter-bar{transition:none} .pst-chip.plan.computing{animation:none} }
 </style>
@@ -564,6 +576,26 @@
         foreach (var preset in BuiltInBgmLibraryService.Presets)
             if (string.Equals(preset.Id, Vm.Project.BgmId, StringComparison.OrdinalIgnoreCase)) return preset.Label;
         return "선택됨";
+    }
+
+    /// <summary>🏁 아웃트로 로고 상태 — 0 = 미지정(또는 아웃트로 끔) · 1 = 파일 있음 · 2 = 지정했지만 파일 없음(로고 없이 납품될 위험). 경로 오류는 '없음' 으로 본다.</summary>
+    private int OutroLogoState()
+    {
+        var path = Vm.Project.OutroLogoPath;
+        if (!Vm.Project.BrandOutro || string.IsNullOrWhiteSpace(path)) return 0;
+        try { return System.IO.File.Exists(path) ? 1 : 2; }
+        catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return 2; }
+    }
+
+    /// <summary>🏁 아웃트로에 실제로 실릴 카피 · 로고 요약 — 이름은 비우면 제목이 대신 들어간다(납품 전에 어떤 문구가 나가는지 그대로 보이게).</summary>
+    private string OutroCopyText(bool hasText, int logo)
+    {
+        var p = Vm.Project;
+        if (!hasText && logo != 1) return logo == 2 ? "켬 · 문구 없음 · ⚠ 로고 파일 없음" : "켬 · 이름 · 제목 · 문구가 모두 비어 있음";
+        var name = !string.IsNullOrWhiteSpace(p.OutroCompany) ? "이름 「" + p.OutroCompany!.Trim() + "」"
+                 : !string.IsNullOrWhiteSpace(p.Title) ? "이름 「" + p.Title.Trim() + "」(제목 사용)" : "이름 없음";
+        var slogan = string.IsNullOrWhiteSpace(p.OutroSlogan) ? "한 줄 문구 없음" : "문구 「" + p.OutroSlogan!.Trim() + "」";
+        return "켬 · " + name + " · " + slogan + (logo == 1 ? " · 로고 있음" : logo == 2 ? " · ⚠ 로고 파일 없음" : "");
     }
 
     /// <summary>문구 앞머리(이모지 접두)를 떼어 칩 값으로 — 접두가 없으면 그대로.</summary>

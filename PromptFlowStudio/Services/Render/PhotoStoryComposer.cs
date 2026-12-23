@@ -234,7 +234,13 @@ public sealed record PhotoStoryRhythmPlan(string[] MotionKeys, double[] Duration
 /// <summary>
 /// 🥁 비트 스냅 결과 — 카드별 길이(초 · 프레임 정렬) · 비트에 맞춘 경계 수 · 화면상 컷 경계 시각(카드 k 가 끝나는 시각 · 휩 팬은 겹침 한가운데).
 /// </summary>
-public sealed record PhotoStoryBeatSnap(double[] DurationsSec, int Snapped, double[] BoundariesSec);
+public sealed record PhotoStoryBeatSnap(double[] DurationsSec, int Snapped, double[] BoundariesSec)
+{
+    /// <summary>🥁 29차 — 스냅 뒤 전체 길이 − 계획 전체 길이(초 · 프레임 정렬 기준). 경계를 계획 타임라인에 고정해 컷 수가 늘어도 반 박자 안쪽에 머문다.</summary>
+    public double TotalDriftSec { get; init; }
+    /// <summary>🥁 스냅한 경계와 고른 비트 사이 최대 오차(초) — 프레임 정렬 잔차(24fps 에서 최대 약 0.021초).</summary>
+    public double MaxBeatErrorSec { get; init; }
+}
 
 /// <summary>
 /// 렌더 프로파일 — 🚀 본 렌더(1080p · 2배 슈퍼샘플 · veryfast crf 17 · 2패스 loudnorm) / ⚡ 초고속 프리뷰(854x480 · ultrafast · 1패스 오디오).
@@ -518,7 +524,7 @@ public static class PhotoStoryComposer
     /// <summary>
     /// 🥁 비트 스냅 — 카드 길이를 <paramref name="minSec"/>~<paramref name="maxSec"/> 범위에서 조정해 화면상 컷 경계를 가장 가까운 비트에 맞춘다.
     ///   ▸ 경계 시각 = 앞 카드 길이 누적 − 휩 팬 겹침(전환당 0.30초) − (다음 카드가 휩 팬이면 0.15초 — 전환 한가운데가 경계).
-    ///   ▸ 카드마다 '계획 길이로 끝났을 시각'에 가장 가까운 비트를 고르되, 범위 안에 비트가 없으면 계획 길이 유지.
+    ///   ▸ 카드마다 '계획 타임라인에서 이 경계가 올 시각'에 가장 가까운 비트를 고르되(29차 — 앞 컷의 스냅 오차가 누적되지 않음), 범위 안에 비트가 없으면 계획 길이 유지.
     ///   ▸ 길이는 표준 프레임률(24fps) 프레임 수로 정렬(실제 클립 길이와 같음) → 다음 경계 계산에 누적 오차가 없다.
     /// <paramref name="beats"/> 는 오름차순(초). 비어 있으면 계획 길이 그대로(<see cref="PhotoStoryBeatSnap.Snapped"/> = 0).
     /// </summary>
@@ -536,18 +542,23 @@ public static class PhotoStoryComposer
         const double fps = MotionFilterCompiler.StandardFps;
         int minFrames = (int)Math.Ceiling(minSec * fps - 1e-9), maxFrames = (int)Math.Floor(maxSec * fps + 1e-9);
         var snapped = 0;
-        double elapsed = 0;   // 앞 카드 실제 길이 누적 − 지나온 휩 팬 겹침
+        double elapsed = 0;          // 앞 카드 실제 길이 누적 − 지나온 휩 팬 겹침
+        double plannedElapsed = 0;   // 🥁 29차 — 같은 누적을 '계획 길이' 로(경계 목표의 기준선 · 앞 컷의 스냅 오차가 뒤 컷 목표로 넘어가지 않는다)
+        double maxErr = 0;
         for (var k = 0; k < n; k++)
         {
-            if (whip[k]) elapsed -= MotionFilterCompiler.WhipPanTransitionSec;
+            if (whip[k]) { elapsed -= MotionFilterCompiler.WhipPanTransitionSec; plannedElapsed -= MotionFilterCompiler.WhipPanTransitionSec; }
             var lead = whip[k + 1] ? MotionFilterCompiler.WhipPanHalfSec : 0;   // 다음 경계가 휩 팬이면 경계 = 겹침 한가운데
             var planned = ClampDuration(plannedSec[k]);
-            var frames = Math.Clamp(MotionFilterCompiler.StillFrameCount(planned, fps), minFrames, maxFrames);
+            var plannedFrames = Math.Clamp(MotionFilterCompiler.StillFrameCount(planned, fps), minFrames, maxFrames);
+            var frames = plannedFrames;
             if (beats is { Count: > 0 })
             {
-                var target = elapsed + planned - lead;
+                // 목표 = 계획 타임라인의 이 경계 시각(종전: 실제 누적 + 계획 길이 → 컷마다 반 박자씩 어긋난 오차가 전체 길이에 쌓였다)
+                var target = plannedElapsed + planned - lead;
                 var bestDist = double.MaxValue;
                 var bestFrames = -1;
+                var bestBeat = 0.0;
                 for (var i = LowerBound(beats, elapsed + minSec - lead - 0.5 / fps); i < beats.Count; i++)
                 {
                     var d = beats[i] - elapsed + lead;
@@ -555,16 +566,26 @@ public static class PhotoStoryComposer
                     var f = (int)Math.Round(d * fps);
                     if (f < minFrames || f > maxFrames) continue;
                     var dist = Math.Abs(beats[i] - target);
-                    if (dist < bestDist) { bestDist = dist; bestFrames = f; }
+                    if (dist < bestDist) { bestDist = dist; bestFrames = f; bestBeat = beats[i]; }
                 }
-                if (bestFrames > 0) { frames = bestFrames; snapped++; }
+                if (bestFrames > 0)
+                {
+                    frames = bestFrames;
+                    snapped++;
+                    maxErr = Math.Max(maxErr, Math.Abs(elapsed + frames / fps - lead - bestBeat));
+                }
             }
             var actual = frames / fps;
             durs[k] = Math.Round(actual, 2, MidpointRounding.AwayFromZero);
             elapsed += actual;
+            plannedElapsed += plannedFrames / fps;
             bounds[k] = elapsed - lead;
         }
-        return new PhotoStoryBeatSnap(durs, snapped, bounds);
+        return new PhotoStoryBeatSnap(durs, snapped, bounds)
+        {
+            TotalDriftSec = Math.Round(elapsed - plannedElapsed, 3, MidpointRounding.AwayFromZero),
+            MaxBeatErrorSec = Math.Round(maxErr, 4, MidpointRounding.AwayFromZero),
+        };
     }
 
     private static int LowerBound(IReadOnlyList<double> sorted, double value)
@@ -1101,6 +1122,12 @@ public sealed class PhotoStoryService
     public int CutRenderLimit { get; init; }
 
     /// <summary>
+    /// 🧯 29차 부하 표본기(<see cref="RenderLoadGovernor"/>) — 렌더 시작 시 1회(CPU · 빈 메모리 → 컷 동시 실행 상한 조절) + 새 컷을 띄우기 직전(빈 메모리 → 대기).
+    /// null = 기본 실행기일 때만 <see cref="RenderLoadGovernor.Sample"/>(주입 실행기 = 가드 끔 · 종전 동작). <see cref="CutRenderLimit"/> 를 고정하면 건너뛴다.
+    /// </summary>
+    public Func<RenderLoadSample>? LoadSampler { get; init; }
+
+    /// <summary>
     /// 🧠 2.5D 이중 레이어 깊이 마스크 공급자 — 기본 <see cref="SidecarDepthMapProvider"/>(사진 옆 <c>*.depth.png</c> 가 있을 때만 · 없으면 타원).
     /// ONNX 깊이 모델 구현을 여기에 꽂으면 피사체 윤곽 마스크로 업그레이드된다. null = 항상 타원.
     /// </summary>
@@ -1586,6 +1613,14 @@ public sealed class PhotoStoryService
     private static Task<bool> DefaultRunAsync(string exe, IReadOnlyList<string> args, CancellationToken ct)
         => GpuEncodeRunner.Shared.RunAsync(exe, args, ct);
 
+    /// <summary>🧯 부하 표본기 호출 — null · 예외 = 모름(가드가 아무것도 줄이지 않는다).</summary>
+    private static RenderLoadSample SafeLoad(Func<RenderLoadSample>? sampler)
+    {
+        if (sampler is null) return RenderLoadSample.Unknown;
+        try { return sampler(); }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { Program.Log("PhotoStory.LoadSampler", ex); return RenderLoadSample.Unknown; }
+    }
+
     /// <summary>프로젝트의 아웃트로 설정 — OFF 면 null. 기업명이 비면 제목을 쓴다(문구·로고 모두 없으면 합본 단계에서 자동 생략).</summary>
     public static BrandOutro? BuildBrandOutro(PhotoStoryProject project)
     {
@@ -1624,6 +1659,9 @@ public sealed class PhotoStoryService
         if (PhotoStoryComposer.Validate(cards) is { } invalid) return Fail(invalid);
         var ffmpeg = SafeResolve();
         if (ffmpeg is null) return Fail("FFmpeg 를 찾을 수 없습니다 — 환경설정에서 FFmpeg 경로를 확인하세요.");
+        // 🧯 29차 — 우리 ffmpeg 를 띄우기 전에 부하 표본(다른 프로그램이 쓰는 CPU · 빈 메모리). 표본기 예외는 격리(모름 = 가드 끔)
+        var loadSampler = CutRenderLimit > 0 ? null : LoadSampler ?? (_defaultRunner ? RenderLoadGovernor.Sample : null);
+        var startLoad = SafeLoad(loadSampler);
 
         string full, workDir;
         try
@@ -1690,7 +1728,23 @@ public sealed class PhotoStoryService
             var depthDiag = new DepthMaskDiagnostics();   // 🧠 깊이 맵 타원 대체 사유 · 비율 보정 컷 수(납품 요약)
             var cacheDir = CutCacheDir;
             progress?.Report(new PhotoStoryProgress("사진 클립 렌더", 0, n));
-            var limit = CutRenderLimit > 0 ? CutRenderLimit : CutRenderConcurrency(profile.FastPreview);
+            var baseLimit = CutRenderLimit > 0 ? CutRenderLimit : CutRenderConcurrency(profile.FastPreview);
+            var limit = loadSampler is null ? baseLimit : RenderLoadGovernor.ThrottleCutLimit(baseLimit, startLoad, profile.FastPreview);
+            var load = new[] { 0, 0 };   // 🧯 [0] = 지금 ffmpeg 를 돌리는 컷 수 · [1] = 메모리 부족으로 기다린 컷 수
+            // 🧯 새 컷을 띄우기 직전 — 빈 메모리가 컷 1개 예산보다 적으면 진행 중인 컷이 끝날 때까지 대기. 돌아올 때는 실행 수(load[0])를 이미 올린 상태.
+            //    멈춤 없음: 도는 컷이 없으면 부족해도 1개는 진행(0 → 1 원자적 선점 — 기다리던 컷이 한꺼번에 풀리지 않는다) · 15초가 지나면 그대로 진행.
+            async Task EnterCutAsync()
+            {
+                if (loadSampler is not null)
+                    for (var polls = 0; polls < RenderLoadGovernor.MemoryHoldMaxPolls; polls++)
+                    {
+                        if (RenderLoadGovernor.MemoryAllowsAnotherCut(SafeLoad(loadSampler).AvailablePhysicalBytes, profile.FastPreview)) break;
+                        if (Interlocked.CompareExchange(ref load[0], 1, 0) == 0) return;
+                        if (polls == 0) Interlocked.Increment(ref load[1]);
+                        await Task.Delay(RenderLoadGovernor.MemoryHoldPoll, ct).ConfigureAwait(false);
+                    }
+                Interlocked.Increment(ref load[0]);
+            }
             using var gate = new SemaphoreSlim(limit, limit);
             var prewarm = new Task<MediaProbeInfo?>?[n];
             async Task RenderCutAsync(int i)
@@ -1728,6 +1782,9 @@ public sealed class PhotoStoryService
                         }
                         else
                         {
+                            await EnterCutAsync().ConfigureAwait(false);
+                            try
+                            {
                             var runArgs = args is not null && atmosphere is not null ? await atmosphere.RewriteAsync(args).ConfigureAwait(false) : args;   // 🌫 키는 원본 인자 · 실행은 선렌더 레이어
                             ok = runArgs is not null && await _run(ffmpeg, runArgs, ct).ConfigureAwait(false) && File.Exists(clips[i]) && new FileInfo(clips[i]).Length > 0;
                             if (!ok && depthMap is not null && !ct.IsCancellationRequested)
@@ -1755,6 +1812,8 @@ public sealed class PhotoStoryService
                                     ok = runArgs is not null && await _run(ffmpeg, runArgs, ct).ConfigureAwait(false) && File.Exists(clips[i]) && new FileInfo(clips[i]).Length > 0;
                                 }
                             }
+                            }
+                            finally { Interlocked.Decrement(ref load[0]); }   // 🧯 예외 경로에서도 실행 수 복원(다음 컷의 메모리 대기가 헛돌지 않게)
                             if (ok && key is not null && PhotoStoryCutCache.Store(cacheDir!, key, clips[i])) cutKeys[i] = contentKeys[i] = key;   // 저장 실패는 격리(렌더 결과 유지)
                         }
                     }
@@ -1842,6 +1901,13 @@ public sealed class PhotoStoryService
             if (stitcher.BgmAudioCacheHits > 0) tail += " · ♻ BGM 마스터 재사용(재마스터 생략)";   // 복원본이 최종본에 먹스된 경우에만 센다(직렬 믹스로 떨어진 실행 = 0)
             if (stitcher.OutroLosslessJoins > 0) tail += stitcher.OutroCacheHits > 0 ? " · 아웃트로 무손실 결합(클립 캐시 재사용)" : " · 아웃트로 무손실 결합";
             if (atmosphere is { Reused: > 0 }) tail += " · 🌫 대기 레이어 캐시 재사용";
+            // 🧯 29차 — 부하 가드가 실제로 개입했을 때만(동시 실행 축소 · 메모리 대기) 남긴다
+            if (limit < baseLimit) tail += " · 🧯 부하 가드 동시 " + baseLimit.ToString(inv) + "→" + limit.ToString(inv) + "컷"
+                                         + (startLoad.CpuBusyPct >= RenderLoadGovernor.CpuBusyThresholdPct ? "(CPU " + startLoad.CpuBusyPct.ToString("0", inv) + "%)" : "(빈 메모리 부족)");
+            if (load[1] > 0) tail += " · 🧯 메모리 대기 " + load[1].ToString(inv) + "컷";
+            // 🎨 29차 — 색감 통일 뒤에도 남는 이웃 컷 휘도 단차(보정 상한에 걸린 컷)를 확인 대상으로 알린다
+            if (SceneColorHarmonizer.MaxAdjacentLumaStep(tones) is { Step: >= SceneColorHarmonizer.LumaStepNotice } jump)
+                tail += " · 🎨 컷 간 휘도 단차 " + jump.Step.ToString("0.00", inv) + "(" + jump.Index.ToString(inv) + "→" + (jump.Index + 1).ToString(inv) + "번 컷 · 확인 권장)";
             var (ow, oh) = profile.OutputSize(project.Vertical);
             if (profile.UpscaleMaster) tail += " · ⚡ 고속 렌더(" + w.ToString(inv) + "x" + h.ToString(inv) + " 연산 → " + ow.ToString(inv) + "x" + oh.ToString(inv) + " 업스케일 마감)";
             delivered = true;
@@ -1862,6 +1928,7 @@ public sealed class PhotoStoryService
             report = PhotoStoryDeliveryGate.WithCacheNote(report, cacheDir is not null, state[4], n);
             report = PhotoStoryDeliveryGate.WithFrameNote(report, probe, PhotoStoryDeliveryGate.ExpectedFrames(cards, r.OutroAppended));
             report = PhotoStoryDeliveryGate.WithDepthNote(report, depthDiag);
+            report = PhotoStoryDeliveryGate.WithDepthState(report, PhotoStoryDeliveryGate.DepthSourceOf(DepthMaskProvider), look.DualLayer, state[5], depthDiag.EllipseFallbacks);   // 🧠 칩 값(요약 문구 불변)
             return new PhotoStoryResult(true, r.OutputPath, head + r.Message + tail + " · " + report.SummaryKo, n, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds) { Delivery = report };
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { return Fail("취소됨"); }
@@ -1879,6 +1946,8 @@ public sealed class PhotoStoryService
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
             // 🧯 취소·실패 — 마스터링이 끝나지 않은 반제품이 최종 파일명으로 남지 않게 정리(납품 오인 방지)
             if (!delivered && outputFull is not null) DeletePartialOutput(outputFull, startedUtc);
+            // 🧯 우리 ffmpeg 가 올린 CPU 부하가 다음 렌더의 '렌더 전 부하' 표본에 섞이지 않게 구간을 새로 연다
+            if (_defaultRunner) RenderLoadGovernor.ResetCpuWindow();
         }
     }
 }

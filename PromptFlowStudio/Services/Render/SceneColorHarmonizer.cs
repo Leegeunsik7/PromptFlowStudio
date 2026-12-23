@@ -244,6 +244,31 @@ public static class SceneColorHarmonizer
         return filters;
     }
 
+    /// <summary>🎨 29차 — 이웃 컷 휘도 단차 알림 하한(0~1 평균 휘도 차) — 색감 통일 뒤에도 이만큼 남으면 감마 상한에 걸린 컷(실내 ↔ 한낮 야외 등).</summary>
+    public const double LumaStepNotice = 0.18;
+
+    /// <summary>
+    /// 🎨 29차 — 색감 통일을 적용한 뒤 예상되는 이웃 컷 평균 휘도 단차의 최댓값(순수 계산 · 필터 · 캐시 키 불변 — 진단 전용).
+    /// 컷별 보정 후 휘도 = <c>Y^(1/gamma)</c>(<see cref="Correct"/> 의 감마 · 기준 톤이 없으면 원본 휘도). 측정 실패 컷을 사이에 둔 쌍은 건너뛴다.
+    /// 반환: (단차, 앞 컷 번호 1부터) — 비교할 쌍이 없으면 (0, 0).
+    /// </summary>
+    public static (double Step, int Index) MaxAdjacentLumaStep(IReadOnlyList<SceneToneStats?> scenes)
+    {
+        ArgumentNullException.ThrowIfNull(scenes);
+        var reference = Reference(scenes);
+        double best = 0, prev = double.NaN;
+        var at = 0;
+        for (var i = 0; i < scenes.Count; i++)
+        {
+            if (scenes[i] is not { } s) { prev = double.NaN; continue; }
+            var y = Math.Clamp(s.Luma, 0.02, 0.98);
+            if (reference is { } r) y = Math.Pow(y, 1 / Correct(s, r).Gamma);
+            if (!double.IsNaN(prev) && Math.Abs(y - prev) > best) { best = Math.Abs(y - prev); at = i; }   // i = 뒤 컷의 0부터 번호 = 앞 컷의 1부터 번호
+            prev = y;
+        }
+        return (Math.Round(best, 3, MidpointRounding.AwayFromZero), at);
+    }
+
     /// <summary>판정 구간 여유 — 부동소수 오차(≈1e-16)보다 충분히 크고 보정값 3자리 반올림보다 충분히 작다.</summary>
     private const double BoundEps = 1e-9;
 

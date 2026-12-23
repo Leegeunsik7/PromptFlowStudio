@@ -1538,7 +1538,9 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
         var d = res.Delivery;
         Assert.NotNull(d);
         Assert.False(d!.IsDeliverable, res.Message);
-        Assert.Equal(PhotoStoryDeliveryIssue.OutroMissing, d.Issues);
+        // 29차 — 사전 검사가 잡는 손상 로고는 아웃트로 누락 + 그 원인(로고)을 함께 보고. "webpl" 은 검사를 통과해(헤더만) 타임아웃으로 빠지므로 종전대로 아웃트로 누락만.
+        var logoFlagged = kind != "webpl";
+        Assert.Equal(logoFlagged ? PhotoStoryDeliveryIssue.OutroMissing | PhotoStoryDeliveryIssue.OutroLogoMissing : PhotoStoryDeliveryIssue.OutroMissing, d.Issues);
 
         var frames = await CountFramesAsync(ff, output);
         var (distinct, uniform) = await PtsIntegrityAsync(ff, output);
@@ -1550,7 +1552,7 @@ public sealed class PhotoStoryQualityGuardRealFfmpegTests : IDisposable
         Assert.Equal(frameNote, d.FrameNoteKo);
         Assert.Equal("♻ 캐시 적중 0/8컷 · 재렌더 8/8컷(적중률 0%)", d.CacheNoteKo);
         Assert.Equal(OutroDepthNote, d.DepthNoteKo);
-        const string verdict = "⚠ 납품 전 확인 필요 — 브랜드 아웃트로 누락";
+        var verdict = "⚠ 납품 전 확인 필요 — 브랜드 아웃트로 누락" + (logoFlagged ? " · 아웃트로 로고 누락(파일 없음 · 손상)" : "");
         Assert.Equal(verdict + " · " + d.CacheNoteKo + " · " + d.FrameNoteKo + " · " + d.DepthNoteKo, d.SummaryKo);
         Assert.EndsWith(" · " + d.SummaryKo, res.Message, StringComparison.Ordinal);
         var skip = kind != "webpl" ? "브랜드 아웃트로 생략(로고 이미지 손상 — 합성 사전 차단)" : "브랜드 아웃트로 생략(합성 시간 초과 8초)";
