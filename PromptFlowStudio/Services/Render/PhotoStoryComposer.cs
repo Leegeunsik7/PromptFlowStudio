@@ -1230,7 +1230,7 @@ public sealed class PhotoStoryService
     public Func<RenderLoadSample>? LoadSampler { get; init; }
 
     /// <summary>
-    /// 🧠 2.5D 이중 레이어 깊이 마스크 공급자 — 기본 <see cref="SidecarDepthMapProvider"/>(사진 옆 <c>*.depth.png</c> 가 있을 때만 · 없으면 타원).
+    /// 🧠 2.5D 이중 레이어 깊이 마스크 공급자 — 기본 <see cref="SidecarDepthMapProvider"/>(사진 옆 <c>*.depth.png</c> → 32차 깊이 맵 캐시 <see cref="DepthSidecarStore"/> · 둘 다 없으면 타원).
     /// ONNX 깊이 모델 구현을 여기에 꽂으면 피사체 윤곽 마스크로 업그레이드된다. null = 항상 타원.
     /// </summary>
     public IDepthMaskProvider? DepthMaskProvider { get; init; } = SidecarDepthMapProvider.Instance;
@@ -1359,6 +1359,16 @@ public sealed class PhotoStoryService
 
     /// <summary>🔗 31차 — 피사체 + 색조 분석을 사진당 ffmpeg 1회로 합친다(<see cref="PhotoStoryJointAnalyzer"/> · 기본 ON · 기본 분석기 둘이 모두 쓰일 때만). false = 종전(분석기별 ffmpeg).</summary>
     public bool JointPhotoAnalysis { get; init; } = true;
+
+    /// <summary>
+    /// 🔗 32차 — 공동 분석기 주입(ffmpeg 경로 · 사진 · 작업 폴더). 설정하면 주입 실행기(E2E 벤치 · 테스트)에서도 공동 분석 경로를 탄다
+    /// (<see cref="FocalAnalyzer"/>/<see cref="ToneAnalyzer"/> 를 주입하면 종전 개별 경로가 우선). null = 기본 실행기일 때만 <see cref="PhotoStoryJointAnalyzer.AnalyzeFileAsync"/>.
+    /// </summary>
+    public Func<string, string, string, CancellationToken, Task<PhotoStoryJointResult>>? JointAnalyzer { get; init; }
+
+    /// <summary>🔗 32차 — 마지막 본 렌더에서 실제로 띄운 공동 분석 횟수(사진 수 이하 · 공동 경로를 안 탔으면 0) — 벤치 · 실측 보고용.</summary>
+    public int LastJointAnalysisRuns => Volatile.Read(ref _lastJointRuns);
+    private int _lastJointRuns;
 
     /// <summary>
     /// ⚡ 중간 컷 경량 인코딩(기본 ON) — 자막 번인이 걸려 합본이 어차피 1회 재인코딩될 때만 컷을 <see cref="PhotoStoryRenderProfile.AsIntermediate"/>
@@ -1651,7 +1661,7 @@ public sealed class PhotoStoryService
         var (look, cutProfile) = CutSettings(project, profile);
 
         // 🎨 색조 — 렌더와 같은 조건에서만 분석기가 있다 · 2컷 이상 캐시에 없으면 전체 보정값이 달라질 수 있어 전부 재렌더 예상
-        var toneOn = project.AutoColorHarmonize && n >= 2 && (ToneAnalyzer is not null || _defaultRunner);
+        var toneOn = project.AutoColorHarmonize && n >= 2 && (ToneAnalyzer is not null || JointAnalyzer is not null || _defaultRunner);
         var tones = new SceneToneStats?[n];
         var toneMissing = 0;
         var missingAt = -1;
@@ -1668,7 +1678,7 @@ public sealed class PhotoStoryService
         }
         else toneFilters = SceneColorHarmonizer.Harmonize(tones);
 
-        var focalOn = project.SubjectFraming && (FocalAnalyzer is not null || _defaultRunner);
+        var focalOn = project.SubjectFraming && (FocalAnalyzer is not null || JointAnalyzer is not null || _defaultRunner);
         var hasVideo = false;
         for (var i = 0; i < n && !hasVideo; i++) hasVideo = cards[i].IsVideo;
         var videoProber = !hasVideo ? null
@@ -1815,8 +1825,10 @@ public sealed class PhotoStoryService
                     atmosphere.Prime(PhotoStoryComposer.OverlaySegment(primeLook, project.CinematicGrade, PhotoStoryComposer.ClampDuration(cards[i].DurationSec), w, h, profile));
             }
             // 🔗 31차 — 기본 분석기 둘(피사체 · 색조)이 모두 켜져 있으면 사진마다 ffmpeg 1회(디코드 1회)로 합친다(주입 분석기 · 한쪽만 켜짐 = 종전 경로)
-            var joint = JointPhotoAnalysis && _defaultRunner && FocalAnalyzer is null && ToneAnalyzer is null && project.SubjectFraming && project.AutoColorHarmonize && n >= 2
-                ? new PhotoStoryJointAnalysis() : null;
+            //    32차 — JointAnalyzer 를 주입하면 주입 실행기(E2E 벤치)에서도 같은 공동 경로
+            var joint = JointPhotoAnalysis && (_defaultRunner || JointAnalyzer is not null) && FocalAnalyzer is null && ToneAnalyzer is null && project.SubjectFraming && project.AutoColorHarmonize && n >= 2
+                ? new PhotoStoryJointAnalysis(JointAnalyzer) : null;
+            Volatile.Write(ref _lastJointRuns, 0);
             var focalAnalyzer = MemoFocal(!project.SubjectFraming ? null
                 : FocalAnalyzer ?? (joint is not null ? joint.FocalAsync
                     : _defaultRunner ? static (ff, img, dir, c) => ImageFocalPointAnalyzer.AnalyzeFileAsync(ff, img, dir, c) : null));
@@ -2124,6 +2136,7 @@ public sealed class PhotoStoryService
             report = PhotoStoryDeliveryGate.WithCacheNote(report, cacheDir is not null, state[4], n);
             report = PhotoStoryDeliveryGate.WithFrameNote(report, probe, PhotoStoryDeliveryGate.ExpectedFrames(cards, r.OutroAppended));
             report = PhotoStoryDeliveryGate.WithDepthNote(report, depthDiag);
+            if (joint is not null) Volatile.Write(ref _lastJointRuns, joint.Runs);   // 🔗 32차 — 공동 분석 실행 수(색조 단계 + 컷 렌더 단계 공유)
             var dualCuts = 0;   // 🧠 31차 — 2.5D 가 실제로 걸리는 사진 컷 수(패럴랙스 · 오빗) → 칩이 '분리 강(깊이 윤곽 + 광원 스윕)' 과 '폴백 약(타원)' 을 컷 수로 구분
             for (var i = 0; i < n && look.DualLayer; i++)
                 if (!cards[i].IsVideo && MotionFilterCompiler.IsDualLayerKey(PhotoStoryComposer.InCutMotionKey(cards, i))) dualCuts++;

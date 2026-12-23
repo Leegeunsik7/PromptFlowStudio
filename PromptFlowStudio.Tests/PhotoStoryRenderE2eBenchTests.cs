@@ -106,10 +106,13 @@ public sealed class PhotoStoryRenderE2eBenchTests
                             DurationProber = static async (f, v, c) => (await MediaProbeCache.Shared.GetAsync(f, v, c))?.DurationSec,
                             StreamSpecProber = static async (f, v, c) => (await MediaProbeCache.Shared.GetAsync(f, v, c))?.Spec,
                         };
+                    // 🔗 32차 — 앱 기본(기본 실행기)은 공동 분석(사진당 ffmpeg 1회) · PFS_BENCH_JOINT=0 = 종전 개별 분석기 2개(대조용)
+                    var jointOn = Environment.GetEnvironmentVariable("PFS_BENCH_JOINT") != "0";
                     var service = new PhotoStoryService(() => ff, traced, stitcher)   // 캐시 끔 · GPU 라우팅 실행기 · 앱 기본과 같은 분석기
                     {
-                        FocalAnalyzer = static (f, img, dir, c) => ImageFocalPointAnalyzer.AnalyzeFileAsync(f, img, dir, c),
-                        ToneAnalyzer = static (f, media, dir, c) => SceneColorHarmonizer.AnalyzeFileAsync(f, media, dir, c),
+                        FocalAnalyzer = jointOn ? null : static (f, img, dir, c) => ImageFocalPointAnalyzer.AnalyzeFileAsync(f, img, dir, c),
+                        ToneAnalyzer = jointOn ? null : static (f, media, dir, c) => SceneColorHarmonizer.AnalyzeFileAsync(f, media, dir, c),
+                        JointAnalyzer = jointOn ? static (f, img, dir, c) => PhotoStoryJointAnalyzer.AnalyzeFileAsync(f, img, dir, c) : null,
                         DeliveryProber = static (f, path, c) => PhotoStoryDeliveryGate.ProbeFileAsync(f, path, c),
                     };
                     // 앱 기본(기본 실행기)과 같은 토글 — 이름으로 찾아 없으면 무시(이전 커밋 빌드에서도 같은 파일로 기준값 측정)
@@ -123,7 +126,7 @@ public sealed class PhotoStoryRenderE2eBenchTests
                     trace.Enqueue("== end @" + t0.Elapsed.TotalSeconds.ToString("0.00", Inv));
                     Assert.True(res.Ok, pr.Name + ": " + res.Message);
                     times[pr.Name].Add(sw.Elapsed.TotalSeconds);
-                    if (r == 0) report.Append(pr.Name).Append(" msg=").Append(res.Message).Append('\n');
+                    if (r == 0) report.Append(pr.Name).Append(" joint=").Append(service.LastJointAnalysisRuns.ToString(Inv)).Append(" msg=").Append(res.Message).Append('\n');
                 }
             }
             report.Append("encoder=").Append(gpu.ActiveEncoder);

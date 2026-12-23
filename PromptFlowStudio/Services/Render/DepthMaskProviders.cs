@@ -36,7 +36,17 @@ public sealed class EllipseDepthMaskProvider : IDepthMaskProvider
 /// </summary>
 public sealed class SidecarDepthMapProvider : IDepthMaskProvider
 {
-    public static SidecarDepthMapProvider Instance { get; } = new();
+    /// <summary>기본 공급자 — 사진 옆 사이드카 → 🗂 32차 깊이 맵 캐시(<see cref="DepthSidecarStore.DefaultDir"/>).</summary>
+    public static SidecarDepthMapProvider Instance { get; } = new(DepthSidecarStore.DefaultDir());
+
+    /// <param name="cacheDir">🗂 32차 깊이 맵 캐시 폴더(<see cref="DepthSidecarStore"/> 규약). null = 사진 옆 사이드카만(종전).</param>
+    public SidecarDepthMapProvider(string? cacheDir = null) => CacheDir = cacheDir;
+
+    /// <summary>깊이 맵 캐시 폴더(null = 조회 안 함).</summary>
+    public string? CacheDir { get; }
+
+    /// <summary>사진 옆 사이드카 우선 → 캐시. 없으면 null(타원 폴백).</summary>
+    public string? Find(string? imagePath) => FindSidecar(imagePath) ?? DepthSidecarStore.FindCached(CacheDir, imagePath);
     /// <summary>사이드카 파일 이름 접미사 후보(앞쪽 우선).</summary>
     public static readonly string[] Suffixes = { ".depth.png", "_depth.png", ".depth.jpg", "_depth.jpg" };
     public string Name => "사이드카 깊이 맵";
@@ -63,7 +73,7 @@ public sealed class SidecarDepthMapProvider : IDepthMaskProvider
     }
 
     public Task<string?> TryGetDepthMapAsync(string ffmpegPath, string imagePath, string workDir, CancellationToken ct)
-        => Task.FromResult(ct.IsCancellationRequested ? null : FindSidecar(imagePath));
+        => Task.FromResult(ct.IsCancellationRequested ? null : Find(imagePath));
 }
 
 /// <summary>🧠 깊이 맵 → 이중 레이어 마스크 소스 체인(<see cref="StillMotionStyle.DepthMaskChain"/>) 조립기.</summary>
