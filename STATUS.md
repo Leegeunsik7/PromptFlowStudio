@@ -1,20 +1,20 @@
-# STATUS (2026-12-24) 📸 포토 스토리 35차 — 로컬 깊이 모델 우선 · 휴리스틱 폴백 · 모델 칸 3레이어 · 속도 후보 미채택
+# STATUS (2026-12-24) 📸 포토 스토리 36차 — 실 깊이 모델(V2 Small · CUDA) 검증 · 러너 CUDA 로드 수정 · 입력 준비 병렬화 기각
 ## 기준
-- 33~34차 a89a709 · 79f948f · 56f2be2 push 완료(master = origin/master = origin/main = 56f2be2) · 35차 bad8185 = 코드 · 스크립트 · 테스트 · **push 안 함**
-## 깊이 모델 연동(`LocalDepthModel.cs` · `scripts/depth_anything_v2.py` · `make_depth_maps.ps1`)
-- 조회 순서: 사진 옆 사이드카 → 캐시 모델 칸(`depth_….model.depth.png` + `.model.json`) → 휴리스틱 칸(`depth_….depth.png`) → 타원. 두 칸은 서로 덮어쓰지 않음
-- 켜는 조건: `PFS_DEPTH_PYTHON` · `PFS_DEPTH_SCRIPT` · `PFS_DEPTH_MODEL` 셋 다 존재(스크립트 `-Python` `-Model` · 선택 `-ModelId` `-Device` `-NoFp16`) · 앱 렌더 경로는 모델을 부르지 않음
-- 출처 반영: 모델 칸 컷 캐시 키에 `|src:model` · 메타 `modelTag`(ID · 파일 크기 · 수정 시각 · fp16) 불일치 = 모델 칸 재생성 → 그 컷 키만 변경. 휴리스틱 · 사이드카 키는 종전 그대로
-- 스크립트 실측 5종: 모델 성공 2/2(2.26초) · 같은 모델 재실행 건너뜀 2 · 모델 ID 교체 재생성 2 · 깨진 모델 → 휴리스틱 2(1.34초) · 미설정 → 휴리스틱 2
-- **한계: 이 PC 에 Depth Anything 모델 없음 · onnxruntime CPU 전용** — 위 실측은 배관 검증용 124바이트 ONNX(밝기 평균). 실모델 · CUDA · FP16 · 화질 미검증 · V2 Small = Apache-2.0, Base/Large = CC-BY-NC-4.0
-## 엔진(`MotionFilterCompiler.cs` · `PhotoStoryComposer.cs`)
-- 모델 칸 깊이 맵만 전경 · 중경 · 배경 3레이어(중경 +0.015 · 전경 +0.03 · 구간 마스크 38~89 / 115~166 · 레이어별 궤적 추적). 실 이미지 1장 프레임 비교에서 2레이어보다 이중 윤곽 감소(휴리스틱 맵을 모델 칸 이름으로 빌린 측정)
-- 타원 · 2레이어 깊이 컷 그래프 = 34차와 문자열까지 동일(덤프 비교 일치) → 기존 컷 캐시 유지 · 광원 스윕은 그래프 안 실측으로 바닥값 0 확인, 식 변경 없음
-- 속도 후보 **미채택**(배경 1/2 해상도 + 스윕 회색조): 제품 인자 6회 교차 CPU +8.9% · +5.1%(합성 사진 · 인코딩 포함) / +4.8% · −1.3%(실 이미지 · 필터만). 출력이 비트 단위로 같은 대조쌍이 −5.5% · +23.7% → 잡음이 효과보다 큼
-- 3레이어 비용: 2레이어 대비 CPU +39.8%(실 이미지 · 필터만) · +11.8%(합성 · 인코딩 포함) — 같은 잡음 조건
+- 35차 bad8185 · 22e598e push 완료(master = origin/master = origin/main = 22e598e) · 36차 f06b236 = 러너 스크립트 수정 · **push 안 함**
+## 1단계 — 35차 전수 실패 2건 격리
+- `ServiceLifecycleTests.InteractiveReactionEngine_ReconnectThenDisconnect…` · `LocalVlmHttpClientTests.Timeout_ReturnsNull…`: 저병렬(`MaxCpuCount=2` · `MaxParallelThreads=2`) 묶음 85/85 1회 + 2건 단독 2/2 × 5회 통과 → 판정 = 다른 세션 부하 경합(코드 무수정) · 이번 전수에서도 통과
+## 2단계 — Depth Anything V2 Small ONNX 실검증(원본 `외관촬영` 9컷 · RTX 5050 8151 MiB)
+- 환경: 전용 venv(onnxruntime-gpu 1.32.0 + pip CUDA/cuDNN) · 모델 onnx-community/depth-anything-v2-small(apache-2.0) `model_fp16.onnx` · `model.onnx`
+- **결함 수정(f06b236)**: `ort.preload_dlls()` 없으면 CUDA 로드 실패 → 조용히 CPU(2.585초/장). 호출 후 CUDAExecutionProvider(0.059초 · fp16 파일 0.032초/장, 518×770 정상 상태)
+- 모델 칸 9/9 생성 · 실패 0: fp16 파일 10.48초 · VRAM 피크 468 MiB / fp32 파일 13.46초 · 1232 MiB · 두 파일 출력 차 평균 0.07~0.24(8비트)
+- 마스터 렌더(다른 세션 부하 중 CPU 97~100%): 휴리스틱 21.76초 · 모델 20.47초 · 둘 다 533/533 프레임 · −14.1 LUFS · TP −2.5 dBTP · 납품 통과(재렌더 −14.3 · −3.4)
+- 모델 깊이 컷 5개 = `split=3` · overlay 3 · 구간 38 · 115(3레이어) / 휴리스틱 = overlay 2. 같은 프레임 확대 비교에서 이중 윤곽 사라짐(육안)
+- **표시 한계**: 완료 문구는 두 경우 모두 `🧠 깊이 맵 2.5D 5컷` · 상태는 `사이드카 5컷` — 3레이어 · 모델 출처가 문구로 구분되지 않음(미수정)
+- 캐시 키: 깊이 없는 컷 00 · 04 · 08 인자는 두 렌더에서 출력 폴더 경로만 다름 · `|src:model` 분리는 35차 단위 테스트 통과로 확인(실 렌더 키 직접 대조는 안 함)
+- 3레이어 비용(제품 인자 단독 ABBA 2라운드 · 컷 02): CPU 중앙값 5.969 → 6.617초 · 실시간 2.045 → 2.332초. 렌더 중 컷당 11.5~12.0초는 동시 실행 경합
+## 3단계 — 개선 1건 시도: 깊이 입력 PNG 준비 병렬화(직렬 → 최대 4) **기각 · 롤백**
+- 병목 선정: 깊이 일괄 10.48초 중 입력 준비 직렬 2.14~2.32초(단독 병렬 0.93~1.29초 · 출력 다이제스트 동일) · 러너 4.59~5.19초 / 제품 경로 ABBA 3라운드(실모델 · 9컷): 직렬 중앙값 8.52(7.62~11.28) · 병렬 8.07(6.67~11.05)초 — 차 0.45초 < 같은 방식 안 편차 3.6초 · 측정 중 CPU 91% · 다른 testhost 존재(유휴 아님)
 ## 검증
-- Release `-warnaserror` 0W/0E · 35차 테스트 20/20(`MaxCpuCount=2` · `MaxParallelThreads=2` · 실 ffmpeg)
-- 전수 xUnit **100% 미달**: 1차 2774/2779(31분 52초) · 2차 2777/2779(37분 10초). 실패는 타임아웃 · HTTP 취소 계열, 단독 재실행 5/5 · 2/2 통과(1차의 35차 테스트 1건은 시간 상한 단언 수정)
-- 2회 모두 실패 `ServiceLifecycleTests.InteractiveReactionEngine_ReconnectThenDisconnect…` · 2차만 `LocalVlmHttpClientTests.Timeout_ReturnsNull…` — 손대지 않은 코드, 원인은 다른 세션 부하로 추정(미확정)
-## 다음
-- Depth Anything V2 Small ONNX + onnxruntime-gpu 전용 venv 설치 후 실모델 화질 · VRAM · 3레이어 구간 값 검증 · 유휴 PC 에서 전수 재실행과 속도 A/B 재측정
+- Release `-warnaserror` 0W/0E(롤백 후 재빌드) · 전수 xUnit **2779/2779**(38분 46초 · 실 ffmpeg)
+## 다음 루프용 1줄 인계
+- 병목 1순위 = 깊이 러너 프로세스 기동 + 첫 추론(4.6~5.2초 중 정상 추론 ≈ 0.1초/장) · 36차 판정 = 러너 CUDA 수정 유지(f06b236) / 입력 준비 병렬화 롤백 · VRAM 여백 ≈ 7683 MiB(fp16 피크 468 / 8151)
