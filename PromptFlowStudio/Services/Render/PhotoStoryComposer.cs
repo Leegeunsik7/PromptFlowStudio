@@ -901,7 +901,11 @@ public static class PhotoStoryComposer
         var key = NormalizeMotionKey(motionKey);
         var style = ease.Enabled ? look.MotionStyle with { Ease = ease } : look.MotionStyle;
         if (!string.IsNullOrWhiteSpace(depthMapPath) && look.DualLayer && MotionFilterCompiler.IsDualLayerKey(key))
-            style = style with { DepthMaskChain = DepthMaskChain.Build(depthMapPath, w, h, fill, tracked ? focal.X : 0.5, tracked ? focal.Y : 0.5, imagePath) };   // 📐 비율 불일치 = 원본 비율로 정규화
+            style = style with
+            {
+                DepthMaskChain = DepthMaskChain.Build(depthMapPath, w, h, fill, tracked ? focal.X : 0.5, tracked ? focal.Y : 0.5, imagePath),   // 📐 비율 불일치 = 원본 비율로 정규화
+                DepthLayers = DepthSidecarStore.SourceOf(depthMapPath) == DepthMapSource.Model ? 3 : 0,   // 🧠 35차 — 모델 칸 깊이 맵만 전경 · 중경 · 배경 3레이어
+            };
         var motion = MotionFilterCompiler.CompileStill(key, w, h, MotionFilterCompiler.StandardFps, d, cx, cy, style);
         if (motion is null) return null;
         var frames = MotionFilterCompiler.StillFrameCount(d, MotionFilterCompiler.StandardFps).ToString(Inv);
@@ -1638,7 +1642,10 @@ public sealed class PhotoStoryService
             fp = slotTag + "|" + sfp;
         }
         if (depthMap is null) return PhotoStoryCutCache.ComputeKey(fp, args, media, clipPath);
-        return PhotoStoryCutCache.ContentFingerprint(depthMap) is { } dfp ? PhotoStoryCutCache.ComputeKey(fp + "|depth:" + dfp, args, media, clipPath) : null;
+        if (PhotoStoryCutCache.ContentFingerprint(depthMap) is not { } dfp) return null;
+        // 🧠 35차 — 깊이 출처: 모델 칸이면 출처 표지를 키에 싣는다(휴리스틱 · 사이드카는 종전 키 그대로 = 기존 캐시 유지). 모델을 바꾸면 깊이 맵 내용 해시가 달라져 그 컷만 다시 렌더된다
+        var src = DepthSidecarStore.SourceOf(depthMap) == DepthMapSource.Model ? "|src:" + DepthSidecarStore.SourceTag(DepthMapSource.Model) : "";
+        return PhotoStoryCutCache.ComputeKey(fp + "|depth:" + dfp + src, args, media, clipPath);
     }
 
     /// <summary>

@@ -7,7 +7,8 @@ namespace PromptFlowStudio.Services.Render;
 /// 🗂 32차 — 깊이 맵 캐시 경로 규약. 원본 사진 폴더를 건드리지 않고(원본 경로 유지) 깊이 맵을 앱 데이터 폴더에 둔다.
 /// 경로 = <c>{캐시 폴더}/depth_{사진 내용 SHA-256 앞 32자}_{바이트 수}.depth.png</c> — 사진 내용이 같으면 경로가 같고(이름 · 폴더 이동 무관), 바뀌면 다른 경로(자동 무효화).
 /// 캐시 폴더 = 환경변수 <c>PFS_DEPTH_DIR</c> · 없으면 <c>%LOCALAPPDATA%/PromptFlowStudio/depth-maps</c>(컷 캐시 LRU 정리 대상 밖).
-/// 조회 순서(<see cref="SidecarDepthMapProvider"/>): 사진 옆 사이드카 → 이 캐시. 외부 깊이 모델 출력도 <see cref="CachePathFor"/> 이름으로 넣으면 그대로 쓰인다.
+/// 조회 순서(<see cref="SidecarDepthMapProvider"/>): 사진 옆 사이드카 → 이 캐시의 모델 칸(🧠 35차 <see cref="ModelCachePathFor"/>) → 휴리스틱 칸(<see cref="CachePathFor"/>).
+/// 외부 깊이 모델 출력을 손으로 넣을 때는 모델 칸 이름을 쓴다(휴리스틱 칸 이름으로 넣어도 쓰이지만 출처가 휴리스틱으로 기록된다).
 /// </summary>
 public static class DepthSidecarStore
 {
@@ -15,6 +16,56 @@ public static class DepthSidecarStore
     public const string DirEnvVar = "PFS_DEPTH_DIR";
     public const string FilePrefix = "depth_";
     public const string FileSuffix = ".depth.png";
+    /// <summary>
+    /// 🧠 35차 — 로컬 깊이 모델 출력 칸. 같은 사진의 휴리스틱 칸(<see cref="FileSuffix"/>)과 이름이 달라 서로 덮어쓰지 않고, 조회는 모델 칸이 우선한다
+    /// (<c>depth_{hex32}_{len}.model.depth.png</c> + 출처 메타 <c>depth_{hex32}_{len}.model.json</c>). 모델 파일을 지우면 휴리스틱 칸으로 되돌아간다.
+    /// </summary>
+    public const string ModelFileSuffix = ".model.depth.png";
+    public const string ModelMetaSuffix = ".model.json";
+
+    /// <summary>모델 칸 경로(존재 여부 무관). 폴더 · 지문 불가 = null.</summary>
+    public static string? ModelCachePathFor(string? cacheDir, string? imagePath)
+        => string.IsNullOrWhiteSpace(cacheDir) || FileNameFor(imagePath) is not { } name ? null : Path.Combine(cacheDir, name[..^FileSuffix.Length] + ModelFileSuffix);
+
+    /// <summary>모델 칸 깊이 맵 경로 → 출처 메타 경로(<see cref="ModelMetaSuffix"/>). 모델 칸 이름이 아니면 null.</summary>
+    public static string? ModelMetaPathFor(string? modelDepthPath)
+        => modelDepthPath is not null && modelDepthPath.EndsWith(ModelFileSuffix, StringComparison.OrdinalIgnoreCase) ? modelDepthPath[..^ModelFileSuffix.Length] + ModelMetaSuffix : null;
+
+    /// <summary>모델 칸에 있는 깊이 맵(존재 · 비어 있지 않음) — 없으면 null. 예외 격리.</summary>
+    public static string? FindCachedModel(string? cacheDir, string? imagePath)
+    {
+        try
+        {
+            if (ModelCachePathFor(cacheDir, imagePath) is not { } p) return null;
+            var fi = new FileInfo(p);
+            return fi.Exists && fi.Length > 0 ? fi.FullName : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return null; }
+    }
+
+    /// <summary>
+    /// 깊이 맵 경로 → 출처(파일 이름 규약만 본다 · 입출력 없음). 캐시 이름(<c>depth_…</c>)의 모델 칸 = <see cref="DepthMapSource.Model"/> ·
+    /// 휴리스틱 칸 = <see cref="DepthMapSource.Heuristic"/> · 그 외(사진 옆 사이드카 · 다른 공급자) = <see cref="DepthMapSource.Sidecar"/> · 없음 = <see cref="DepthMapSource.None"/>.
+    /// </summary>
+    public static DepthMapSource SourceOf(string? depthMapPath)
+    {
+        if (string.IsNullOrWhiteSpace(depthMapPath)) return DepthMapSource.None;
+        var name = depthMapPath.AsSpan(depthMapPath.LastIndexOfAny(DirSeparators) + 1);
+        if (!name.StartsWith(FilePrefix, StringComparison.OrdinalIgnoreCase)) return DepthMapSource.Sidecar;
+        if (name.EndsWith(ModelFileSuffix, StringComparison.OrdinalIgnoreCase)) return DepthMapSource.Model;
+        return name.EndsWith(FileSuffix, StringComparison.OrdinalIgnoreCase) ? DepthMapSource.Heuristic : DepthMapSource.Sidecar;
+    }
+
+    private static readonly char[] DirSeparators = ['/', '\\'];
+
+    /// <summary>출처 표지(캐시 키 · 메타 · 로그) — <c>model</c> · <c>heuristic</c> · <c>sidecar</c> · <c>none</c>.</summary>
+    public static string SourceTag(DepthMapSource source) => source switch
+    {
+        DepthMapSource.Model => "model",
+        DepthMapSource.Heuristic => "heuristic",
+        DepthMapSource.Sidecar => "sidecar",
+        _ => "none",
+    };
 
     /// <summary>기본 캐시 폴더 — 환경변수 우선. 확인 불가 = null(캐시 조회 · 생성 안 함).</summary>
     public static string? DefaultDir()
@@ -66,6 +117,18 @@ public static class DepthSidecarStore
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return null; }
     }
+}
+
+/// <summary>🧠 35차 — 깊이 맵 출처. 컷 캐시 키(모델 = <c>|src:model</c>)와 2.5D 레이어 수(모델 = 3레이어)를 가른다.</summary>
+public enum DepthMapSource
+{
+    None = 0,
+    /// <summary>사진 옆 사이드카 · 사용자 공급자(출처 미상의 외부 깊이 맵).</summary>
+    Sidecar = 1,
+    /// <summary>캐시 휴리스틱 칸(<see cref="HeuristicDepthMapGenerator"/>).</summary>
+    Heuristic = 2,
+    /// <summary>캐시 모델 칸(<see cref="LocalDepthModelGenerator"/> — 로컬 무료 깊이 모델).</summary>
+    Model = 3,
 }
 
 /// <summary>깊이 맵 일괄 생성 결과 — 새로 만든 수 · 이미 있던 수(사진 옆 또는 캐시) · 실패 수.</summary>

@@ -20,6 +20,11 @@ public readonly record struct StillMotionStyle(bool Dynamic, bool Handheld)
     /// </summary>
     public string? DepthMaskChain { get; init; }
     /// <summary>
+    /// 🧠 35차 — 깊이 맵 컷의 레이어 수. 3 = 전경 · 중경 · 배경(로컬 깊이 모델 출력처럼 윤곽이 정밀한 깊이 맵 — <see cref="DepthMapSource.Model"/>) ·
+    /// 그 외(0 · 2) = 전경 · 배경 2레이어(휴리스틱 · 사이드카). <see cref="DepthMaskChain"/> 이 없으면 무시(타원).
+    /// </summary>
+    public int DepthLayers { get; init; }
+    /// <summary>
     /// 🎚 31차 — 컷 경계 속도를 잇는 가감속(<see cref="CutEase"/>). 컷 전체 진행도로 움직이는 모션(줌 인/아웃 · 다이내믹 오빗/패럴랙스)에만 걸린다.
     /// <c>default</c>(꺼짐) = 종전 식과 문자열까지 동일.
     /// </summary>
@@ -570,7 +575,7 @@ public static class MotionFilterCompiler
             x = "clip(" + x + "+iw*" + Num(HandheldAmpX) + "*(sin(2*PI*on/" + Num(HandheldPeriodX1 * fps) + ")+0.5*sin(2*PI*on/" + Num(HandheldPeriodX2 * fps) + "+1.3)),0,iw-iw/zoom)";
             y = "clip(" + y + "+ih*" + Num(HandheldAmpY) + "*(sin(2*PI*on/" + Num(HandheldPeriodY1 * fps) + "+0.7)+0.5*sin(2*PI*on/" + Num(HandheldPeriodY2 * fps) + "+2.1)),0,ih-ih/zoom)";
         }
-        if (dual) return CompileDualLayer(z, x, y, p, n, width & ~1, height & ~1, fps, fx, fy, style.DepthMaskChain);
+        if (dual) return CompileDualLayer(z, x, y, p, n, width & ~1, height & ~1, fps, fx, fy, style.DepthMaskChain, style.DepthLayers);
         var f = new StringBuilder(z.Length + x.Length + y.Length + 160);
         f.Append("zoompan=z='").Append(z).Append("':x='").Append(x).Append("':y='").Append(y).Append("':d=").Append(n).Append(":s=")
          .Append((width & ~1).ToString(Inv)).Append('x').Append((height & ~1).ToString(Inv)).Append(":fps=").Append(Num(fps));
@@ -670,39 +675,72 @@ public static class MotionFilterCompiler
     /// [배경] 원래 궤적 + 얕은 <c>gblur</c>(피사계 심도) / [전경] 같은 궤적 × 컷 전체 추가 배율 → 저해상도 타원 마스크(<c>alphamerge</c>)로 전경을 배경 위에 합성.
     /// 같은 x/y 식이 줌에 비례해 이동량이 달라지므로 피사체가 배경보다 빠르게 움직여 깊이감이 생긴다. GPU·VRAM 미사용.
     /// </summary>
-    private static string CompileDualLayer(string z, string x, string y, string p, string n, int w, int h, double fps, double fx, double fy, string? depthMaskChain = null)
+    private static string CompileDualLayer(string z, string x, string y, string p, string n, int w, int h, double fps, double fx, double fy, string? depthMaskChain = null, int depthLayers = 0)
     {
-        var size = w.ToString(Inv) + "x" + h.ToString(Inv);
+        string ws = w.ToString(Inv), hs = h.ToString(Inv);
+        var size = ws + "x" + hs;
         var tailFps = ":fps=" + Num(fps);
         int mw = Math.Max(16, (w / DualMaskDownscale) & ~1), mh = Math.Max(16, (h / DualMaskDownscale) & ~1);
+        var maskSize = mw.ToString(Inv) + "x" + mh.ToString(Inv);
         var frames = int.Parse(n, Inv);
         var fgZoom = "(" + z + ")*(1+" + Num(DualLayerFgPush) + "*" + p + ")";
-        var sb = new StringBuilder(z.Length * 3 + x.Length * 3 + y.Length * 3 + 640 + (depthMaskChain?.Length ?? 0));
-        sb.Append("split=2[pdb][pdf];[pdb]zoompan=z='").Append(z).Append("':x='").Append(x).Append("':y='").Append(y)
-          .Append("':d=").Append(n).Append(":s=").Append(size).Append(tailFps).Append(",gblur=sigma=").Append(Num(DualLayerBgBlurSigma)).Append(":steps=1,setsar=1,format=yuv420p[pdbo];")
-          .Append("[pdf]zoompan=z='").Append(fgZoom).Append("':x='").Append(x).Append("':y='").Append(y)
+        var depth = IsSafeDepthMaskChain(depthMaskChain);   // 🛡 없음 · 그래프를 깨는 체인(라벨 · 체인 구분자 노출) = 타원 폴백
+        var three = depth && depthLayers >= 3;
+        var sb = new StringBuilder(z.Length * 5 + x.Length * 5 + y.Length * 5 + 960 + (depthMaskChain?.Length ?? 0));
+        // 35차 측정 메모 — 배경을 1/2 해상도로 줌/팬 + 확대하는 안과 스윕을 회색조에서 만드는 안은 제품 인자 A/B 에서 이득이 잡음 범위(같은 그래프끼리도 ±24%)라 채택하지 않았다:
+        //    타원 · 2레이어 깊이 컷 그래프는 34차와 문자열까지 같다(컷 캐시 유지). 3레이어(모델 칸 깊이 맵)만 새 그래프다.
+        sb.Append(three ? "split=3[pdb][pdn][pdf];" : "split=2[pdb][pdf];")
+          .Append("[pdb]zoompan=z='").Append(z).Append("':x='").Append(x).Append("':y='").Append(y)
+          .Append("':d=").Append(n).Append(":s=").Append(size).Append(tailFps).Append(",gblur=sigma=").Append(Num(DualLayerBgBlurSigma)).Append(":steps=1,setsar=1,format=yuv420p[pdbo];");
+        var midZoom = "(" + z + ")*(1+" + Num(DualLayerMidPush) + "*" + p + ")";
+        if (three)
+            sb.Append("[pdn]zoompan=z='").Append(midZoom).Append("':x='").Append(x).Append("':y='").Append(y)
+              .Append("':d=").Append(n).Append(":s=").Append(size).Append(tailFps).Append(",setsar=1,format=yuva420p[pdno];");
+        sb.Append("[pdf]zoompan=z='").Append(fgZoom).Append("':x='").Append(x).Append("':y='").Append(y)
           .Append("':d=").Append(n).Append(":s=").Append(size).Append(tailFps).Append(",setsar=1,format=yuva420p[pdfo];");
-        if (!IsSafeDepthMaskChain(depthMaskChain))   // 🛡 없음 · 그래프를 깨는 체인(라벨 · 체인 구분자 노출) = 타원 폴백
+        if (!depth)
         {
-            sb.Append("color=c=black:s=").Append(mw.ToString(Inv)).Append('x').Append(mh.ToString(Inv)).Append(":r=").Append(Num(fps)).Append(":d=").Append(Num(frames / fps + 1))
-              .Append(",format=gray,geq=lum='").Append(DualLayerMaskExpr(fx, fy)).Append("',scale=").Append(w.ToString(Inv)).Append(':').Append(h.ToString(Inv)).Append(":flags=bicubic[pdm];");
-        }
-        else
-        {
-            // 🧠 깊이 맵 마스크 — 캔버스 좌표 깊이 프레임을 전경과 '같은' zoompan 궤적으로 저해상도(1/12) 추적 → 페더 블러 → 업스케일.
-            //    마스크가 피사체 윤곽을 따라 함께 움직여 타원보다 정확하다. 저해상도 zoompan 이라 추가 비용은 타원 geq 와 같은 수준(VRAM 0).
-            sb.Append(depthMaskChain).Append(",format=gray,zoompan=z='").Append(fgZoom).Append("':x='").Append(x).Append("':y='").Append(y)
-              .Append("':d=").Append(n).Append(":s=").Append(mw.ToString(Inv)).Append('x').Append(mh.ToString(Inv)).Append(tailFps)
-              .Append(",format=gray,gblur=sigma=").Append(Num(DepthMaskFeatherSigma)).Append(":steps=1,split=2[pdml][pdsl];[pdml]scale=").Append(w.ToString(Inv)).Append(':').Append(h.ToString(Inv)).Append(":flags=bicubic[pdm];")
-              // 🧠 31차 — 같은 저해상도 깊이 마스크 × 대각 가우시안 띠 = 전경에만 실리는 광원 스윕 레이어(색차 128 = 중립 · 회색조 → yuv420p 는 값 그대로: 실측 0 → 0 · 255 → 255)
-              .Append("[pdsl]format=yuv420p,geq=lum='").Append(DepthSweepExpr(frames / fps)).Append("':cb=128:cr=128,scale=").Append(w.ToString(Inv)).Append(':').Append(h.ToString(Inv)).Append(":flags=bilinear[pdsw];")
-              .Append("[pdfo][pdm]alphamerge[pdfa];[pdbo][pdfa]overlay=0:0:shortest=1,setsar=1,format=yuv420p[pdc];[pdc][pdsw]blend=c0_mode=screen:c0_opacity=").Append(Num(DepthSweepOpacity))
-              .Append(LumaOnlyChromaKeep).Append(":shortest=1,setsar=1,format=yuv420p");
+            sb.Append("color=c=black:s=").Append(maskSize).Append(":r=").Append(Num(fps)).Append(":d=").Append(Num(frames / fps + 1))
+              .Append(",format=gray,geq=lum='").Append(DualLayerMaskExpr(fx, fy)).Append("',scale=").Append(ws).Append(':').Append(hs).Append(":flags=bicubic[pdm];")
+              .Append("[pdfo][pdm]alphamerge[pdfa];[pdbo][pdfa]overlay=0:0:shortest=1,setsar=1,format=yuv420p");
             return sb.ToString();
         }
-        sb.Append("[pdfo][pdm]alphamerge[pdfa];[pdbo][pdfa]overlay=0:0:shortest=1,setsar=1,format=yuv420p");
+        // 🧠 깊이 맵 마스크 — 캔버스 좌표 깊이 프레임을 그 레이어와 '같은' zoompan 궤적으로 저해상도(1/12) 추적 → 페더 블러 → 업스케일.
+        //    마스크가 피사체 윤곽을 따라 함께 움직여 타원보다 정확하다. 저해상도 zoompan 이라 추가 비용은 타원 geq 와 같은 수준(VRAM 0).
+        sb.Append(depthMaskChain).Append(",format=gray,");
+        if (three)
+        {
+            // 🧠 35차 — 3레이어: 깊이 값을 구간 곡선(lut)으로 잘라 레이어마다 '거의 0 또는 1'인 알파를 만든다 → 중간 깊이에서 두 궤적이 반반 섞여 생기던 이중 윤곽이 경계 페더 폭으로 줄어든다.
+            //    중경 마스크는 중경 궤적, 전경 마스크는 전경 궤적으로 따로 추적한다(레이어와 마스크가 같은 화소를 가리키게).
+            sb.Append("split=2[pdd1][pdd2];[pdd1]zoompan=z='").Append(midZoom).Append("':x='").Append(x).Append("':y='").Append(y)
+              .Append("':d=").Append(n).Append(":s=").Append(maskSize).Append(tailFps)
+              .Append(",format=gray,lut=y='").Append(DepthLayerAlphaExpr(DepthMidLow, DepthMidHigh)).Append("',gblur=sigma=").Append(Num(DepthMaskFeatherSigma))
+              .Append(":steps=1,scale=").Append(ws).Append(':').Append(hs).Append(":flags=bicubic[pdnm];[pdd2]");
+        }
+        sb.Append("zoompan=z='").Append(fgZoom).Append("':x='").Append(x).Append("':y='").Append(y).Append("':d=").Append(n).Append(":s=").Append(maskSize).Append(tailFps).Append(",format=gray");
+        if (three) sb.Append(",lut=y='").Append(DepthLayerAlphaExpr(DepthFgLow, DepthFgHigh)).Append('\'');
+        sb.Append(",gblur=sigma=").Append(Num(DepthMaskFeatherSigma)).Append(":steps=1,split=2[pdml][pdsl];[pdml]scale=").Append(ws).Append(':').Append(hs).Append(":flags=bicubic[pdm];")
+          // 🧠 31차 — 같은 저해상도 깊이 마스크 × 대각 가우시안 띠 = 전경에만 실리는 광원 스윕 레이어(색차 128 = 중립 · 회색조 → yuv420p 는 값 그대로: 실측 0 → 0 · 255 → 255 —
+          //    35차 재확인: 그래프 안 스윕 레이어 최솟값 0 · 스윕 0 고정 시 합성 전후 평균 휘도 동일). 3레이어에서는 전경 구간 마스크를 쓰므로 빛이 전경 레이어에만 실린다.
+          .Append("[pdsl]format=yuv420p,geq=lum='").Append(DepthSweepExpr(frames / fps)).Append("':cb=128:cr=128,scale=").Append(ws).Append(':').Append(hs).Append(":flags=bilinear[pdsw];");
+        if (three) sb.Append("[pdno][pdnm]alphamerge[pdna];[pdbo][pdna]overlay=0:0:shortest=1[pdc1];[pdfo][pdm]alphamerge[pdfa];[pdc1][pdfa]overlay=0:0:shortest=1,setsar=1,format=yuv420p[pdc];");
+        else sb.Append("[pdfo][pdm]alphamerge[pdfa];[pdbo][pdfa]overlay=0:0:shortest=1,setsar=1,format=yuv420p[pdc];");
+        sb.Append("[pdc][pdsw]blend=c0_mode=screen:c0_opacity=").Append(Num(DepthSweepOpacity)).Append(LumaOnlyChromaKeep).Append(":shortest=1,setsar=1,format=yuv420p");
         return sb.ToString();
     }
+
+    /// <summary>🧠 35차 — 3레이어 중경 추가 배율(전경 <see cref="DualLayerFgPush"/> 의 절반 → 배경 &lt; 중경 &lt; 전경 순으로 빨라진다 · 인접 레이어 차 1080p 최대 ~22px).</summary>
+    public const double DualLayerMidPush = 0.015;
+    /// <summary>🧠 35차 — 3레이어 깊이 구간(0..255 · 흰색 = 가까움): 중경 알파 0 → 1 구간 · 전경 알파 0 → 1 구간. 구간 폭(51 = 0.2)이 깊이 방향 페더다.</summary>
+    public const int DepthMidLow = 38, DepthMidHigh = 89, DepthFgLow = 115, DepthFgHigh = 166;
+
+    /// <summary>C# 기준 구현 — 깊이 값(0..255) → 레이어 알파(0..255 · <paramref name="low"/> 이하 0 · <paramref name="high"/> 이상 255 · 사이 선형). <see cref="DepthLayerAlphaExpr"/> 와 1:1.</summary>
+    public static double DepthLayerAlpha(double depth, int low, int high)
+        => high <= low ? (depth >= high ? 255 : 0) : Math.Clamp((Math.Clamp(depth, 0, 255) - low) * 255.0 / (high - low), 0, 255);
+
+    /// <summary>레이어 알파 lut 식(<c>val</c> = 깊이 값).</summary>
+    public static string DepthLayerAlphaExpr(int low, int high)
+        => "clip((val-" + low.ToString(Inv) + ")*255/" + Math.Max(1, high - low).ToString(Inv) + ",0,255)";
 
     /// <summary>
     /// 🛡 깊이 마스크 소스 체인 안전 검사 — <c>movie=</c> 로 시작하는 무라벨 단일 체인만 통과. 따옴표 밖의 <c>[ ] ;</c>(라벨 · 체인 구분자)나

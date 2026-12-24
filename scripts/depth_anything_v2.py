@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Local depth model runner for PromptFlow Studio (35th pass).
+
+Runs a monocular depth ONNX model (default target: Depth Anything V2 Small, Apache-2.0)
+over a batch of RGB PNG files and writes 8-bit grayscale depth PNGs (white = near).
+No network access, no paid API. Dependencies (in a dedicated venv): numpy, pillow, onnxruntime
+(onnxruntime-gpu for CUDA).
+
+Contract with LocalDepthModelGenerator (C#):
+  --manifest  UTF-8 TSV, one "input.png<TAB>output.png" per line (inputs are already decoded by ffmpeg)
+  --model     path to the .onnx file
+  --device    auto | cuda | cpu
+  --width     output width in px (height follows the input aspect ratio, even)
+  --fp16      request FP16 (used only when the model input tensor is float16)
+Exit codes: 0 = model loaded and every listed image was attempted (per-image failures are
+reported on stdout and simply leave no output file), 2 = dependency or model load failure,
+3 = bad arguments. The caller validates every output file and falls back to the heuristic
+generator for anything missing.
+
+License note: Depth Anything V2 Small is Apache-2.0. The Base/Large/Giant checkpoints are
+CC-BY-NC-4.0 (non-commercial) - check before using them for delivered work.
+"""
+import argparse
+import os
+import sys
+
+RUNNER_VERSION = "1"
+PATCH = 14
+DEFAULT_SIDE = 518
+MEAN = (0.485, 0.456, 0.406)
+STD = (0.229, 0.224, 0.225)
+
+
+def log(msg):
+    sys.stdout.write(msg + "\n")
+    sys.stdout.flush()
+
+
+def parse_args(argv):
+    ap = argparse.ArgumentParser(description="Depth Anything V2 ONNX batch runner")
+    ap.add_argument("--manifest")
+    ap.add_argument("--input")
+    ap.add_argument("--output")
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
+    ap.add_argument("--width", type=int, default=512)
+    ap.add_argument("--fp16", action="store_true")
+    ap.add_argument("--side", type=int, default=DEFAULT_SIDE, help="short side fed to the model (multiple of 14)")
+    return ap.parse_args(argv)
+
+
+def read_jobs(args):
+    jobs = []
+    if args.manifest:
+        with open(args.manifest, "r", encoding="utf-8-sig") as f:
+            for line in f:
+                line = line.rstrip("\r\n")
+                if not line:
+                    continue
+                parts = line.split("\t")
+                if len(parts) != 2:
+                    raise ValueError("manifest line needs exactly two tab-separated paths")
+                jobs.append((parts[0], parts[1]))
+    elif args.input and args.output:
+        jobs.append((args.input, args.output))
+    return jobs
+
+
+def pick_providers(ort, device):
+    available = ort.get_available_providers()
+    if device != "cpu" and "CUDAExecutionProvider" in available:
+        return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    if device == "cuda":
+        raise RuntimeError("CUDAExecutionProvider not available (install onnxruntime-gpu)")
+    return ["CPUExecutionProvider"]
+
+
+def model_hw(shape, src_w, src_h, side):
+    """Model input (h, w): the static shape if the export fixed it, else short side = `side`, both multiples of 14."""
+    if len(shape) == 4 and isinstance(shape[2], int) and isinstance(shape[3], int) and shape[2] > 0 and shape[3] > 0:
+        return shape[2], shape[3]
+    scale = side / float(min(src_w, src_h))
+    w = max(PATCH, int(round(src_w * scale / PATCH)) * PATCH)
+    h = max(PATCH, int(round(src_h * scale / PATCH)) * PATCH)
+    limit = side * 3  # keep extreme panoramas inside 8 GB VRAM
+    if max(w, h) > limit:
+        k = limit / float(max(w, h))
+        w = max(PATCH, int(w * k / PATCH) * PATCH)
+        h = max(PATCH, int(h * k / PATCH) * PATCH)
+    return h, w
+
+
+def normalize_depth(np, d):
+    """Relative inverse depth (larger = nearer) -> uint8, white = near. Robust 1..99 percentile stretch."""
+    d = np.asarray(d, dtype=np.float32)
+    d = np.squeeze(d)
+    if d.ndim != 2:
+        raise ValueError("model output is not a 2-D map: shape %s" % (d.shape,))
+    if not np.isfinite(d).all():
+        d = np.nan_to_num(d, nan=0.0, posinf=0.0, neginf=0.0)
+    lo, hi = np.percentile(d, 1.0), np.percentile(d, 99.0)
+    if hi - lo < 1e-6:
+        return np.zeros(d.shape, dtype=np.uint8)
+    return (np.clip((d - lo) / (hi - lo), 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+
+
+def main(argv):
+    try:
+        args = parse_args(argv)
+        jobs = read_jobs(args)
+    except (SystemExit, ValueError, OSError) as ex:
+        if isinstance(ex, SystemExit) and ex.code == 0:
+            return 0
+        log("PFS_DEPTH ERROR bad arguments: %s" % (ex,))
+        return 3
+    if not jobs or args.width < 16 or args.side < PATCH:
+        log("PFS_DEPTH ERROR nothing to do (need --manifest or --input/--output)")
+        return 3
+    if not os.path.isfile(args.model):
+        log("PFS_DEPTH ERROR model file not found")
+        return 2
+    try:
+        import numpy as np
+        import onnxruntime as ort
+        from PIL import Image
+    except ImportError as ex:
+        log("PFS_DEPTH ERROR missing dependency: %s" % (ex,))
+        return 2
+    try:
+        providers = pick_providers(ort, args.device)
+        so = ort.SessionOptions()
+        so.log_severity_level = 3
+        sess = ort.InferenceSession(args.model, sess_options=so, providers=providers)
+        inp = sess.get_inputs()[0]
+        half = "float16" in inp.type
+        dtype = np.float16 if half else np.float32
+        log("PFS_DEPTH RUNNER v%s provider=%s input=%s fp16=%s requested_fp16=%s"
+            % (RUNNER_VERSION, sess.get_providers()[0], inp.type, half, args.fp16))
+    except Exception as ex:  # model load failures come in many types (onnxruntime raises its own)
+        log("PFS_DEPTH ERROR model load failed: %s" % (ex,))
+        return 2
+
+    mean = np.array(MEAN, dtype=np.float32).reshape(1, 1, 3)
+    std = np.array(STD, dtype=np.float32).reshape(1, 1, 3)
+    side = max(PATCH, (args.side // PATCH) * PATCH)
+    bicubic = Image.Resampling.BICUBIC  # Pillow >= 9.1
+    ok = 0
+    for src, dst in jobs:
+        try:
+            with Image.open(src) as im:
+                rgb = im.convert("RGB")
+            w0, h0 = rgb.size
+            mh, mw = model_hw(inp.shape, w0, h0, side)
+            x = np.asarray(rgb.resize((mw, mh), bicubic), dtype=np.float32) / 255.0
+            x = ((x - mean) / std).transpose(2, 0, 1)[None].astype(dtype)
+            out = sess.run(None, {inp.name: x})[0]
+            depth = normalize_depth(np, out)
+            ow = max(16, args.width & ~1)
+            oh = max(16, int(round(ow * h0 / float(w0) / 2.0)) * 2)
+            Image.fromarray(depth).convert("L").resize((ow, oh), bicubic).save(dst, format="PNG")
+            ok += 1
+            log("PFS_DEPTH OK\t%s" % (dst,))
+        except Exception as ex:  # one bad image must not stop the batch
+            try:
+                if os.path.exists(dst):
+                    os.remove(dst)
+            except OSError:
+                pass
+            log("PFS_DEPTH FAIL\t%s\t%s" % (src, ex))
+    log("PFS_DEPTH DONE ok=%d total=%d" % (ok, len(jobs)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

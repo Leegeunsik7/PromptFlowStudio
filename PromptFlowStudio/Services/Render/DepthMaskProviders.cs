@@ -45,8 +45,9 @@ public sealed class SidecarDepthMapProvider : IDepthMaskProvider
     /// <summary>깊이 맵 캐시 폴더(null = 조회 안 함).</summary>
     public string? CacheDir { get; }
 
-    /// <summary>사진 옆 사이드카 우선 → 캐시. 없으면 null(타원 폴백).</summary>
-    public string? Find(string? imagePath) => FindSidecar(imagePath) ?? DepthSidecarStore.FindCached(CacheDir, imagePath);
+    /// <summary>사진 옆 사이드카 우선 → 캐시 모델 칸(🧠 35차) → 캐시 휴리스틱 칸. 없으면 null(타원 폴백).</summary>
+    public string? Find(string? imagePath)
+        => FindSidecar(imagePath) ?? DepthSidecarStore.FindCachedModel(CacheDir, imagePath) ?? DepthSidecarStore.FindCached(CacheDir, imagePath);
     /// <summary>사이드카 파일 이름 접미사 후보(앞쪽 우선).</summary>
     public static readonly string[] Suffixes = { ".depth.png", "_depth.png", ".depth.jpg", "_depth.jpg" };
     public string Name => "사이드카 깊이 맵";
