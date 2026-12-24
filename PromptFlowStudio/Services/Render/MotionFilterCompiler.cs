@@ -710,7 +710,7 @@ public static class MotionFilterCompiler
         sb.Append(depthMaskChain).Append(",format=gray,");
         if (three)
         {
-            // 🧠 35차 — 3레이어: 깊이 값을 구간 곡선(lut)으로 잘라 레이어마다 '거의 0 또는 1'인 알파를 만든다 → 중간 깊이에서 두 궤적이 반반 섞여 생기던 이중 윤곽이 경계 페더 폭으로 줄어든다.
+            // 🧠 35차 — 3레이어: 깊이 값을 구간 곡선(lut · 37차부터 S자)으로 잘라 레이어마다 '거의 0 또는 1'인 알파를 만든다 → 중간 깊이에서 두 궤적이 반반 섞여 생기던 이중 윤곽이 경계 페더 폭으로 줄어든다.
             //    중경 마스크는 중경 궤적, 전경 마스크는 전경 궤적으로 따로 추적한다(레이어와 마스크가 같은 화소를 가리키게).
             sb.Append("split=2[pdd1][pdd2];[pdd1]zoompan=z='").Append(midZoom).Append("':x='").Append(x).Append("':y='").Append(y)
               .Append("':d=").Append(n).Append(":s=").Append(maskSize).Append(tailFps)
@@ -731,16 +731,27 @@ public static class MotionFilterCompiler
 
     /// <summary>🧠 35차 — 3레이어 중경 추가 배율(전경 <see cref="DualLayerFgPush"/> 의 절반 → 배경 &lt; 중경 &lt; 전경 순으로 빨라진다 · 인접 레이어 차 1080p 최대 ~22px).</summary>
     public const double DualLayerMidPush = 0.015;
-    /// <summary>🧠 35차 — 3레이어 깊이 구간(0..255 · 흰색 = 가까움): 중경 알파 0 → 1 구간 · 전경 알파 0 → 1 구간. 구간 폭(51 = 0.2)이 깊이 방향 페더다.</summary>
+    /// <summary>🧠 35차 — 3레이어 깊이 구간(0..255 · 흰색 = 가까움): 중경 알파 0 → 1 구간 · 전경 알파 0 → 1 구간. 구간 폭(51 = 0.2)이 깊이 방향 페더다(37차 — 구간 안 곡선 = S자).</summary>
     public const int DepthMidLow = 38, DepthMidHigh = 89, DepthFgLow = 115, DepthFgHigh = 166;
 
-    /// <summary>C# 기준 구현 — 깊이 값(0..255) → 레이어 알파(0..255 · <paramref name="low"/> 이하 0 · <paramref name="high"/> 이상 255 · 사이 선형). <see cref="DepthLayerAlphaExpr"/> 와 1:1.</summary>
+    /// <summary>
+    /// C# 기준 구현 — 깊이 값(0..255) → 레이어 알파(0..255 · <paramref name="low"/> 이하 0 · <paramref name="high"/> 이상 255). <see cref="DepthLayerAlphaExpr"/> 와 1:1.
+    /// 🧠 37차 — 사이 구간은 선형이 아니라 S자(smoothstep <c>t²·(3 − 2t)</c>): 구간 양 끝 기울기 0(선형 램프의 꺾임 제거) ·
+    /// 가운데 기울기 1.5배(두 레이어가 반반 섞이는 깊이 폭이 줄어든다). 구간 · 중점(알파 127.5)은 그대로 · lut(256칸 표)라 프레임당 비용 없음.
+    /// </summary>
     public static double DepthLayerAlpha(double depth, int low, int high)
-        => high <= low ? (depth >= high ? 255 : 0) : Math.Clamp((Math.Clamp(depth, 0, 255) - low) * 255.0 / (high - low), 0, 255);
+    {
+        if (high <= low) return depth >= high ? 255 : 0;
+        var t = Math.Clamp((Math.Clamp(depth, 0, 255) - low) / (high - low), 0, 1);
+        return 255.0 * t * t * (3 - 2 * t);
+    }
 
-    /// <summary>레이어 알파 lut 식(<c>val</c> = 깊이 값).</summary>
+    /// <summary>레이어 알파 lut 식(<c>val</c> = 깊이 값) — <c>255·t²·(3 − 2t)</c> · <c>t = clip((val − low)/(high − low), 0, 1)</c>.</summary>
     public static string DepthLayerAlphaExpr(int low, int high)
-        => "clip((val-" + low.ToString(Inv) + ")*255/" + Math.Max(1, high - low).ToString(Inv) + ",0,255)";
+    {
+        var t = "clip((val-" + low.ToString(Inv) + ")/" + Math.Max(1, high - low).ToString(Inv) + ",0,1)";
+        return "255*pow(" + t + ",2)*(3-2*" + t + ")";
+    }
 
     /// <summary>
     /// 🛡 깊이 마스크 소스 체인 안전 검사 — <c>movie=</c> 로 시작하는 무라벨 단일 체인만 통과. 따옴표 밖의 <c>[ ] ;</c>(라벨 · 체인 구분자)나

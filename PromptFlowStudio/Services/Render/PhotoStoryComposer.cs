@@ -1869,7 +1869,7 @@ public sealed class PhotoStoryService
             var (look, cutProfile) = CutSettings(project, profile);   // 🎬 순수 로컬 시네마틱 룩 + ⚡ 중간 컷 프로파일(예측과 같은 계산)
             var cutKeys = new string?[n];   // 🗂 프로브 메타를 보관할 캐시 키(새로 저장한 컷 · 메타 없던 적중 컷)
             var contentKeys = new string?[n];   // ♻ 클립 내용 = 캐시 항목과 같은 바이트임이 확인된 컷의 키(적중 복원 · 저장 성공) → 합본 세그먼트 캐시 입력 키
-            var state = new[] { 0, -1, 0, 0, 0, 0, 0 };
+            var state = new[] { 0, -1, 0, 0, 0, 0, 0, 0 };   // state[7] = 🧠 37차 — 깊이 맵 컷 중 휴리스틱 칸 컷 수(칩에서 사이드카와 구분)
             var depthDiag = new DepthMaskDiagnostics();   // 🧠 깊이 맵 타원 대체 사유 · 비율 보정 컷 수(납품 요약)
             var cacheDir = CutCacheDir;
             progress?.Report(new PhotoStoryProgress("사진 클립 렌더", 0, n));
@@ -1916,6 +1916,8 @@ public sealed class PhotoStoryService
                         // 🧠 36차 — 모델 칸 깊이 맵 = 3레이어 컷(BuildCutPlan 의 DepthLayers 와 같은 판정) → 완료 문구 · 상태 칩에서 사이드카 · 휴리스틱(2레이어)과 구분
                         var modelDepth = DepthSidecarStore.SourceOf(depthMap) == DepthMapSource.Model;
                         if (modelDepth) Interlocked.Increment(ref state[6]);
+                        var heuristicDepth = DepthSidecarStore.SourceOf(depthMap) == DepthMapSource.Heuristic;
+                        if (heuristicDepth) Interlocked.Increment(ref state[7]);
                         if (plan.DepthAspectNormalized) depthDiag.RecordAspectNormalized();
                         // ♻ 컷 캐시 — (소스 지문 + 렌더 인자) 키 적중이면 ffmpeg 생략. 자막·BGM·아웃트로는 인자에 없어 그것만 바꾼 재렌더링은 전부 적중.
                         //    🧠 깊이 맵을 쓴 컷은 깊이 맵 내용 해시도 키에 합친다(같은 경로 · 같은 크기 · 같은 시각으로 덮어써도 낡은 컷을 재사용하지 않게).
@@ -1942,6 +1944,7 @@ public sealed class PhotoStoryService
                                 Program.Log("PhotoStory.DepthMask", new InvalidDataException("깊이 맵 컷 렌더 실패 — 타원 폴백 재시도: " + Path.GetFileName(depthMap)));
                                 Interlocked.Decrement(ref state[5]);
                                 if (modelDepth) Interlocked.Decrement(ref state[6]);
+                                if (heuristicDepth) Interlocked.Decrement(ref state[7]);
                                 depthDiag.Record(DepthMaskFallbackReason.CutRenderFailed);
                                 if (plan.DepthAspectNormalized) depthDiag.RetractAspectNormalized();   // 보정한 마스크가 결국 실리지 않음
                                 MarkBadDepthMap(depthMap, cacheDir);   // 같은 내용이면 다음 렌더 · 예측도 곧바로 타원(실패할 ffmpeg 재실행 없음 · 캐시 폴더 표지 = 앱 재시작 뒤에도)
@@ -2151,7 +2154,7 @@ public sealed class PhotoStoryService
             var dualCuts = 0;   // 🧠 31차 — 2.5D 가 실제로 걸리는 사진 컷 수(패럴랙스 · 오빗) → 칩이 '분리 강(깊이 윤곽 + 광원 스윕)' 과 '폴백 약(타원)' 을 컷 수로 구분
             for (var i = 0; i < n && look.DualLayer; i++)
                 if (!cards[i].IsVideo && MotionFilterCompiler.IsDualLayerKey(PhotoStoryComposer.InCutMotionKey(cards, i))) dualCuts++;
-            report = PhotoStoryDeliveryGate.WithDepthState(report, PhotoStoryDeliveryGate.DepthSourceOf(DepthMaskProvider), look.DualLayer, state[5], depthDiag, dualCuts, state[6]);   // 🧠 칩 값(요약 문구 불변)
+            report = PhotoStoryDeliveryGate.WithDepthState(report, PhotoStoryDeliveryGate.DepthSourceOf(DepthMaskProvider), look.DualLayer, state[5], depthDiag, dualCuts, state[6], state[7]);   // 🧠 칩 값(요약 문구 불변)
             report = PhotoStoryDeliveryGate.WithVideoMixNote(report, wanMix);
             return new PhotoStoryResult(true, r.OutputPath, head + r.Message + tail + " · " + report.SummaryKo, n, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds) { Delivery = report };
         }

@@ -27,7 +27,9 @@ CC-BY-NC-4.0 (non-commercial) - check before using them for delivered work.
 import argparse
 import os
 import sys
+import time
 
+T_START = time.perf_counter()
 RUNNER_VERSION = "1"
 PATCH = 14
 DEFAULT_SIDE = 518
@@ -58,7 +60,6 @@ def parse_args(argv):
 
 def wait_input(src, timeout):
     """36th pass: the caller prepares inputs while the model loads. True = ready, False = skipped or timed out."""
-    import time
     deadline = time.monotonic() + max(0.0, timeout)
     ready, skip = src + ".ready", src + ".skip"
     while True:
@@ -154,6 +155,7 @@ def main(argv):
     except ImportError as ex:
         log("PFS_DEPTH ERROR missing dependency: %s" % (ex,))
         return 2
+    t_import = time.perf_counter()
     try:
         providers = pick_providers(ort, args.device)
         so = ort.SessionOptions()
@@ -173,10 +175,18 @@ def main(argv):
     side = max(PATCH, (args.side // PATCH) * PATCH)
     bicubic = Image.Resampling.BICUBIC  # Pillow >= 9.1
     ok = 0
+    t_session = time.perf_counter()
+    waited = first = rest = 0.0  # 37th pass: stage timings, so a slow run can be attributed (wait = caller-side input prep)
+    ran = 0
     for src, dst in jobs:
-        if args.wait_inputs and not wait_input(src, args.wait_timeout):
-            log("PFS_DEPTH SKIP\t%s" % (src,))
-            continue
+        t_job = time.perf_counter()
+        if args.wait_inputs:
+            ready = wait_input(src, args.wait_timeout)
+            waited += time.perf_counter() - t_job
+            t_job = time.perf_counter()
+            if not ready:
+                log("PFS_DEPTH SKIP\t%s" % (src,))
+                continue
         try:
             with Image.open(src) as im:
                 rgb = im.convert("RGB")
@@ -198,7 +208,14 @@ def main(argv):
             except OSError:
                 pass
             log("PFS_DEPTH FAIL\t%s\t%s" % (src, ex))
+        if ran == 0:
+            first = time.perf_counter() - t_job
+        else:
+            rest += time.perf_counter() - t_job
+        ran += 1
     log("PFS_DEPTH DONE ok=%d total=%d" % (ok, len(jobs)))
+    log("PFS_DEPTH TIMING import=%.2f session=%.2f wait=%.2f first=%.2f rest=%.2f total=%.2f jobs=%d"
+        % (t_import - T_START, t_session - t_import, waited, first, rest, time.perf_counter() - T_START, ran))
     return 0
 
 

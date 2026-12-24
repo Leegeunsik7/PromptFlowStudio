@@ -136,6 +136,8 @@ public static class PhotoStoryDeliveryGate
 
     /// <summary>🧠 36차 — 모델 칸 깊이 맵 컷의 표시 이름(전경 · 중경 · 배경 3레이어 = <c>split=3</c>).</summary>
     public const string ModelLayerLabelKo = "모델 3레이어";
+    /// <summary>🧠 37차 — 휴리스틱 칸 깊이 맵 컷의 칩 표시 이름(사진 옆 사이드카와 구분 · 둘 다 2레이어).</summary>
+    public const string HeuristicLabelKo = "휴리스틱";
 
     /// <summary>
     /// 🧠 36차 — 완료 문구 <c>🧠 깊이 맵 2.5D N컷</c> 뒤에 붙는 레이어 구분. 모델 컷이 없으면 빈 문자열(종전 문구 그대로) ·
@@ -166,7 +168,9 @@ public static class PhotoStoryDeliveryGate
     /// </summary>
     /// <param name="modelCuts">🧠 36차 — <paramref name="depthCuts"/> 중 로컬 깊이 모델 칸(3레이어) 컷 수. 0 = 종전 문구 그대로 ·
     /// 전부 모델 = <c>모델 3레이어 5컷</c> · 섞임 = <c>모델 3레이어 3컷 · 사이드카 2컷</c>(나머지 = 사이드카 · 휴리스틱 2레이어).</param>
-    public static PhotoStoryDeliveryReport WithDepthState(PhotoStoryDeliveryReport report, PhotoStoryDepthSource source, bool dualLayer, int depthCuts, int fallbackCuts, int modelCuts = 0)
+    /// <param name="heuristicCuts">🧠 37차 — 나머지(모델 아닌 깊이 맵 컷) 중 휴리스틱 칸 컷 수. 0 = 종전 문구 그대로 · 사이드카 공급자에서만 나눈다:
+    /// <c>모델 3레이어 3컷 · 사이드카 1컷 · 휴리스틱 1컷</c> · 전부 휴리스틱 = <c>휴리스틱 2컷</c>(사진 옆 사이드카로 잘못 읽히지 않게).</param>
+    public static PhotoStoryDeliveryReport WithDepthState(PhotoStoryDeliveryReport report, PhotoStoryDepthSource source, bool dualLayer, int depthCuts, int fallbackCuts, int modelCuts = 0, int heuristicCuts = 0)
     {
         ArgumentNullException.ThrowIfNull(report);
         if (!dualLayer) return report with { DepthStateKo = "2.5D 꺼짐", DepthStateLevel = "off" };
@@ -175,7 +179,10 @@ public static class PhotoStoryDeliveryGate
         if (maps > 0)
         {
             int model = Math.Clamp(modelCuts, 0, maps), rest = maps - model;
-            var restText = (source == PhotoStoryDepthSource.Measured ? "실측 " : "사이드카 ") + rest.ToString(inv) + "컷";
+            var heuristic = source == PhotoStoryDepthSource.Sidecar ? Math.Clamp(heuristicCuts, 0, rest) : 0;
+            var restText = heuristic <= 0 ? (source == PhotoStoryDepthSource.Measured ? "실측 " : "사이드카 ") + rest.ToString(inv) + "컷"
+                         : heuristic >= rest ? HeuristicLabelKo + " " + heuristic.ToString(inv) + "컷"
+                         : "사이드카 " + (rest - heuristic).ToString(inv) + "컷 · " + HeuristicLabelKo + " " + heuristic.ToString(inv) + "컷";
             var text = model <= 0 ? restText
                      : rest <= 0 ? ModelLayerLabelKo + " " + model.ToString(inv) + "컷"
                      : ModelLayerLabelKo + " " + model.ToString(inv) + "컷 · " + restText;
@@ -195,10 +202,10 @@ public static class PhotoStoryDeliveryGate
     /// 폴백 사유를 컷 수로 나눈다 — 공급자가 깊이 맵을 주지 않은 컷(사이드카 없음 · 실측 결과 없음 · 공급자 없음) + <paramref name="diagnostics"/> 의 대체 사유(헤더 검사 실패 · 실패 기억 · 컷 렌더 실패).
     /// 대상 컷이 0 이면 <c>2.5D 대상 컷 없음</c>(off). 종전 칩 문구(<see cref="PhotoStoryDeliveryReport.DepthStateKo"/>)는 그대로다.
     /// </summary>
-    public static PhotoStoryDeliveryReport WithDepthState(PhotoStoryDeliveryReport report, PhotoStoryDepthSource source, bool dualLayer, int depthCuts, DepthMaskDiagnostics? diagnostics, int dualCuts, int modelCuts = 0)
+    public static PhotoStoryDeliveryReport WithDepthState(PhotoStoryDeliveryReport report, PhotoStoryDepthSource source, bool dualLayer, int depthCuts, DepthMaskDiagnostics? diagnostics, int dualCuts, int modelCuts = 0, int heuristicCuts = 0)
     {
         var fallbacks = diagnostics?.EllipseFallbacks ?? 0;
-        var r = WithDepthState(report, source, dualLayer, depthCuts, fallbacks, modelCuts);
+        var r = WithDepthState(report, source, dualLayer, depthCuts, fallbacks, modelCuts, heuristicCuts);
         if (!dualLayer) return r;
         var inv = CultureInfo.InvariantCulture;
         int maps = Math.Max(0, depthCuts), total = Math.Max(dualCuts, maps);

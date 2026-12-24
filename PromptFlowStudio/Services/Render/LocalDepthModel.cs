@@ -180,8 +180,38 @@ public static class LocalDepthModelGenerator
         return tag.Length > 0 && string.Equals(ReadModelTag(p), tag, StringComparison.Ordinal) ? p : null;
     }
 
+    /// <summary>🧠 37차 — 러너가 끝날 때 찍는 단계별 시간 줄의 접두사(<c>import · session · wait · first · rest · total</c> 초 + <c>jobs</c>).</summary>
+    public const string TimingPrefix = "PFS_DEPTH TIMING ";
+    /// <summary>🧠 37차 — 기본 실행기의 러너 1회(게이트 대기 포함)가 이 초를 넘으면 단계별 시간을 진단 로그에 남긴다(36차 선기동 16.37초 이상치 = 단계 기록이 없어 원인 귀속 불가).</summary>
+    public const double SlowRunnerSec = 12.0;
+    private static string _lastRunnerTiming = "";
+    /// <summary>기본 실행기로 돈 마지막 러너의 단계별 시간(접두사 뺀 한 줄 · 없으면 빈 문자열) — 측정 하네스 · 진단용.</summary>
+    public static string LastRunnerTiming => Volatile.Read(ref _lastRunnerTiming);
+
+    /// <summary>러너 표준 출력에서 마지막 단계별 시간 줄(접두사 뺀 내용)을 꺼낸다 — 없으면 빈 문자열.</summary>
+    public static string ExtractRunnerTiming(string? stdout)
+    {
+        if (string.IsNullOrEmpty(stdout)) return "";
+        var at = stdout.LastIndexOf(TimingPrefix, StringComparison.Ordinal);
+        if (at < 0) return "";
+        var start = at + TimingPrefix.Length;
+        var end = stdout.IndexOfAny(LineEnds, start);
+        return (end < 0 ? stdout[start..] : stdout[start..end]).Trim();
+    }
+
+    private static readonly char[] LineEnds = ['\r', '\n'];
+
     private static async Task<bool> DefaultRunAsync(string exe, IReadOnlyList<string> args, CancellationToken ct)
-        => (await ProcessRunner.RunAsync(exe, args, ProcessCategory.HeavyEncoding, ct: ct).ConfigureAwait(false)).Ok;
+    {
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var r = await ProcessRunner.RunAsync(exe, args, ProcessCategory.HeavyEncoding, ct: ct).ConfigureAwait(false);
+        var timing = ExtractRunnerTiming(r.StdOut);
+        Volatile.Write(ref _lastRunnerTiming, timing);
+        var sec = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds;
+        if (sec >= SlowRunnerSec)
+            Program.Log("LocalDepthModel.SlowRunner", new TimeoutException("깊이 모델 러너 " + sec.ToString("0.00", Inv) + "초(실행 게이트 대기 포함) · " + (timing.Length > 0 ? timing : "단계 기록 없음")));
+        return r.Ok;
+    }
 
     /// <summary>
     /// 🧠 36차 — <see cref="LocalDepthModelOptions.OverlapInputPrep"/>(기본)이면 러너를 먼저 띄워 모델 로드와 입력 PNG 준비를 겹친다: 매니페스트 = 대상 전부,
@@ -233,9 +263,13 @@ public static class LocalDepthModelGenerator
             }
             // 1) 사진 → 모델 입력 PNG(렌더와 같은 디코더)
             var prepared = 0;
+            var runnerGone = false;
             for (var i = 0; i < pending.Count; i++)
             {
                 ct.ThrowIfCancellationRequested();
+                // 🧠 37차 — 선기동한 러너가 마지막 표지를 받기 전에 이미 끝났다 = 모델 로드 실패 · 시간 상한 등으로 죽었다(정상 러너는 표지를 다 받아야 끝난다).
+                //    남은 사진의 입력 PNG 를 만들어도 읽을 프로세스가 없으므로 준비를 멈추고 곧바로 폴백 집계로 간다(사유 = 러너 결과 그대로).
+                if (early is { IsCompleted: true }) { runnerGone = true; break; }
                 var p = pending[i];
                 var args = BuildInputArgs(Path.GetFullPath(p.Image), p.Input);
                 var ok = ffmpegRunner is not null
@@ -261,7 +295,7 @@ public static class LocalDepthModelGenerator
                 if (!ran) note = "깊이 모델 실행 실패(종료 코드)";
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested) { note = "깊이 모델 시간 초과"; }
-            if (prepared == 0) return new DepthModelBatch(0, existing, skipped + pending.Count, "모델 입력 준비 실패(ffmpeg)");
+            if (prepared == 0 && !runnerGone) return new DepthModelBatch(0, existing, skipped + pending.Count, "모델 입력 준비 실패(ffmpeg)");
             // 3) 출력 검사 → 모델 칸 + 메타(부분 성공 보존 — 러너가 실패로 끝나도 이미 나온 정상 출력은 쓴다)
             int made = 0, failed = skipped;
             var meta = BuildMeta(options, DateTime.UtcNow);

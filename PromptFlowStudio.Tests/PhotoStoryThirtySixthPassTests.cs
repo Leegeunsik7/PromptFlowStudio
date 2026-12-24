@@ -440,7 +440,8 @@ public sealed class PhotoStoryThirtySixthPassRealFfmpegTests
             var digest = Convert.ToHexString(sha.ComputeHash(Encoding.UTF8.GetBytes(all.ToString())))[..16];
             if (mode == "A") digestA ??= digest; else digestB ??= digest;
             report.Append(record ? "run " : "warmup ").Append(mode).Append(' ').Append(sw.Elapsed.TotalSeconds.ToString("0.00", Inv)).Append("s generated=").Append(batch.Generated.ToString(Inv))
-                  .Append(" failed=").Append(batch.Failed.ToString(Inv)).Append(" digest=").Append(digest).Append(batch.NoteKo.Length > 0 ? " note=" + batch.NoteKo : "").Append('\n');
+                  .Append(" failed=").Append(batch.Failed.ToString(Inv)).Append(" digest=").Append(digest).Append(batch.NoteKo.Length > 0 ? " note=" + batch.NoteKo : "")
+                  .Append(" | ").Append(LocalDepthModelGenerator.LastRunnerTiming).Append('\n');   // 37차 — 러너 단계별 시간(느린 실행의 원인 귀속)
             Assert.Equal(photos.Length, batch.Generated);
             if (record) times[mode].Add(sw.Elapsed.TotalSeconds);
             try { Directory.Delete(cache, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
