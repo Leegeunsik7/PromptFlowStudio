@@ -383,8 +383,26 @@ public sealed class PhotoStoryThirtySecondPassRealFfmpegTests : IDisposable
 
         var probe = (Func<string, string, CancellationToken, Task<double?>>)Delegate.CreateDelegate(typeof(Func<string, string, CancellationToken, Task<double?>>),
             typeof(GpuEncodeRunner).GetMethod("ProbeDurationAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!);
-        var gpu = new GpuEncodeRunner(new HardwareAccelDetector(() => ff), null, enabled: true, probe);
+        // ⏱ 구간 추적(PFS_MEASURE_TRACE=1) — 실제로 실행된 ffmpeg 호출별 시작 시각 · 소요 · 인코더 · 출력 파일(병목 구간 확정용 · 기본 꺼짐 = 종전 실행기 그대로)
+        var trace = Environment.GetEnvironmentVariable("PFS_MEASURE_TRACE") is "1" ? new List<(double Start, double Sec, string Enc, string Out, string Args)>() : null;
+        var traceClock = Stopwatch.StartNew();
+        FfmpegRunner? timed = trace is null ? null : async (exe, a, c) =>
+        {
+            var t0 = traceClock.Elapsed.TotalSeconds;
+            var r = await ProcessRunner.RunAsync(exe, a, ct: c);
+            var enc = "-";
+            for (var i = 0; i + 1 < a.Count; i++) if (a[i] is "-c:v") enc = a[i + 1];
+            lock (trace) trace.Add((t0, traceClock.Elapsed.TotalSeconds - t0, enc, Path.GetFileName(a[^1]), string.Join(' ', a)));
+            return r.Ok && r.ExitCode == 0;
+        };
+        void Mark(double t0, string kind, string path)
+        {
+            if (trace is null) return;
+            lock (trace) trace.Add((t0, traceClock.Elapsed.TotalSeconds - t0, kind, Path.GetFileName(path), kind + " " + path));
+        }
+        var gpu = new GpuEncodeRunner(new HardwareAccelDetector(() => ff), timed, enabled: true, probe);
         FfmpegRunner run = gpu.RunAsync;
+        var cutLimit = int.TryParse(Environment.GetEnvironmentVariable("PFS_MEASURE_CUT_LIMIT"), NumberStyles.Integer, Inv, out var cl) && cl > 0 ? cl : 0;
         var cutCache = Path.Combine(outDir, "cutcache_" + Guid.NewGuid().ToString("N")[..8]);   // 빈 캐시에서 시작 = 첫 렌더
         PhotoStoryService Service() => new(() => ff, run, outro => new FFmpegVideoStitchService(() => ff, run, static async (f, v, c) => (await MediaProbeCache.Shared.GetAsync(f, v, c))?.Probe)
         {
@@ -393,12 +411,13 @@ public sealed class PhotoStoryThirtySecondPassRealFfmpegTests : IDisposable
             StreamSpecProber = static async (f, v, c) => (await MediaProbeCache.Shared.GetAsync(f, v, c))?.Spec,
         })
         {
-            JointAnalyzer = static (f, img, dir, c) => PhotoStoryJointAnalyzer.AnalyzeFileAsync(f, img, dir, c),
-            BeatAnalyzer = static (f, audio, c) => AudioBeatDetector.AnalyzeFileAsync(f, audio, null, c),
-            DeliveryProber = static (f, path, c) => PhotoStoryDeliveryGate.ProbeFileAsync(f, path, c),
+            JointAnalyzer = async (f, img, dir, c) => { var t0 = traceClock.Elapsed.TotalSeconds; var r = await PhotoStoryJointAnalyzer.AnalyzeFileAsync(f, img, dir, c); Mark(t0, "joint", img); return r; },
+            BeatAnalyzer = async (f, audio, c) => { var t0 = traceClock.Elapsed.TotalSeconds; var r = await AudioBeatDetector.AnalyzeFileAsync(f, audio, null, c); Mark(t0, "beat", audio); return r; },
+            DeliveryProber = async (f, path, c) => { var t0 = traceClock.Elapsed.TotalSeconds; var r = await PhotoStoryDeliveryGate.ProbeFileAsync(f, path, c); Mark(t0, "gate", path); return r; },
             LoadSampler = RenderLoadGovernor.Sample,
             PrewarmClipProbes = true, PrerenderAtmosphereLayers = true, VideoEdgeDissolve = true,
             CutCacheDir = cutCache,
+            CutRenderLimit = cutLimit,   // 0 = 앱과 같은 계산(코어/2 ∧ 🧯 부하 가드) · PFS_MEASURE_CUT_LIMIT=N = 컷 동시 실행 고정(ABBA)
             DepthMaskProvider = new SidecarDepthMapProvider(string.IsNullOrWhiteSpace(depthDir) ? null : depthDir),
         };
 
@@ -408,6 +427,7 @@ public sealed class PhotoStoryThirtySecondPassRealFfmpegTests : IDisposable
             Assert.NotNull(path);
             var svc = Service();
             var output = Path.Combine(outDir, "m32_" + name + ".mp4");
+            traceClock.Restart();
             var sw = Stopwatch.StartNew();
             var res = await svc.RenderWithProfileAsync(project, output, new StitchBgm(path!), null, profile);
             sw.Stop();
@@ -429,6 +449,19 @@ public sealed class PhotoStoryThirtySecondPassRealFfmpegTests : IDisposable
                   .Append(" depth=[").Append(d.DepthStateKo).Append(" | ").Append(d.DepthStrengthKo).Append(" | ").Append(d.DepthFallbackReasonKo).Append(']')
                   .Append(" encoder=").Append(gpu.ActiveEncoder).Append('\n')
                   .Append("  msg=").Append(res.Message.Replace('\n', ' ')).Append('\n');
+            if (trace is null) return;
+            var full = new System.Text.StringBuilder();
+            lock (trace)
+            {
+                foreach (var t in trace.OrderBy(static t => t.Start))
+                {
+                    report.Append("  trace ").Append(name).Append(" t=").Append(t.Start.ToString("0.00", Inv)).Append(" sec=").Append(t.Sec.ToString("0.00", Inv))
+                          .Append(" enc=").Append(t.Enc).Append(" out=").Append(t.Out).Append('\n');
+                    full.Append(name).Append(" t=").Append(t.Start.ToString("0.00", Inv)).Append(" sec=").Append(t.Sec.ToString("0.00", Inv)).Append(" :: ").Append(t.Args).Append('\n');
+                }
+                trace.Clear();
+            }
+            File.AppendAllText(Path.Combine(outDir, "trace32_args.txt"), full.ToString());
         }
 
         await Pass("first", "future_tech_pulse");
