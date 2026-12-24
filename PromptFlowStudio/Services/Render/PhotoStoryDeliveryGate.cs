@@ -134,6 +134,22 @@ public static class PhotoStoryDeliveryGate
             width, height, PhotoStoryComposer.EstimateSeconds(cards, brandOutro: false)) { OutroLogoRequested = logoPath is not null, OutroLogoUsable = logoUsable };
     }
 
+    /// <summary>🧠 36차 — 모델 칸 깊이 맵 컷의 표시 이름(전경 · 중경 · 배경 3레이어 = <c>split=3</c>).</summary>
+    public const string ModelLayerLabelKo = "모델 3레이어";
+
+    /// <summary>
+    /// 🧠 36차 — 완료 문구 <c>🧠 깊이 맵 2.5D N컷</c> 뒤에 붙는 레이어 구분. 모델 컷이 없으면 빈 문자열(종전 문구 그대로) ·
+    /// 전부 모델 = <c>(모델 3레이어 5컷)</c> · 섞임 = <c>(모델 3레이어 3컷 · 사이드카·휴리스틱 2레이어 2컷)</c>.
+    /// </summary>
+    public static string DepthLayerSplitKo(int depthCuts, int modelCuts)
+    {
+        int maps = Math.Max(0, depthCuts), model = Math.Clamp(modelCuts, 0, maps), rest = maps - model;
+        if (model <= 0) return "";
+        var inv = CultureInfo.InvariantCulture;
+        return rest <= 0 ? "(" + ModelLayerLabelKo + " " + model.ToString(inv) + "컷)"
+                         : "(" + ModelLayerLabelKo + " " + model.ToString(inv) + "컷 · 사이드카·휴리스틱 2레이어 " + rest.ToString(inv) + "컷)";
+    }
+
     /// <summary>🧠 29차 — 공급자 → 마스크 출처(null · 타원 공급자 = 타원 · 사이드카 공급자 = 사이드카 · 그 밖 = 실측).</summary>
     public static PhotoStoryDepthSource DepthSourceOf(IDepthMaskProvider? provider) => provider switch
     {
@@ -148,7 +164,9 @@ public static class PhotoStoryDeliveryGate
     ///   ▸ 2.5D 꺼짐 = <c>2.5D 꺼짐</c>(off) ▸ 깊이 맵 실림 = <c>사이드카 3컷</c> · <c>실측 3컷</c>(+ <c> · 타원 대체 1컷</c> → info)
     ///   ▸ 실린 컷 없음 = <c>타원 대체 N컷(깊이 맵 불량)</c> · <c>타원 마스크(사이드카 없음)</c> · <c>타원 마스크(공급자 없음)</c>(info)
     /// </summary>
-    public static PhotoStoryDeliveryReport WithDepthState(PhotoStoryDeliveryReport report, PhotoStoryDepthSource source, bool dualLayer, int depthCuts, int fallbackCuts)
+    /// <param name="modelCuts">🧠 36차 — <paramref name="depthCuts"/> 중 로컬 깊이 모델 칸(3레이어) 컷 수. 0 = 종전 문구 그대로 ·
+    /// 전부 모델 = <c>모델 3레이어 5컷</c> · 섞임 = <c>모델 3레이어 3컷 · 사이드카 2컷</c>(나머지 = 사이드카 · 휴리스틱 2레이어).</param>
+    public static PhotoStoryDeliveryReport WithDepthState(PhotoStoryDeliveryReport report, PhotoStoryDepthSource source, bool dualLayer, int depthCuts, int fallbackCuts, int modelCuts = 0)
     {
         ArgumentNullException.ThrowIfNull(report);
         if (!dualLayer) return report with { DepthStateKo = "2.5D 꺼짐", DepthStateLevel = "off" };
@@ -156,7 +174,11 @@ public static class PhotoStoryDeliveryGate
         int maps = Math.Max(0, depthCuts), fallbacks = Math.Max(0, fallbackCuts);
         if (maps > 0)
         {
-            var text = (source == PhotoStoryDepthSource.Measured ? "실측 " : "사이드카 ") + maps.ToString(inv) + "컷";
+            int model = Math.Clamp(modelCuts, 0, maps), rest = maps - model;
+            var restText = (source == PhotoStoryDepthSource.Measured ? "실측 " : "사이드카 ") + rest.ToString(inv) + "컷";
+            var text = model <= 0 ? restText
+                     : rest <= 0 ? ModelLayerLabelKo + " " + model.ToString(inv) + "컷"
+                     : ModelLayerLabelKo + " " + model.ToString(inv) + "컷 · " + restText;
             return fallbacks > 0
                 ? report with { DepthStateKo = text + " · 타원 대체 " + fallbacks.ToString(inv) + "컷", DepthStateLevel = "info" }
                 : report with { DepthStateKo = text, DepthStateLevel = "ok" };
@@ -173,10 +195,10 @@ public static class PhotoStoryDeliveryGate
     /// 폴백 사유를 컷 수로 나눈다 — 공급자가 깊이 맵을 주지 않은 컷(사이드카 없음 · 실측 결과 없음 · 공급자 없음) + <paramref name="diagnostics"/> 의 대체 사유(헤더 검사 실패 · 실패 기억 · 컷 렌더 실패).
     /// 대상 컷이 0 이면 <c>2.5D 대상 컷 없음</c>(off). 종전 칩 문구(<see cref="PhotoStoryDeliveryReport.DepthStateKo"/>)는 그대로다.
     /// </summary>
-    public static PhotoStoryDeliveryReport WithDepthState(PhotoStoryDeliveryReport report, PhotoStoryDepthSource source, bool dualLayer, int depthCuts, DepthMaskDiagnostics? diagnostics, int dualCuts)
+    public static PhotoStoryDeliveryReport WithDepthState(PhotoStoryDeliveryReport report, PhotoStoryDepthSource source, bool dualLayer, int depthCuts, DepthMaskDiagnostics? diagnostics, int dualCuts, int modelCuts = 0)
     {
         var fallbacks = diagnostics?.EllipseFallbacks ?? 0;
-        var r = WithDepthState(report, source, dualLayer, depthCuts, fallbacks);
+        var r = WithDepthState(report, source, dualLayer, depthCuts, fallbacks, modelCuts);
         if (!dualLayer) return r;
         var inv = CultureInfo.InvariantCulture;
         int maps = Math.Max(0, depthCuts), total = Math.Max(dualCuts, maps);

@@ -10,12 +10,13 @@ namespace PromptFlowStudio.Services.Render;
 /// <c>scripts/depth_anything_v2.py</c> 를 한 번 띄워 사진 여러 장을 처리한다(모델 로드 1회). 앱 렌더 경로는 모델을 부르지 않는다 — 캐시 모델 칸의 PNG 만 읽는다.
 /// 환경변수: <c>PFS_DEPTH_PYTHON</c>(venv python 경로) · <c>PFS_DEPTH_SCRIPT</c>(러너 스크립트) · <c>PFS_DEPTH_MODEL</c>(.onnx) 세 개가 모두 있어야 켜진다.
 /// 선택: <c>PFS_DEPTH_MODEL_ID</c>(표지 · 기본 depth-anything-v2-small) · <c>PFS_DEPTH_FP16</c>(0 = 끔 · 기본 켬 — RTX 8GB 급 VRAM 절약) ·
-/// <c>PFS_DEPTH_DEVICE</c>(auto · cuda · cpu) · <c>PFS_DEPTH_TIMEOUT_SEC</c>(기본 180 + 사진당 20초).
+/// <c>PFS_DEPTH_DEVICE</c>(auto · cuda · cpu) · <c>PFS_DEPTH_TIMEOUT_SEC</c>(기본 180 + 사진당 20초) · <c>PFS_DEPTH_OVERLAP</c>(0 = 러너 선기동 끔 · 기본 켬).
 /// </summary>
 public sealed record LocalDepthModelOptions(string PythonPath, string ScriptPath, string ModelPath)
 {
     public const string PythonEnvVar = "PFS_DEPTH_PYTHON", ScriptEnvVar = "PFS_DEPTH_SCRIPT", ModelEnvVar = "PFS_DEPTH_MODEL",
-                        ModelIdEnvVar = "PFS_DEPTH_MODEL_ID", Fp16EnvVar = "PFS_DEPTH_FP16", DeviceEnvVar = "PFS_DEPTH_DEVICE", TimeoutEnvVar = "PFS_DEPTH_TIMEOUT_SEC";
+                        ModelIdEnvVar = "PFS_DEPTH_MODEL_ID", Fp16EnvVar = "PFS_DEPTH_FP16", DeviceEnvVar = "PFS_DEPTH_DEVICE", TimeoutEnvVar = "PFS_DEPTH_TIMEOUT_SEC",
+                        OverlapEnvVar = "PFS_DEPTH_OVERLAP";
     public const string DefaultModelId = "depth-anything-v2-small";
     public const int DefaultTimeoutSec = 180, PerImageTimeoutSec = 20;
 
@@ -25,6 +26,11 @@ public sealed record LocalDepthModelOptions(string PythonPath, string ScriptPath
     /// <summary><c>auto</c>(CUDA 있으면 GPU) · <c>cuda</c> · <c>cpu</c>.</summary>
     public string Device { get; init; } = "auto";
     public int TimeoutSec { get; init; } = DefaultTimeoutSec;
+    /// <summary>
+    /// 🧠 36차 — 러너 선기동: 러너(모델 로드 · CUDA 초기화)를 입력 PNG 준비와 동시에 띄우고, 사진마다 준비 완료 표지(<c>.ready</c> · <c>.skip</c>)로 넘긴다.
+    /// false = 종전 순서(입력 전부 준비 → 러너 · <c>PFS_DEPTH_OVERLAP=0</c>). 실측(외관촬영 9컷 · fp16 · CUDA · ABBA): 종전 8.51초 → 선기동 5.52초 · 출력 바이트 동일.
+    /// </summary>
+    public bool OverlapInputPrep { get; init; } = true;
 
     /// <summary>
     /// 모델 교체 판정 표지 — <c>{ModelId}|{모델 파일 바이트 수}|{수정 시각 틱}|fp16 또는 fp32</c>. 메타의 표지와 다르면 모델 칸을 다시 만든다
@@ -78,6 +84,7 @@ public sealed record LocalDepthModelOptions(string PythonPath, string ScriptPath
             Fp16 = get(Fp16EnvVar)?.Trim() is not ("0" or "false" or "False" or "off"),
             Device = device is "cuda" or "cpu" ? device : "auto",
             TimeoutSec = timeout,
+            OverlapInputPrep = get(OverlapEnvVar)?.Trim() is not ("0" or "false" or "False" or "off"),
         };
     }
 }
@@ -114,18 +121,22 @@ public static class LocalDepthModelGenerator
     }
 
     /// <summary>러너 인자 — <c>{script} --manifest {tsv} --model {onnx} --device {auto|cuda|cpu} --width {px} [--fp16]</c>. 매니페스트 = UTF-8 <c>입력 PNG\t출력 PNG</c> 줄.</summary>
-    public static string[] BuildRunnerArgs(LocalDepthModelOptions options, string manifestPath)
+    public static string[] BuildRunnerArgs(LocalDepthModelOptions options, string manifestPath, bool waitInputs = false)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(manifestPath);
-        var a = new List<string>(10)
+        var a = new List<string>(11)
         {
             options.ScriptPath, "--manifest", manifestPath, "--model", options.ModelPath, "--device", options.Device,
             "--width", HeuristicDepthMapGenerator.Width.ToString(Inv),
         };
         if (options.Fp16) a.Add("--fp16");
+        if (waitInputs) a.Add("--wait-inputs");
         return a.ToArray();
     }
+
+    /// <summary>🧠 36차 — 러너 선기동 표지 접미사: 입력 PNG 옆에 <c>.ready</c>(준비 완료) 또는 <c>.skip</c>(준비 실패 — 러너가 그 사진을 건너뜀)을 둔다.</summary>
+    public const string ReadySuffix = ".ready", SkipSuffix = ".skip";
 
     /// <summary>출처 메타 JSON(UTF-8) — <c>schema · source · modelId · modelTag · fp16 · device · createdUtc</c>.</summary>
     public static byte[] BuildMeta(LocalDepthModelOptions options, DateTime createdUtc)
@@ -173,6 +184,8 @@ public static class LocalDepthModelGenerator
         => (await ProcessRunner.RunAsync(exe, args, ProcessCategory.HeavyEncoding, ct: ct).ConfigureAwait(false)).Ok;
 
     /// <summary>
+    /// 🧠 36차 — <see cref="LocalDepthModelOptions.OverlapInputPrep"/>(기본)이면 러너를 먼저 띄워 모델 로드와 입력 PNG 준비를 겹친다: 매니페스트 = 대상 전부,
+    /// 사진마다 입력 옆 표지(<see cref="ReadySuffix"/> · <see cref="SkipSuffix"/>)로 넘긴다. 입력이 전부 실패해도 러너는 이미 떠 있다(표지를 받고 곧 끝남).
     /// 사진 여러 장의 모델 칸을 프로세스 1회로 만든다. 사진 옆 사이드카가 있거나 같은 모델 표지의 모델 칸이 있으면 건너뛴다(모델 표지가 다르면 다시 만든다 = 모델 교체).
     /// 시간 상한 = <see cref="LocalDepthModelOptions.TimeoutSec"/> + 사진당 <see cref="LocalDepthModelOptions.PerImageTimeoutSec"/> 초 — 넘으면 프로세스를 끊고 남은 사진은 실패로 집계.
     /// </summary>
@@ -187,6 +200,8 @@ public static class LocalDepthModelGenerator
         var existing = 0;
         var pending = new List<(string Image, string Target, string Input, string Output)>(imagePaths.Count);
         var work = Path.Combine(Path.GetTempPath(), "pfs_depth_model_" + Guid.NewGuid().ToString("N"));
+        CancellationTokenSource? limit = null;
+        Task<bool>? early = null;   // 🧠 36차 — 선기동한 러너(입력 준비와 겹쳐 돈다)
         try
         {
             for (var i = 0; i < imagePaths.Count; i++)
@@ -201,8 +216,22 @@ public static class LocalDepthModelGenerator
             if (pending.Count == 0) return new DepthModelBatch(0, existing, skipped, "");
             Directory.CreateDirectory(work);
             Directory.CreateDirectory(cacheDir);
-            // 1) 사진 → 모델 입력 PNG(렌더와 같은 디코더)
+            var overlap = options.OverlapInputPrep;
+            var run = runner ?? DefaultRunAsync;
             var manifest = new StringBuilder(pending.Count * 160);
+            var manifestPath = Path.Combine(work, "manifest.tsv");
+            limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var limitToken = limit.Token;
+            if (overlap)
+            {
+                // 0) 🧠 36차 — 러너 선기동: 매니페스트(대상 전부)를 먼저 쓰고 러너를 띄운다. 모델 로드가 아래 입력 준비와 겹치고, 러너는 사진마다 표지를 기다린다
+                for (var i = 0; i < pending.Count; i++) manifest.Append(pending[i].Input).Append('\t').Append(pending[i].Output).Append('\n');
+                await File.WriteAllTextAsync(manifestPath, manifest.ToString(), new UTF8Encoding(false), ct).ConfigureAwait(false);
+                limit.CancelAfter(TimeSpan.FromSeconds(options.TimeoutSec + (double)LocalDepthModelOptions.PerImageTimeoutSec * pending.Count));
+                var earlyArgs = BuildRunnerArgs(options, manifestPath, waitInputs: true);
+                early = Task.Run(() => run(options.PythonPath, earlyArgs, limitToken), CancellationToken.None);
+            }
+            // 1) 사진 → 모델 입력 PNG(렌더와 같은 디코더)
             var prepared = 0;
             for (var i = 0; i < pending.Count; i++)
             {
@@ -212,25 +241,27 @@ public static class LocalDepthModelGenerator
                 var ok = ffmpegRunner is not null
                     ? await ffmpegRunner(ffmpeg, args, ct).ConfigureAwait(false)
                     : (await ProcessRunner.RunAsync(ffmpeg, args, ProcessCategory.LightweightProbe, ct: ct).ConfigureAwait(false)).Ok;
-                if (!ok || !File.Exists(p.Input)) continue;
-                manifest.Append(p.Input).Append('\t').Append(p.Output).Append('\n');
+                var ready = ok && File.Exists(p.Input);
+                if (overlap) await File.WriteAllBytesAsync(p.Input + (ready ? ReadySuffix : SkipSuffix), [], CancellationToken.None).ConfigureAwait(false);
+                if (!ready) continue;
+                if (!overlap) manifest.Append(p.Input).Append('\t').Append(p.Output).Append('\n');
                 prepared++;
             }
-            if (prepared == 0) return new DepthModelBatch(0, existing, skipped + pending.Count, "모델 입력 준비 실패(ffmpeg)");
-            var manifestPath = Path.Combine(work, "manifest.tsv");
-            await File.WriteAllTextAsync(manifestPath, manifest.ToString(), new UTF8Encoding(false), ct).ConfigureAwait(false);
             // 2) 러너 1회(시간 상한 · 호출자 취소와 구분)
             var note = "";
-            using (var limit = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            if (early is null)
             {
+                if (prepared == 0) return new DepthModelBatch(0, existing, skipped + pending.Count, "모델 입력 준비 실패(ffmpeg)");
+                await File.WriteAllTextAsync(manifestPath, manifest.ToString(), new UTF8Encoding(false), ct).ConfigureAwait(false);
                 limit.CancelAfter(TimeSpan.FromSeconds(options.TimeoutSec + (double)LocalDepthModelOptions.PerImageTimeoutSec * prepared));
-                try
-                {
-                    var ran = await (runner ?? DefaultRunAsync)(options.PythonPath, BuildRunnerArgs(options, manifestPath), limit.Token).ConfigureAwait(false);
-                    if (!ran) note = "깊이 모델 실행 실패(종료 코드)";
-                }
-                catch (OperationCanceledException) when (!ct.IsCancellationRequested) { note = "깊이 모델 시간 초과"; }
             }
+            try
+            {
+                var ran = await (early ?? run(options.PythonPath, BuildRunnerArgs(options, manifestPath), limitToken)).ConfigureAwait(false);
+                if (!ran) note = "깊이 모델 실행 실패(종료 코드)";
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { note = "깊이 모델 시간 초과"; }
+            if (prepared == 0) return new DepthModelBatch(0, existing, skipped + pending.Count, "모델 입력 준비 실패(ffmpeg)");
             // 3) 출력 검사 → 모델 칸 + 메타(부분 성공 보존 — 러너가 실패로 끝나도 이미 나온 정상 출력은 쓴다)
             int made = 0, failed = skipped;
             var meta = BuildMeta(options, DateTime.UtcNow);
@@ -258,6 +289,18 @@ public static class LocalDepthModelGenerator
         }
         finally
         {
+            if (early is not null)
+            {
+                // 입력 준비가 취소 · 예외로 끝났으면 표지를 기다리는 러너를 끊고 끝날 때까지 기다린다(작업 폴더 삭제 전).
+                // 이미 끝난 러너도 한 번 더 기다려 예외를 관찰한다(러너 실패 + 입력 준비 예외가 겹쳐도 미관찰 예외가 남지 않게).
+                try
+                {
+                    if (!early.IsCompleted) limit?.Cancel();
+                    await early.ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException) { }
+            }
+            limit?.Dispose();
             try { if (Directory.Exists(work)) Directory.Delete(work, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         }
     }

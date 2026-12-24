@@ -13,6 +13,9 @@ Contract with LocalDepthModelGenerator (C#):
   --device    auto | cuda | cpu
   --width     output width in px (height follows the input aspect ratio, even)
   --fp16      request FP16 (used only when the model input tensor is float16)
+  --wait-inputs  (36th pass) the manifest lists every job up front and the caller is still writing the inputs
+              while the model loads: before each job wait for "<input>.ready" (process it) or "<input>.skip"
+              (skip it); --wait-timeout seconds per input (default 120), a timeout counts as a skip
 Exit codes: 0 = model loaded and every listed image was attempted (per-image failures are
 reported on stdout and simply leave no output file), 2 = dependency or model load failure,
 3 = bad arguments. The caller validates every output file and falls back to the heuristic
@@ -47,7 +50,23 @@ def parse_args(argv):
     ap.add_argument("--width", type=int, default=512)
     ap.add_argument("--fp16", action="store_true")
     ap.add_argument("--side", type=int, default=DEFAULT_SIDE, help="short side fed to the model (multiple of 14)")
+    ap.add_argument("--wait-inputs", action="store_true",
+                    help="inputs are still being written: wait for '<input>.ready' (or '<input>.skip') before each job")
+    ap.add_argument("--wait-timeout", type=float, default=120.0, help="seconds to wait for one input marker")
     return ap.parse_args(argv)
+
+
+def wait_input(src, timeout):
+    """36th pass: the caller prepares inputs while the model loads. True = ready, False = skipped or timed out."""
+    import time
+    deadline = time.monotonic() + max(0.0, timeout)
+    ready, skip = src + ".ready", src + ".skip"
+    while True:
+        if os.path.exists(ready):
+            return True
+        if os.path.exists(skip) or time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
 
 
 def read_jobs(args):
@@ -155,6 +174,9 @@ def main(argv):
     bicubic = Image.Resampling.BICUBIC  # Pillow >= 9.1
     ok = 0
     for src, dst in jobs:
+        if args.wait_inputs and not wait_input(src, args.wait_timeout):
+            log("PFS_DEPTH SKIP\t%s" % (src,))
+            continue
         try:
             with Image.open(src) as im:
                 rgb = im.convert("RGB")

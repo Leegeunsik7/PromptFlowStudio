@@ -43,7 +43,7 @@ public sealed class PhotoStoryThirtyFifthPassTests : IDisposable
         => [0x89, (byte)'P', (byte)'N', (byte)'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, (byte)'I', (byte)'H', (byte)'D', (byte)'R', 0, 0, 0, 16, 0, 0, 0, 16, 8, 0, 0, 0, 0, 0, 0, 0, marker];
 
     private LocalDepthModelOptions Options(string modelContent = "onnx-v1")
-        => new(Text("venv/python.exe", "py"), Text("depth_anything_v2.py", "# runner"), Text("model.onnx", modelContent));
+        => new(Text("venv/python.exe", "py"), Text("depth_anything_v2.py", "# runner"), Text("model.onnx", modelContent)) { OverlapInputPrep = false };   // 이 클래스 = 종전 순서(입력 → 러너) 경로 · 선기동은 36차 테스트
 
     /// <summary>가짜 모델 러너 — 매니페스트의 출력 경로마다 정상 PNG 를 쓴다. 호출 인자를 기록.</summary>
     private static DepthModelRunner FakeModel(List<string[]> calls, bool succeed = true, bool writeOutputs = true) => (exe, args, _) =>
@@ -488,7 +488,7 @@ public sealed class PhotoStoryThirtyFifthPassRealFfmpegTests : IDisposable
         var script = Path.Combine(_dir, "runner.py");
         var onnx = Path.Combine(_dir, "model.onnx");
         foreach (var f in new[] { py, script, onnx }) File.WriteAllText(f, "stub");
-        var options = new LocalDepthModelOptions(py, script, onnx);
+        var options = new LocalDepthModelOptions(py, script, onnx) { OverlapInputPrep = false };   // 아래 가짜 러너는 호출 시점에 입력이 다 있다고 본다(종전 순서)
 
         // 1) 모델 미설정 = 휴리스틱만
         var none = await DepthMapPipeline.GenerateAllAsync(ff, null, [photo], cache, modelNoteKo: "깊이 모델 미설정");
