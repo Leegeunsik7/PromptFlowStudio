@@ -70,6 +70,14 @@ def read_jobs(args):
 def pick_providers(ort, device):
     available = ort.get_available_providers()
     if device != "cpu" and "CUDAExecutionProvider" in available:
+        # onnxruntime-gpu >= 1.21 ships CUDA/cuDNN as pip wheels (nvidia-*) that are NOT on the DLL search path.
+        # Without this call the CUDA provider fails to load (cublasLt64_*.dll missing) and the session silently runs on CPU.
+        preload = getattr(ort, "preload_dlls", None)
+        if preload is not None:
+            try:
+                preload()
+            except Exception as ex:  # a failed preload only means the CPU fallback below is used
+                log("PFS_DEPTH WARN preload_dlls failed: %s" % (ex,))
         return ["CUDAExecutionProvider", "CPUExecutionProvider"]
     if device == "cuda":
         raise RuntimeError("CUDAExecutionProvider not available (install onnxruntime-gpu)")
