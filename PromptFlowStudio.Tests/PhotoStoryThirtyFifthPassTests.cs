@@ -371,7 +371,8 @@ public sealed class PhotoStoryThirtyFifthPassTests : IDisposable
         Assert.Contains(Chain + ",format=gray,split=2[pdd1][pdd2];[pdd1]zoompan=z='", three);
         // 37차 — 구간 곡선이 선형 램프에서 S자(smoothstep)로 바뀜(구간 · 중점 그대로)
         Assert.Contains("lut=y='255*pow(clip((val-38)/51,0,1),2)*(3-2*clip((val-38)/51,0,1))',gblur=sigma=0.8:steps=1,scale=1920:1080:flags=bicubic[pdnm];[pdd2]zoompan=z='", three);
-        Assert.Contains("lut=y='255*pow(clip((val-115)/51,0,1),2)*(3-2*clip((val-115)/51,0,1))',gblur=sigma=0.8:steps=1,split=2[pdml][pdsl];", three);
+        // 39차 — 전경 구간 115..166 → 140..191(폭 그대로)
+        Assert.Contains("lut=y='255*pow(clip((val-140)/51,0,1),2)*(3-2*clip((val-140)/51,0,1))',gblur=sigma=0.8:steps=1,split=2[pdml][pdsl];", three);
         Assert.Contains("[pdno][pdnm]alphamerge[pdna];[pdbo][pdna]overlay=0:0:shortest=1[pdc1];[pdfo][pdm]alphamerge[pdfa];[pdc1][pdfa]overlay=0:0:shortest=1,setsar=1,format=yuv420p[pdc];", three);
         Assert.EndsWith("[pdc][pdsw]blend=c0_mode=screen:c0_opacity=0.3" + MotionFilterCompiler.LumaOnlyChromaKeep + ":shortest=1,setsar=1,format=yuv420p", three);
         Assert.Empty(PhotoStoryAtmosphereLayers.FindSources(three));
@@ -394,7 +395,7 @@ public sealed class PhotoStoryThirtyFifthPassTests : IDisposable
         Assert.Equal(expected, MotionFilterCompiler.DepthLayerAlpha(depth, MotionFilterCompiler.DepthMidLow, MotionFilterCompiler.DepthMidHigh), 9);
         // 37차 — 구간 끝 · 중점 값은 그대로, 구간 안 곡선만 S자
         Assert.Equal("255*pow(clip((val-38)/51,0,1),2)*(3-2*clip((val-38)/51,0,1))", MotionFilterCompiler.DepthLayerAlphaExpr(MotionFilterCompiler.DepthMidLow, MotionFilterCompiler.DepthMidHigh));
-        Assert.Equal("255*pow(clip((val-115)/51,0,1),2)*(3-2*clip((val-115)/51,0,1))", MotionFilterCompiler.DepthLayerAlphaExpr(MotionFilterCompiler.DepthFgLow, MotionFilterCompiler.DepthFgHigh));
+        Assert.Equal("255*pow(clip((val-140)/51,0,1),2)*(3-2*clip((val-140)/51,0,1))", MotionFilterCompiler.DepthLayerAlphaExpr(MotionFilterCompiler.DepthFgLow, MotionFilterCompiler.DepthFgHigh));
         Assert.True(MotionFilterCompiler.DepthMidHigh < MotionFilterCompiler.DepthFgLow);   // 중경이 다 찬 뒤 전경이 시작(세 레이어가 한 화소에서 동시에 섞이지 않는다)
         Assert.True(MotionFilterCompiler.DualLayerMidPush > 0 && MotionFilterCompiler.DualLayerMidPush < MotionFilterCompiler.DualLayerFgPush);
     }

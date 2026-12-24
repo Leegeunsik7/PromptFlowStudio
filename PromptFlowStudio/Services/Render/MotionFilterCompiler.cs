@@ -732,7 +732,9 @@ public static class MotionFilterCompiler
     /// <summary>🧠 35차 — 3레이어 중경 추가 배율(전경 <see cref="DualLayerFgPush"/> 의 절반 → 배경 &lt; 중경 &lt; 전경 순으로 빨라진다 · 인접 레이어 차 1080p 최대 ~22px).</summary>
     public const double DualLayerMidPush = 0.015;
     /// <summary>🧠 35차 — 3레이어 깊이 구간(0..255 · 흰색 = 가까움): 중경 알파 0 → 1 구간 · 전경 알파 0 → 1 구간. 구간 폭(51 = 0.2)이 깊이 방향 페더다(37차 — 구간 안 곡선 = S자).</summary>
-    public const int DepthMidLow = 38, DepthMidHigh = 89, DepthFgLow = 115, DepthFgHigh = 166;
+    /// 🧠 39차 — 전경 구간만 115..166 → 140..191(폭 51 유지 · 중경 구간 그대로): 전경 사이의 좁은 틈(저해상도 마스크에서 깊이가 평균돼 115..166 에 걸리던 곳)이 전경 알파 0.5 근처로 남아
+    /// 전경 궤적과 그 아래 궤적이 반투명으로 겹쳤다(실사진 컷 6 구리 부스바 왼쪽 이중 윤곽). 틈이 중경으로 넘어가 한 궤적만 보인다. 2레이어 · 타원 · 휴리스틱 그래프는 문자열까지 종전과 같다.
+    public const int DepthMidLow = 38, DepthMidHigh = 89, DepthFgLow = 140, DepthFgHigh = 191;
 
     /// <summary>
     /// C# 기준 구현 — 깊이 값(0..255) → 레이어 알파(0..255 · <paramref name="low"/> 이하 0 · <paramref name="high"/> 이상 255). <see cref="DepthLayerAlphaExpr"/> 와 1:1.

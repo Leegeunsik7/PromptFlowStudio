@@ -565,9 +565,10 @@ public static class PhotoStoryComposer
     ///   ▸ 카드마다 '계획 타임라인에서 이 경계가 올 시각'에 가장 가까운 비트를 고르되(29차 — 앞 컷의 스냅 오차가 누적되지 않음), 범위 안에 비트가 없으면 계획 길이 유지.
     ///   ▸ 길이는 표준 프레임률(24fps) 프레임 수로 정렬(실제 클립 길이와 같음) → 다음 경계 계산에 누적 오차가 없다.
     /// <paramref name="beats"/> 는 오름차순(초). 비어 있으면 계획 길이 그대로(<see cref="PhotoStoryBeatSnap.Snapped"/> = 0).
+    ///   ▸ 🥁 39차 — <paramref name="maxShiftSec"/> 를 주면 계획 경계에서 그보다 먼 비트는 고르지 않는다(그 컷은 계획 길이 유지). 기본 = 제한 없음(종전).
     /// </summary>
     public static PhotoStoryBeatSnap SnapDurationsToBeats(IReadOnlyList<double> plannedSec, IReadOnlyList<int>? whipCutIndices, IReadOnlyList<double>? beats,
-                                                          double minSec = MinCutSec, double maxSec = MaxCutSec)
+                                                          double minSec = MinCutSec, double maxSec = MaxCutSec, double maxShiftSec = double.PositiveInfinity)
     {
         ArgumentNullException.ThrowIfNull(plannedSec);
         var n = plannedSec.Count;
@@ -605,6 +606,7 @@ public static class PhotoStoryComposer
                     var f = (int)Math.Round(d * fps);
                     if (f < minFrames || f > maxFrames) continue;
                     var dist = Math.Abs(beats[i] - target);
+                    if (dist > maxShiftSec + 0.5 / fps) continue;   // 🥁 39차 — 계획 경계에서 너무 먼 비트는 버린다(이 컷은 계획 길이 유지)
                     if (dist < bestDist) { bestDist = dist; bestFrames = f; bestBeat = beats[i]; }
                 }
                 if (bestFrames > 0)
@@ -629,6 +631,13 @@ public static class PhotoStoryComposer
         };
     }
 
+    /// <summary>
+    /// 🥁 39차 — 템포가 잡히지 않은 음원(<see cref="BeatAnalysis.Bpm"/> = 0 · 강한 온셋만 비트로 돌려준 경우)에서 비트 스냅이 경계를 계획 시각에서 옮길 수 있는 최대 거리(초)
+    /// = 감지기 최저 템포(<see cref="AudioBeatDetector.MinBpm"/> = 60 BPM) 박자의 절반. 온셋이 드문드문해 1초 넘게 떨어진 비트로 끌려가 컷이 늘어지던 것만 막는다
+    /// (실측: 15초 CF 5컷 + 피아노 패드 = 본편 +1.5초). 템포가 잡힌 음원은 느린 박자여도 종전 그대로 맞춘다.
+    /// </summary>
+    public const double MaxBeatSnapShiftSec = 0.5;
+
     private static int LowerBound(IReadOnlyList<double> sorted, double value)
     {
         int lo = 0, hi = sorted.Count;
@@ -649,7 +658,7 @@ public static class PhotoStoryComposer
         ArgumentNullException.ThrowIfNull(plan);
         if (analysis is null || !analysis.HasBeats || plan.DurationsSec.Length == 0) return null;
         var beats = AudioBeatDetector.ExtendLooped(analysis, plan.DurationsSec.Length * MaxCutSec + 1);
-        var snap = SnapDurationsToBeats(plan.DurationsSec, plan.WhipCutIndices, beats);
+        var snap = SnapDurationsToBeats(plan.DurationsSec, plan.WhipCutIndices, beats, maxShiftSec: analysis.Bpm > 0 ? double.PositiveInfinity : MaxBeatSnapShiftSec);
         return snap.Snapped == 0 ? null : (plan with { DurationsSec = snap.DurationsSec }, snap);
     }
 
