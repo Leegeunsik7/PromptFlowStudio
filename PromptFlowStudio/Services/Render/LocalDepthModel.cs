@@ -92,6 +92,12 @@ public sealed record LocalDepthModelOptions(string PythonPath, string ScriptPath
 /// <summary>깊이 모델 프로세스 실행기(테스트 주입점) — true = 종료 코드 0.</summary>
 public delegate Task<bool> DepthModelRunner(string exe, IReadOnlyList<string> args, CancellationToken ct);
 
+/// <summary>
+/// 🧠 38차 — 실행 게이트를 거치는 깊이 모델 실행기(테스트 주입점). 게이트 슬롯을 얻어 프로세스를 띄우기 직전에 <paramref name="onGateEntered"/> 를 한 번 부른다
+/// (= 시간 상한을 그 시점부터 다시 센다). true = 종료 코드 0.
+/// </summary>
+public delegate Task<bool> DepthModelGatedRunner(string exe, IReadOnlyList<string> args, Action onGateEntered, CancellationToken ct);
+
 /// <summary>모델 칸 일괄 생성 결과 — 새로 만든 수 · 이미 있던 수(사진 옆 사이드카 · 같은 모델 표지의 모델 칸) · 실패 수(휴리스틱 폴백 대상) + 사유.</summary>
 public readonly record struct DepthModelBatch(int Generated, int Existing, int Failed, string NoteKo);
 
@@ -187,6 +193,9 @@ public static class LocalDepthModelGenerator
     private static string _lastRunnerTiming = "";
     /// <summary>기본 실행기로 돈 마지막 러너의 단계별 시간(접두사 뺀 한 줄 · 없으면 빈 문자열) — 측정 하네스 · 진단용.</summary>
     public static string LastRunnerTiming => Volatile.Read(ref _lastRunnerTiming);
+    private static long _lastRunnerGateWaitTicks;
+    /// <summary>🧠 38차 — 기본 실행기로 돈 마지막 러너가 실행 게이트 슬롯을 기다린 초(게이트 미설정 · 러너가 게이트 대상이 아니면 0 근처) — 측정 하네스 · 진단용.</summary>
+    public static double LastRunnerGateWaitSec => TimeSpan.FromTicks(Volatile.Read(ref _lastRunnerGateWaitTicks)).TotalSeconds;
 
     /// <summary>러너 표준 출력에서 마지막 단계별 시간 줄(접두사 뺀 내용)을 꺼낸다 — 없으면 빈 문자열.</summary>
     public static string ExtractRunnerTiming(string? stdout)
@@ -201,15 +210,33 @@ public static class LocalDepthModelGenerator
 
     private static readonly char[] LineEnds = ['\r', '\n'];
 
-    private static async Task<bool> DefaultRunAsync(string exe, IReadOnlyList<string> args, CancellationToken ct)
+    /// <summary>
+    /// 기본 실행기 — 중량 실행 게이트(<see cref="ProcessRunner.EncoderGate"/>) 슬롯 안에서 러너를 띄운다. 🧠 38차: 슬롯을 얻은 시점에 <paramref name="onGateEntered"/> 를 불러
+    /// 호출자가 시간 상한을 다시 세게 한다(게이트 대기가 러너 몫의 상한을 깎지 않는다). 슬롯 안의 실행은 게이트 없는 분류로 한 번만 지나간다(이중 대기 없음).
+    /// </summary>
+    private static async Task<bool> DefaultRunAsync(string exe, IReadOnlyList<string> args, Action onGateEntered, CancellationToken ct)
     {
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
-        var r = await ProcessRunner.RunAsync(exe, args, ProcessCategory.HeavyEncoding, ct: ct).ConfigureAwait(false);
+        long waitTicks = -1;
+        ProcessResult r;
+        try
+        {
+            r = await ProcessRunner.RunGatedAsync(exe, ProcessCategory.HeavyEncoding, c =>
+            {
+                Volatile.Write(ref waitTicks, System.Diagnostics.Stopwatch.GetElapsedTime(started).Ticks);
+                onGateEntered();
+                return ProcessRunner.RunAsync(exe, args, ProcessCategory.ShellExternal, ct: c);
+            }, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) { r = new(false, -2, "", "취소됨"); }   // 슬롯 대기 중 취소(종전 = ProcessRunner 가 같은 결과로 바꿔 줌)
         var timing = ExtractRunnerTiming(r.StdOut);
         Volatile.Write(ref _lastRunnerTiming, timing);
-        var sec = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds;
-        if (sec >= SlowRunnerSec)
-            Program.Log("LocalDepthModel.SlowRunner", new TimeoutException("깊이 모델 러너 " + sec.ToString("0.00", Inv) + "초(실행 게이트 대기 포함) · " + (timing.Length > 0 ? timing : "단계 기록 없음")));
+        var total = System.Diagnostics.Stopwatch.GetElapsedTime(started);
+        var wait = Volatile.Read(ref waitTicks);
+        Volatile.Write(ref _lastRunnerGateWaitTicks, wait < 0 ? total.Ticks : wait);   // 슬롯을 못 얻고 끝났으면 전부 대기
+        if (total.TotalSeconds >= SlowRunnerSec)
+            Program.Log("LocalDepthModel.SlowRunner", new TimeoutException("깊이 모델 러너 " + total.TotalSeconds.ToString("0.00", Inv) + "초(실행 게이트 대기 "
+                + LastRunnerGateWaitSec.ToString("0.00", Inv) + "초 포함) · " + (timing.Length > 0 ? timing : "단계 기록 없음")));
         return r.Ok;
     }
 
@@ -218,9 +245,12 @@ public static class LocalDepthModelGenerator
     /// 사진마다 입력 옆 표지(<see cref="ReadySuffix"/> · <see cref="SkipSuffix"/>)로 넘긴다. 입력이 전부 실패해도 러너는 이미 떠 있다(표지를 받고 곧 끝남).
     /// 사진 여러 장의 모델 칸을 프로세스 1회로 만든다. 사진 옆 사이드카가 있거나 같은 모델 표지의 모델 칸이 있으면 건너뛴다(모델 표지가 다르면 다시 만든다 = 모델 교체).
     /// 시간 상한 = <see cref="LocalDepthModelOptions.TimeoutSec"/> + 사진당 <see cref="LocalDepthModelOptions.PerImageTimeoutSec"/> 초 — 넘으면 프로세스를 끊고 남은 사진은 실패로 집계.
+    /// 🧠 38차 — 기본 실행기(· <paramref name="gatedRunner"/>)는 실행 게이트 슬롯을 얻은 시점에 같은 상한을 다시 센다: 게이트 대기는 상한 1회분까지만 기다리고,
+    /// 러너는 그와 별개로 상한 1회분을 온전히 받는다. 주입 실행기(<paramref name="runner"/>)는 게이트를 모르므로 종전 그대로(한 번만 센다).
     /// </summary>
     public static async Task<DepthModelBatch> GenerateAllAsync(string ffmpeg, LocalDepthModelOptions options, IReadOnlyList<string> imagePaths, string? cacheDir,
-                                                               DepthModelRunner? runner = null, FfmpegRunner? ffmpegRunner = null, CancellationToken ct = default)
+                                                               DepthModelRunner? runner = null, FfmpegRunner? ffmpegRunner = null, CancellationToken ct = default,
+                                                               DepthModelGatedRunner? gatedRunner = null)
     {
         ArgumentNullException.ThrowIfNull(ffmpeg);
         ArgumentNullException.ThrowIfNull(options);
@@ -247,17 +277,28 @@ public static class LocalDepthModelGenerator
             Directory.CreateDirectory(work);
             Directory.CreateDirectory(cacheDir);
             var overlap = options.OverlapInputPrep;
-            var run = runner ?? DefaultRunAsync;
             var manifest = new StringBuilder(pending.Count * 160);
             var manifestPath = Path.Combine(work, "manifest.tsv");
             limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
             var limitToken = limit.Token;
+            // 🧠 38차 — 게이트 슬롯을 얻은 시점에 상한을 다시 센다(이미 끊겼으면 무효 · 정리 뒤 늦게 불려도 예외 없음)
+            var limitSource = limit;
+            var budgetSec = 0.0;
+            void RearmAtGateEntry()
+            {
+                try { limitSource.CancelAfter(TimeSpan.FromSeconds(Volatile.Read(ref budgetSec))); }
+                catch (ObjectDisposedException) { }
+            }
+            DepthModelRunner run = runner ?? (gatedRunner is not null
+                ? (exe, a, c) => gatedRunner(exe, a, RearmAtGateEntry, c)
+                : (exe, a, c) => DefaultRunAsync(exe, a, RearmAtGateEntry, c));
             if (overlap)
             {
                 // 0) 🧠 36차 — 러너 선기동: 매니페스트(대상 전부)를 먼저 쓰고 러너를 띄운다. 모델 로드가 아래 입력 준비와 겹치고, 러너는 사진마다 표지를 기다린다
                 for (var i = 0; i < pending.Count; i++) manifest.Append(pending[i].Input).Append('\t').Append(pending[i].Output).Append('\n');
                 await File.WriteAllTextAsync(manifestPath, manifest.ToString(), new UTF8Encoding(false), ct).ConfigureAwait(false);
-                limit.CancelAfter(TimeSpan.FromSeconds(options.TimeoutSec + (double)LocalDepthModelOptions.PerImageTimeoutSec * pending.Count));
+                Volatile.Write(ref budgetSec, options.TimeoutSec + (double)LocalDepthModelOptions.PerImageTimeoutSec * pending.Count);
+                limit.CancelAfter(TimeSpan.FromSeconds(budgetSec));
                 var earlyArgs = BuildRunnerArgs(options, manifestPath, waitInputs: true);
                 early = Task.Run(() => run(options.PythonPath, earlyArgs, limitToken), CancellationToken.None);
             }
@@ -287,7 +328,8 @@ public static class LocalDepthModelGenerator
             {
                 if (prepared == 0) return new DepthModelBatch(0, existing, skipped + pending.Count, "모델 입력 준비 실패(ffmpeg)");
                 await File.WriteAllTextAsync(manifestPath, manifest.ToString(), new UTF8Encoding(false), ct).ConfigureAwait(false);
-                limit.CancelAfter(TimeSpan.FromSeconds(options.TimeoutSec + (double)LocalDepthModelOptions.PerImageTimeoutSec * prepared));
+                Volatile.Write(ref budgetSec, options.TimeoutSec + (double)LocalDepthModelOptions.PerImageTimeoutSec * prepared);
+                limit.CancelAfter(TimeSpan.FromSeconds(budgetSec));
             }
             try
             {
