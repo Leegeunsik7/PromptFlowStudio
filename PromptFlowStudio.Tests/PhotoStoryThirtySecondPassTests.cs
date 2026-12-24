@@ -347,6 +347,126 @@ public sealed class PhotoStoryThirtySecondPassRealFfmpegTests : IDisposable
     }
 
     /// <summary>
+    /// 🧪 34차 측정 전용 실행기 — 컷 렌더 호출(<c>photo_NN.mp4</c> · libx264)만 가로채 NVENC 로 돌린다. 그 밖의 호출은 <see cref="GpuEncodeRunner.RunAsync"/> 그대로.
+    /// 세션 모드: 컷마다 1프로세스 · 동시 세션 상한(넘치면 대기 없이 libx264). 묶음 모드: 창 안에 모인 컷을 ffmpeg 1프로세스 · 출력 여러 개로 합친다
+    /// (입력 번호 · 필터 라벨을 컷별로 밀어 그래프를 컷마다 따로 둔다 = 그래프별 스레드 유지). NVENC 실패 = 그 컷(묶음)만 원본 인자로 재실행.
+    /// </summary>
+    private sealed class MeasureCutExperiment(GpuEncodeRunner gpu, FfmpegRunner inner, int sessions, int bundle, int windowMs)
+    {
+        private readonly SemaphoreSlim? _sessions = sessions > 0 ? new SemaphoreSlim(sessions, sessions) : null;
+        private readonly List<(IReadOnlyList<string> Orig, string[] Nv, TaskCompletionSource<bool> Done)> _pending = [];
+        private readonly List<int> _bundleSizes = [];
+        private int _stamp, _nvencCuts, _overflow, _fallback;
+
+        public bool Enabled => sessions > 0 || bundle > 0;
+
+        /// <summary>이번 패스 집계 한 줄 — 읽고 나면 0 으로 되돌린다(첫 렌더 · 재렌더 구분).</summary>
+        public string TakeSummary()
+        {
+            string sizes;
+            lock (_bundleSizes) { sizes = string.Join(',', _bundleSizes); _bundleSizes.Clear(); }
+            return "sessions=" + sessions.ToString(Inv) + " bundle=" + bundle.ToString(Inv) + " nvencCuts=" + Interlocked.Exchange(ref _nvencCuts, 0).ToString(Inv)
+                + " overflowX264=" + Interlocked.Exchange(ref _overflow, 0).ToString(Inv) + " fallback=" + Interlocked.Exchange(ref _fallback, 0).ToString(Inv) + " bundles=[" + sizes + "]";
+        }
+
+        private static bool IsCut(IReadOnlyList<string> a)
+        {
+            if (a.Count < 8) return false;
+            var name = Path.GetFileName(a[^1]);
+            return name.StartsWith("photo_", StringComparison.Ordinal) && name.EndsWith(".mp4", StringComparison.Ordinal);
+        }
+
+        public async Task<bool> RunAsync(string exe, IReadOnlyList<string> a, CancellationToken ct)
+        {
+            if (!IsCut(a) || GpuEncodeRunner.RewriteForNvenc(a) is not { } nv) return await gpu.RunAsync(exe, a, ct);
+            if (bundle > 0) return await EnqueueAsync(exe, a, nv, ct);
+            if (!_sessions!.Wait(0, CancellationToken.None)) { Interlocked.Increment(ref _overflow); return await gpu.RunAsync(exe, a, ct); }
+            bool ok;
+            try { ok = await inner(exe, nv, ct); }
+            finally { _sessions.Release(); }
+            if (ok) { Interlocked.Increment(ref _nvencCuts); return true; }
+            if (ct.IsCancellationRequested) return false;
+            Interlocked.Increment(ref _fallback);
+            return await gpu.RunAsync(exe, a, ct);
+        }
+
+        private Task<bool> EnqueueAsync(string exe, IReadOnlyList<string> orig, string[] nv, CancellationToken ct)
+        {
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            List<(IReadOnlyList<string> Orig, string[] Nv, TaskCompletionSource<bool> Done)>? full = null;
+            int stamp;
+            lock (_pending)
+            {
+                _pending.Add((orig, nv, tcs));
+                stamp = ++_stamp;
+                if (_pending.Count >= bundle) { full = [.. _pending]; _pending.Clear(); }
+            }
+            if (full is not null) _ = FlushAsync(exe, full, ct);
+            else
+                _ = Task.Run(async () =>
+                {
+                    try { await Task.Delay(windowMs, ct); } catch (OperationCanceledException) { }
+                    List<(IReadOnlyList<string> Orig, string[] Nv, TaskCompletionSource<bool> Done)>? late = null;
+                    lock (_pending) { if (_stamp == stamp && _pending.Count > 0) { late = [.. _pending]; _pending.Clear(); } }   // 창 동안 새 컷이 없었다 → 모인 만큼 실행
+                    if (late is not null) await FlushAsync(exe, late, ct);
+                }, CancellationToken.None);
+            return tcs.Task;
+        }
+
+        private async Task FlushAsync(string exe, List<(IReadOnlyList<string> Orig, string[] Nv, TaskCompletionSource<bool> Done)> batch, CancellationToken ct)
+        {
+            var ok = false;
+            try
+            {
+                lock (_bundleSizes) _bundleSizes.Add(batch.Count);
+                ok = await inner(exe, batch.Count == 1 ? batch[0].Nv : Merge(batch), ct);
+                if (ok) foreach (var b in batch) ok &= File.Exists(b.Orig[^1]) && new FileInfo(b.Orig[^1]).Length > 0;
+            }
+            catch (Exception ex) when (ex is InvalidDataException or IOException or InvalidOperationException or OperationCanceledException) { ok = false; }
+            if (ok)
+            {
+                Interlocked.Add(ref _nvencCuts, batch.Count);
+                foreach (var b in batch) b.Done.TrySetResult(true);
+                return;
+            }
+            if (!ct.IsCancellationRequested) Interlocked.Add(ref _fallback, batch.Count);
+            await Task.WhenAll(batch.Select(async b =>
+            {
+                var r = false;
+                try { r = !ct.IsCancellationRequested && await gpu.RunAsync(exe, b.Orig, ct); }
+                catch (OperationCanceledException) { }
+                b.Done.TrySetResult(r);
+            }));
+        }
+
+        /// <summary>컷 인자 여러 벌 → 1프로세스 인자: 공통 머리 1회 · 입력 이어 붙임 · 컷별 <c>-filter_complex</c>(입력 번호 += 앞 컷 입력 수 · 라벨 뒤에 <c>_bN</c>) · 컷별 출력 옵션.</summary>
+        private static string[] Merge(List<(IReadOnlyList<string> Orig, string[] Nv, TaskCompletionSource<bool> Done)> batch)
+        {
+            string[] head = ["-y", "-hide_banner", "-loglevel", "error"];
+            var inputs = new List<string>();
+            var graphs = new List<string>();
+            var outs = new List<string>();
+            var offset = 0;
+            for (var j = 0; j < batch.Count; j++)
+            {
+                var a = batch[j].Nv;
+                var fc = Array.IndexOf(a, "-filter_complex");
+                if (fc < head.Length || !a.AsSpan(0, head.Length).SequenceEqual(head) || Array.LastIndexOf(a, "-filter_complex") != fc) throw new InvalidDataException("묶을 수 없는 컷 인자");
+                var off = offset;
+                var tag = "_b" + j.ToString(Inv);
+                string Shift(string s) => System.Text.RegularExpressions.Regex.Replace(
+                    System.Text.RegularExpressions.Regex.Replace(s, @"\[(\d+)(:[^\]]*)?\]", m => "[" + (int.Parse(m.Groups[1].Value, Inv) + off).ToString(Inv) + m.Groups[2].Value + "]"),
+                    @"\[([A-Za-z_]\w*)\]", "[$1" + tag + "]");
+                for (var i = head.Length; i < fc; i++) { inputs.Add(a[i]); if (a[i] is "-i") offset++; }
+                graphs.Add("-filter_complex");
+                graphs.Add(Shift(a[fc + 1]));
+                for (var i = fc + 2; i < a.Length; i++) outs.Add(a[i - 1] is "-map" ? Shift(a[i]) : a[i]);
+            }
+            return [.. head, .. inputs, .. graphs, .. outs];
+        }
+    }
+
+    /// <summary>
     /// ⏱ opt-in 실사진 실측(<c>PFS_PHOTO_DIR</c> = 사진 폴더 · <c>PFS_BENCH_OUT</c> = 결과 폴더 · 선택 <c>PFS_MEASURE_DEPTH_DIR</c> = 깊이 맵 캐시: 있으면 렌더 전에 휴리스틱 깊이 맵 생성).
     /// 원본 경로 그대로 🎬 다이내믹 CF 마스터(앱 렌더 버튼과 같은 <see cref="PhotoStoryRenderProfile.MasterFor"/>)를 앱과 같은 구성
     /// (GPU 라우팅 실행기 · 실측 프로브 합본기 · 🔗 공동 분석 · 🥁 비트 · 프로브 선예열 · 대기 레이어 선렌더 · 🧯 부하 가드 · ♻ 컷 캐시(빈 폴더에서 시작))으로
@@ -391,7 +511,9 @@ public sealed class PhotoStoryThirtySecondPassRealFfmpegTests : IDisposable
             var t0 = traceClock.Elapsed.TotalSeconds;
             var r = await ProcessRunner.RunAsync(exe, a, ct: c);
             var enc = "-";
-            for (var i = 0; i + 1 < a.Count; i++) if (a[i] is "-c:v") enc = a[i + 1];
+            var nvOut = 0;   // 한 프로세스가 연 NVENC 출력(= 인코더 초기화) 수 — 묶음은 2 이상
+            for (var i = 0; i + 1 < a.Count; i++) if (a[i] is "-c:v") { enc = a[i + 1]; if (enc == GpuEncodeRunner.NvencEncoder) nvOut++; }
+            if (nvOut > 1) enc += "x" + nvOut.ToString(Inv);
             lock (trace) trace.Add((t0, traceClock.Elapsed.TotalSeconds - t0, enc, Path.GetFileName(a[^1]), string.Join(' ', a)));
             return r.Ok && r.ExitCode == 0;
         };
@@ -401,7 +523,13 @@ public sealed class PhotoStoryThirtySecondPassRealFfmpegTests : IDisposable
             lock (trace) trace.Add((t0, traceClock.Elapsed.TotalSeconds - t0, kind, Path.GetFileName(path), kind + " " + path));
         }
         var gpu = new GpuEncodeRunner(new HardwareAccelDetector(() => ff), timed, enabled: true, probe);
-        FfmpegRunner run = gpu.RunAsync;
+        // 🧪 34차 실험 스위치(기본 꺼짐 = 종전 실행기 그대로 · 제품 코드 무변경 · 컷 캐시 키는 원본 libx264 인자 기준 그대로)
+        //    PFS_MEASURE_NVENC_CUTS=N   : 컷(photo_NN.mp4)을 컷마다 h264_nvenc 로 — 동시 세션 상한 N, 넘치면 기다리지 않고 libx264(제품 실행기와 같은 규칙)
+        //    PFS_MEASURE_NVENC_BUNDLE=K : 같은 때 도착한 캐시 미스 컷 최대 K개를 ffmpeg 1프로세스(출력 K개 · h264_nvenc)로 묶음(모으는 창 PFS_MEASURE_BUNDLE_WINDOW_MS · 기본 300)
+        static int EnvInt(string name) => int.TryParse(Environment.GetEnvironmentVariable(name), NumberStyles.Integer, Inv, out var v) && v > 0 ? v : 0;
+        FfmpegRunner plain = static async (exe, a, c) => { var r = await ProcessRunner.RunAsync(exe, a, ct: c); return r.Ok && r.ExitCode == 0; };
+        var exp = new MeasureCutExperiment(gpu, timed ?? plain, EnvInt("PFS_MEASURE_NVENC_CUTS"), EnvInt("PFS_MEASURE_NVENC_BUNDLE"), EnvInt("PFS_MEASURE_BUNDLE_WINDOW_MS") is > 0 and var wms ? wms : 300);
+        FfmpegRunner run = exp.Enabled ? exp.RunAsync : gpu.RunAsync;
         var cutLimit = int.TryParse(Environment.GetEnvironmentVariable("PFS_MEASURE_CUT_LIMIT"), NumberStyles.Integer, Inv, out var cl) && cl > 0 ? cl : 0;
         var cutCache = Path.Combine(outDir, "cutcache_" + Guid.NewGuid().ToString("N")[..8]);   // 빈 캐시에서 시작 = 첫 렌더
         PhotoStoryService Service() => new(() => ff, run, outro => new FFmpegVideoStitchService(() => ff, run, static async (f, v, c) => (await MediaProbeCache.Shared.GetAsync(f, v, c))?.Probe)
@@ -449,6 +577,7 @@ public sealed class PhotoStoryThirtySecondPassRealFfmpegTests : IDisposable
                   .Append(" depth=[").Append(d.DepthStateKo).Append(" | ").Append(d.DepthStrengthKo).Append(" | ").Append(d.DepthFallbackReasonKo).Append(']')
                   .Append(" encoder=").Append(gpu.ActiveEncoder).Append('\n')
                   .Append("  msg=").Append(res.Message.Replace('\n', ' ')).Append('\n');
+            if (exp.Enabled) report.Append("  exp ").Append(name).Append(' ').Append(exp.TakeSummary()).Append('\n');
             if (trace is null) return;
             var full = new System.Text.StringBuilder();
             lock (trace)
