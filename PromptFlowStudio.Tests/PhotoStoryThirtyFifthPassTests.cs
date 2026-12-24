@@ -317,7 +317,10 @@ public sealed class PhotoStoryThirtyFifthPassTests : IDisposable
         Assert.Equal(PhotoStoryCutCache.ComputeKey(fp + "|depth:" + dfp + "|src:model", args, photo, clip), kModel);
         Assert.NotEqual(kHeuristic, kModel);
 
+        var before = File.GetLastWriteTimeUtc(model);
         File.WriteAllBytes(model, TinyPng(6));                                         // 모델 교체 = 깊이 맵 내용 변경 → 그 컷 키만 변경
+        // 43차: 같은 크기 재기록이 같은 mtime 틱에 떨어지면 내용 지문 메모(경로|크기|mtime)가 이전 해시를 돌려준다(병렬 전수 1회 실패) — 실제 교체처럼 시각을 옮긴다
+        File.SetLastWriteTimeUtc(model, before.AddSeconds(2));
         Assert.NotEqual(kModel, PhotoStoryService.CutCacheKey(photo, model, args, clip));
         Assert.Equal(kHeuristic, PhotoStoryService.CutCacheKey(photo, heuristic, args, clip));
         Assert.Equal(PhotoStoryCutCache.ComputeKey(fp, args, photo, clip), PhotoStoryService.CutCacheKey(photo, null, args, clip));   // 깊이 맵 없는 컷 = 불변

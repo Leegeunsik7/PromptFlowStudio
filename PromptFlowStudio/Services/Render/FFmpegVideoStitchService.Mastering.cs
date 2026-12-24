@@ -242,12 +242,39 @@ public sealed partial class FFmpegVideoStitchService
         catch (System.Text.Json.JsonException) { return null; }
     }
 
-    /// <summary>2패스 선형 정규화 필터 — <see cref="LoudnessNormalizeFilter"/> + 1차 측정값 + <c>linear=true</c>.</summary>
+    /// <summary><see cref="LoudnessNormalizeFilter"/> 의 목표값(통합 LUFS · 트루 피크 dBTP · 라우드니스 범위 LU).</summary>
+    public const double LoudnessTargetI = -14, LoudnessTargetTp = -1.0, LoudnessTargetLra = 11;
+    /// <summary>43차 — 선형 유지를 위해 목표 I 를 낮출 수 있는 최대폭(dB) · 반올림 여유(dB).</summary>
+    public const double LinearHoldMaxTrimDb = 1.0, LinearHoldMarginDb = 0.05;
+
+    /// <summary>
+    /// 🎚 43차 — 2패스 목표 통합 라우드니스. <c>loudnorm</c> 선형 조건(measured_TP + (I − measured_I) ≤ TP · measured_LRA ≤ LRA)을
+    /// 근소하게(≤ <see cref="LinearHoldMaxTrimDb"/>) 넘는 측정값이면 넘친 만큼(+<see cref="LinearHoldMarginDb"/>)만 목표 I 를 낮춰 선형을 지킨다
+    /// (42차 원장: 앞 4컷만 자막 · 무덕킹 BGM PLR 13.2 dB → TP+게인 −0.80 → 동적 모드 · 덕킹 8 → 2.31 dB).
+    /// 조건을 이미 만족하거나 · 초과가 크거나 · LRA 초과(목표 I 로 못 고침)면 <see cref="LoudnessTargetI"/> 그대로(종전 문자열과 동일).
+    /// </summary>
+    public static double LinearHoldTargetI(LoudnessMeasurement m)
+    {
+        ArgumentNullException.ThrowIfNull(m);
+        var inv = CultureInfo.InvariantCulture;
+        // ffmpeg 가 판정에 쓰는 값 = 필터 문자열에 적힌 2자리 값
+        var mi = double.Parse(m.InputI.ToString("0.##", inv), inv);
+        var tp = double.Parse(m.InputTp.ToString("0.##", inv), inv);
+        var lra = double.Parse(m.InputLra.ToString("0.##", inv), inv);
+        var over = tp + (LoudnessTargetI - mi) - LoudnessTargetTp;
+        if (!(over > 0) || lra > LoudnessTargetLra || over + LinearHoldMarginDb > LinearHoldMaxTrimDb) return LoudnessTargetI;
+        return LoudnessTargetI - Math.Ceiling(Math.Round((over + LinearHoldMarginDb) * 100, 6)) / 100;
+    }
+
+    /// <summary>2패스 선형 정규화 필터 — <see cref="LoudnessNormalizeFilter"/>(목표 I 는 <see cref="LinearHoldTargetI"/>) + 1차 측정값 + <c>linear=true</c>.</summary>
     public static string BuildLinearLoudnessFilter(LoudnessMeasurement m)
     {
         ArgumentNullException.ThrowIfNull(m);
         var inv = CultureInfo.InvariantCulture;
-        return LoudnessNormalizeFilter + ":measured_I=" + m.InputI.ToString("0.##", inv) + ":measured_TP=" + m.InputTp.ToString("0.##", inv)
+        var ti = LinearHoldTargetI(m);
+        var head = ti == LoudnessTargetI ? LoudnessNormalizeFilter
+            : "loudnorm=I=" + ti.ToString("0.##", inv) + ":TP=" + LoudnessTargetTp.ToString("0.0", inv) + ":LRA=" + LoudnessTargetLra.ToString("0", inv);
+        return head + ":measured_I=" + m.InputI.ToString("0.##", inv) + ":measured_TP=" + m.InputTp.ToString("0.##", inv)
              + ":measured_LRA=" + m.InputLra.ToString("0.##", inv) + ":measured_thresh=" + m.InputThresh.ToString("0.##", inv)
              + ":offset=" + m.TargetOffset.ToString("0.##", inv) + ":linear=true";
     }

@@ -265,7 +265,9 @@ public sealed class PhotoStoryFortySecondPassRealFfmpegTests
         }
         Pass outroP = passes[0], full = passes[1], contrast = passes[2];
         // 42차 수정 대상: 아웃트로 포함(마지막 컷 덕킹) · 아웃트로 없는 마스터는 선형 유지.
-        // duck_contrast(무덕킹 5컷)는 아웃트로와 무관하게 무덕킹 BGM 의 TP − I 가 13 dB 를 넘어 동적 모드(실측 TP+게인 −0.80) — 원장에만 남긴다(다음 과제).
+        // duck_contrast(무덕킹 5컷)는 아웃트로와 무관하게 무덕킹 BGM 의 TP − I 가 13 dB 를 넘어 목표 −14 로는 동적 모드(실측 TP+게인 −0.80).
+        // 43차: 근소 초과는 목표 I 를 −14.25 로 낮춰 선형 유지(LinearHoldTargetI) — 덕킹 깊이 2.31 → 7.30 dB 실측.
+        Assert.True(PhotoStoryFortyFirstPassRealFfmpegTests.LinearHolds(contrast.Measured!, targetI: FFmpegVideoStitchService.LinearHoldTargetI(contrast.Measured!)), "부분 자막 2패스 선형 이탈");
         Assert.True(PhotoStoryFortyFirstPassRealFfmpegTests.LinearHolds(outroP.Measured!), "아웃트로 포함 2패스 선형 이탈");
         Assert.True(PhotoStoryFortyFirstPassRealFfmpegTests.LinearHolds(full.Measured!), "마스터 2패스 선형 이탈");
         Assert.Equal(full.Measured!.InputTp, outroP.Measured!.InputTp, 2);   // 아웃트로가 피크를 더하지 않는다(41차: −24.76 → −19.88)
@@ -293,5 +295,6 @@ public sealed class PhotoStoryFortySecondPassRealFfmpegTests
         _output.WriteLine(line);
         Assert.True(worst <= 1.0, "아웃트로 포함 본편 음량 꼴이 마스터와 다름: " + line);
         Assert.True(double.IsFinite(depth), "덕킹 깊이 측정 불가: " + line);
+        Assert.True(depth >= 6.0, "부분 자막 덕킹 깊이 부족(43차 실측 7.30 · 동적 모드 2.31): " + line);
     }
 }
