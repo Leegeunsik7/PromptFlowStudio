@@ -507,7 +507,23 @@ public sealed partial class FFmpegVideoStitchService
     }
 
     /// <summary>
-    /// 덕킹 볼륨 필터 — <c>volume='1-0.602*clip(Σ min((t-(s-A))/A,(e+R-t)/R),0,1)':eval=frame</c>.
+    /// 🏁 42차 — 아웃트로 덕킹 연장. 마지막 덕킹 구간이 본편 끝(<paramref name="mainSec"/>)에 닿아 있으면 그 구간을 아웃트로 끝까지 늘린다
+    /// (본편 마지막 레벨 그대로 아웃트로의 페이드 아웃으로 이어짐). 늘리지 않으면 아웃트로 첫 프레임에서 BGM 이 덕킹에서 풀려 피크가 솟고
+    /// (실측 measured_TP −24.76 → −19.88 · TP+게인 +1.51) <c>loudnorm</c> 2패스가 선형을 잃는다. 마지막 컷이 덕킹 밖이면 원본 그대로.
+    /// </summary>
+    public static AudioDuckWindow[] ExtendDuckOverOutro(AudioDuckWindow[] windows, double mainSec, double outroSec)
+    {
+        ArgumentNullException.ThrowIfNull(windows);
+        if (windows.Length == 0 || !double.IsFinite(mainSec) || !double.IsFinite(outroSec) || outroSec <= 0) return windows;
+        var last = windows[^1];
+        if (!double.IsFinite(last.EndSec) || last.EndSec < mainSec - DuckReleaseSec) return windows;   // 본편 끝 전에 풀린 덕킹 = 아웃트로는 원래 무덕킹
+        var copy = (AudioDuckWindow[])windows.Clone();
+        copy[^1] = last with { EndSec = Math.Max(last.EndSec, mainSec + outroSec) };
+        return copy;
+    }
+
+    /// <summary>
+    /// 덕킹 볼륨 필터 —<c>volume='1-0.602*clip(Σ min((t-(s-A))/A,(e+R-t)/R),0,1)':eval=frame</c>.
     /// 구간 안 = <see cref="DuckGain"/>, 밖 = 1.0, 경계는 선형 램프(어택은 구간 시작 '전' 0.15초에 내려가 시작 시점에 완전 감쇠). 구간 없으면 null.
     /// </summary>
     public static string? BuildDuckVolumeFilter(IReadOnlyList<AudioDuckWindow>? windows)

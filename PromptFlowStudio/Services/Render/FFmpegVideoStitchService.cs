@@ -848,6 +848,8 @@ public sealed partial class FFmpegVideoStitchService
 
         // 🏁 아웃트로 ON + BGM → BGM 은 아웃트로 덧붙임 '이후' 본편+1.5초 전체에 믹싱(아웃트로 끝까지 이어지고 마지막 1.5초 afade=t=out).
         var outro = !r.IsVirtual && r.OutputPath is not null ? SafeBrandOutro() : null;
+        // 🎚 42차 — 마지막 컷이 덕킹 중이면 아웃트로 1.5초도 같은 덕킹으로 잇는다(풀리면 BGM 이 +8dB 로 솟아 TP+게인 > −1 → 2패스 loudnorm 이 동적 모드로 떨어진다).
+        if (outro is not null) duck = ExtendDuckOverOutro(duck, TotalDurationOf(cuts), BrandOutro.DurationSec);
         var bgmMixed = false;
         string? bgmSkip = null;
         Task<(string? AudioPath, bool Mastered)>? bgmAudioTask = null;
