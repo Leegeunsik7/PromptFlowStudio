@@ -663,6 +663,24 @@ public sealed class PhotoStoryTests : IDisposable
         var mobile = File.ReadAllText(Path.Combine(Root, "PromptFlowStudio.Mobile", "MauiProgram.cs"));
         Assert.Contains("new PromptFlowStudio.Services.Render.PhotoStoryService()", mobile);
     }
+}
+
+/// <summary>
+/// 📸 포토 스토리 실제 ffmpeg 실측 — 합성 시간 벽시계 상한(120초) 단언 → SerialWallClock(docs/rules_testing.md).
+/// 병렬 풀 경합에서만 상한을 넘는 간헐 실패 차단: 예산·단언 값은 그대로, 격리만.
+/// </summary>
+[Trait("Category", "FastUnit")]
+[Collection("SerialWallClock")]
+public sealed class PhotoStoryRealFfmpegTests : IDisposable
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "pfs_photostory_real_" + Guid.NewGuid().ToString("N"));
+
+    public PhotoStoryRealFfmpegTests() => Directory.CreateDirectory(_dir);
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_dir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+    }
 
     // ───────────── 9. 실제 ffmpeg 실측(없으면 생략) ─────────────
 
