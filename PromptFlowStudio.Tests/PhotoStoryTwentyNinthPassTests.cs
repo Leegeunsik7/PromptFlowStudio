@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
@@ -41,8 +42,10 @@ public sealed class PhotoStoryTwentyNinthPassTests : IDisposable
     /// <summary>
     /// 가짜 실행기 — 출력 자리에 표식 파일만 쓴다. 컷 렌더(photo_*)는 동시 실행 수를 잰다(peak[0] = 최댓값).
     /// <paramref name="clipDelayMs"/> = '다른 컷이 끼어들지 않아야 함' 확인용 짧은 고정 지연 · <paramref name="firstClipGate"/> = 첫 컷을 신호가 올 때까지 붙잡는다(결정적).
+    /// 두 await 모두 ConfigureAwait(false) — 첫 컷은 테스트 메서드에서 동기로 들어오므로 그대로 두면 테스트 프레임워크의(동시 실행 상한이 있는) 동기화 컨텍스트를 붙잡는다.
+    /// 부하 중 그 연속이 빈 워커를 기다리는 동안 둘째 컷의 메모리 대기(폴 75회 = 15초)가 소진돼 함께 들어가 동시 2 · 29–48초로 깨졌다(단독 실행은 늘 통과).
     /// </summary>
-    private static FfmpegRunner Runner(int[] peak, int clipDelayMs = 0, Func<Task>? firstClipGate = null)
+    internal static FfmpegRunner Runner(int[] peak, int clipDelayMs = 0, Func<Task>? firstClipGate = null)
     {
         var running = 0;
         var clips = 0;
@@ -54,8 +57,8 @@ public sealed class PhotoStoryTwentyNinthPassTests : IDisposable
                 var now = Interlocked.Increment(ref running);
                 int seen;
                 while (now > (seen = Volatile.Read(ref peak[0])) && Interlocked.CompareExchange(ref peak[0], now, seen) != seen) { }
-                if (firstClipGate is not null && Interlocked.Increment(ref clips) == 1) await firstClipGate();
-                if (clipDelayMs > 0) await Task.Delay(clipDelayMs);
+                if (firstClipGate is not null && Interlocked.Increment(ref clips) == 1) await firstClipGate().ConfigureAwait(false);
+                if (clipDelayMs > 0) await Task.Delay(clipDelayMs).ConfigureAwait(false);
                 Interlocked.Decrement(ref running);
             }
             File.WriteAllText(a[^1], "out");
@@ -65,7 +68,7 @@ public sealed class PhotoStoryTwentyNinthPassTests : IDisposable
 
     private static readonly FfmpegProber Probe1080 = (_, _, _) => Task.FromResult<StitchProbe?>(new StitchProbe(1920, 1080, HasAudio: false, Fps: 24));
 
-    private static Func<BrandOutro?, FFmpegVideoStitchService> Stitcher(FfmpegRunner runner)
+    internal static Func<BrandOutro?, FFmpegVideoStitchService> Stitcher(FfmpegRunner runner)
         => outro => new FFmpegVideoStitchService(() => "ffmpeg", runner, Probe1080)
         {
             StreamSpecProber = static (_, _, _) => Task.FromResult<StitchStreamSpec?>(new StitchStreamSpec("h264", "yuv420p", null, 0, 0)),
@@ -399,5 +402,96 @@ public sealed class PhotoStoryTwentyNinthPassTests : IDisposable
         Assert.Contains("최소 창 폭 1040px", page);
         Assert.Contains("@@media (max-width:720px)", page);             // 고배율 DPI · 모바일용 분기는 유지
         Assert.Contains("overflow-wrap:anywhere", page);                 // 긴 체크리스트 값(파일명 · 아웃트로 카피)이 칸을 넘지 않게
+    }
+}
+
+/// <summary>
+/// 📸 29차 격리 — 메모리 대기(1-B) 흐름이 호출자의 동기화 컨텍스트를 한 번도 필요로 하지 않음을 결정적으로 고정한다(부하 전용 플레이크 회귀 방지).
+/// 게시(Post)를 받아 두기만 하고 실행하지 않는 컨텍스트 = '워커가 끝내 비지 않는' 최악의 부하. 가짜 실행기의 await 가 그 컨텍스트를 붙잡으면
+/// 첫 컷이 끝나지 않아 둘째 컷이 폴 75회(15초)를 다 쓰고 함께 들어간다(동시 2) — 이 테스트는 그때 대기 상한 초과로 실패한다.
+/// 초 단위 벽시계 상한 단언 → SerialWallClock(docs/rules_testing.md).
+/// </summary>
+[Trait("Category", "FastUnit")]
+[Collection("SerialWallClock")]
+public sealed class PhotoStoryTwentyNinthPassIsolatedTests : IDisposable
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "pfs_photostory_29th_iso_" + Guid.NewGuid().ToString("N"));
+
+    public PhotoStoryTwentyNinthPassIsolatedTests() => Directory.CreateDirectory(_dir);
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_dir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+    }
+
+    /// <summary>게시를 쌓아 두기만 하는 컨텍스트 — 끝나면 <see cref="ReleaseToThreadPool"/> 로 풀어 남은 연속이 새지 않게 한다.</summary>
+    private sealed class HeldPostContext : SynchronizationContext
+    {
+        private readonly System.Collections.Concurrent.ConcurrentQueue<KeyValuePair<SendOrPostCallback, object?>> _held = new();
+        private int _posts;
+        public int Posts => Volatile.Read(ref _posts);
+        public override void Post(SendOrPostCallback d, object? state) { Interlocked.Increment(ref _posts); _held.Enqueue(new(d, state)); }
+        public override void Send(SendOrPostCallback d, object? state) => d(state);
+        public override SynchronizationContext CreateCopy() => this;
+        public void ReleaseToThreadPool()
+        {
+            while (_held.TryDequeue(out var w)) { var cb = w; ThreadPool.QueueUserWorkItem(_ => cb.Key(cb.Value)); }
+        }
+    }
+
+    private static Task<T> StartUnder<T>(SynchronizationContext ctx, Func<Task<T>> start)
+    {
+        var prev = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(ctx);
+        try { return start(); }   // 동기 앞부분(첫 컷의 가짜 실행기 진입까지)이 ctx 위에서 돈다
+        finally { SynchronizationContext.SetSynchronizationContext(prev); }
+    }
+
+    private PhotoStoryProject Project(int cuts, string tag)
+    {
+        var project = new PhotoStoryProject { AutoColorHarmonize = false, BrandOutro = false };
+        var paths = new string[cuts];
+        for (var i = 0; i < cuts; i++) { paths[i] = Path.Combine(_dir, tag + "_" + i + ".jpg"); File.WriteAllText(paths[i], "media"); }
+        Assert.Equal(cuts, PhotoStoryComposer.AddPhotos(project.Cards, paths).Added);
+        return project;
+    }
+
+    [Fact]
+    public async Task Render_MemoryHold_UnderAContextThatNeverRunsPosts_StaysOneCutAtATime_AndEndsInAboutHalfASecond()
+    {
+        var peak = new int[1];
+        var calls = 0;
+        var secondCutPolled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runner = PhotoStoryTwentyNinthPassTests.Runner(peak, firstClipGate: () => secondCutPolled.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+        var svc = new PhotoStoryService(() => "ffmpeg", runner, PhotoStoryTwentyNinthPassTests.Stitcher(runner))
+        {
+            // 1-B 와 같은 표본 순서: 1 = 시작(넉넉) · 이후 0 바이트 · 4번째 확인에서 첫 컷을 놓아 준다
+            LoadSampler = () =>
+            {
+                var c = Interlocked.Increment(ref calls);
+                if (c >= 4) secondCutPolled.TrySetResult();
+                return new RenderLoadSample(-1, c == 1 ? 64L << 30 : 0);
+            },
+        };
+        var project = Project(3, "held");
+        var held = new HeldPostContext();
+        var sw = Stopwatch.StartNew();
+        var render = StartUnder(held, () => svc.RenderAsync(project, Path.Combine(_dir, "held", "full.mp4"), null, null));
+        try
+        {
+            var done = await Task.WhenAny(render, Task.Delay(TimeSpan.FromSeconds(10)));
+            sw.Stop();
+            var state = "elapsedMs=" + sw.ElapsedMilliseconds + " peak=" + Volatile.Read(ref peak[0]) + " samples=" + Volatile.Read(ref calls) + " posts=" + held.Posts;
+            Assert.True(ReferenceEquals(done, render), "렌더가 10초 안에 끝나지 않았다(연속이 호출자 컨텍스트에 묶임): " + state);
+            var r = await render;
+            Assert.True(r.Ok, r.Message);
+            Assert.Contains("🧯 메모리 대기", r.Message);
+            Assert.True(Volatile.Read(ref peak[0]) == 1, "동시 실행은 1이어야 한다: " + state);
+            Assert.True(held.Posts == 0, "어떤 연속도 호출자 컨텍스트에 게시되면 안 된다: " + state);
+            // 실측 6회: 0.42–0.50 s · 표본 7 · 게시 0. 결함 경로는 둘째 컷이 폴 75회(15 s)를 다 쓴다 → 표본 수와 벽시계 둘 다 그 한참 아래여야 한다.
+            Assert.True(Volatile.Read(ref calls) < RenderLoadGovernor.MemoryHoldMaxPolls, "메모리 대기 폴이 상한까지 돌았다: " + state);
+            Assert.True(sw.ElapsedMilliseconds < 2000, "약 0.5 s 경로가 2 s 를 넘었다: " + state);
+        }
+        finally { held.ReleaseToThreadPool(); }
     }
 }
