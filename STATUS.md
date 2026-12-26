@@ -1,18 +1,18 @@
-# STATUS (2026-12-25) 📸 포토 스토리 43차 — 부분 자막 2패스 선형 유지(덕킹 깊이 복원)
+# STATUS (2026-12-26) 📸 포토 스토리 29차 테스트 격리 — 부하 전용 플레이크 원인 제거(테스트 전용)
 ## 기준
-- origin/master = origin/main = c4c5daa(41차) · 로컬 3f251c0 · 3d8db03(42차) + 4c1d438(43차 코드/테스트) + 이 문서 · push 안 함(전수 단일 실행 0건 실패 미달성)
-## 원인(42차 duck_contrast · 앞 4컷만 자막)
-- 무덕킹 BGM 구간이 피크를 쥐어 measured I −29.91 · TP −16.71(PLR 13.2 dB) → TP+게인 −0.80 > −1.0 → `loudnorm` 동적 모드 → 덕킹 8 → 2.31 dB
-## 수정(1축 · `FFmpegVideoStitchService.Mastering.cs`)
-- `LinearHoldTargetI`: 선형 조건 초과가 ≤ 1 dB 이고 LRA ≤ 11 일 때만 목표 I 를 초과분 + 0.05 dB 낮춤(−14 → −14.25) · 그 외 종전 문자열 그대로
-- 마스터 · 아웃트로 2패스 loudnorm 문자열 바이트 동일 · 0.75/0.95 리미터 체인 · 24/1 · 균일 PTS · `|src:model` 캐시 분리 불변
-## 실측(`_smoke/pass43/render2/ledger42.txt` · 콜드)
-- full_2pass(마스터): 533/533 · TP+게인 −2.57 · −13.7 LUFS · TP −2.7 dBTP(42차와 동일)
-- outro_2pass: 569/569 · TP+게인 −2.76 · −13.9 LUFS · TP −2.7(동일)
-- duck_contrast: 569/569 · 목표 −14.25 선형 · −14.3 LUFS(42차 −13.9) · TP −2.3 · 덕킹 깊이 7.30 dB(42차 2.31)
+- origin/master = origin/main = c4c5daa(41차) · 로컬 3f251c0 · 3d8db03(42차) · 4c1d438 · a07d85b(43차) + 0fa7d4f(29차 격리 테스트) + 이 문서
+- push 조건: RAM ≥ 8,192 MB 에서 전수 xUnit 2청크(Speed!=Slow · Speed=Slow) 0건 실패일 때만 6커밋 일괄 push
+## 원인(`Render_WhenMemoryRunsOutMidRender` · 단독 통과 · 전수에서 간헐 동시 2 · 29–48 s)
+- 가짜 실행기의 첫 컷 게이트 await 에 ConfigureAwait(false) 없음 → 테스트 메서드에서 동기로 들어온 첫 컷이 xUnit 상한 컨텍스트를 붙잡음
+- 부하 중 그 연속이 워커를 기다리는 사이 둘째 컷 메모리 대기(200 ms × 75 = 15 s)가 소진 → 함께 진입(동시 2)
+## 수정(`PhotoStoryTwentyNinthPassTests.cs` 만 · 제품 코드 불변)
+- 가짜 실행기 await 2곳 `.ConfigureAwait(false)` · `Runner`/`Stitcher` internal 공유
+- 신규 `PhotoStoryTwentyNinthPassIsolatedTests`(SerialWallClock): 게시만 쌓고 실행하지 않는 컨텍스트에서 1-B 렌더 시작
+  → 동시 1 · 게시 0 · 표본 < 75 · 2 s 미만 단언(실측 6회 424–502 ms · 표본 7 · 게시 0)
+- 음성 대조(ConfigureAwait(false) 제거): 10,003 ms 시간 초과 · 표본 100 · 게시 1 → 실패 확인 후 원복
 ## 검증
-- RAM: 시작 11,464 MB(VRAM 여유 836/8151 MiB · 페이지 파일 4,404/36,018 MB 사용) → 전수 중 7,393 → 16,430 → 관련 스위트 후 16,002 MB
-- 전수 xUnit(HEAD 3d8db03 · 2청크 · MaxCpuCount=2 · MaxParallelThreads=2) 3회: fast 2,764/2,775 · 2,774/2,775 · 2,774/2,775 · slow 47/47 — 매회 다른 간헐 실패(타임아웃 11 · 캐시 키 mtime 틱 1 · 29차 메모리 대기 1), 모두 단독/타회차 통과
-- Release `-warnaserror` 0W/0E(앱 · 테스트) · 43차 8/8 + 42차 실 ffmpeg 원장 1/1 · 관련 스위트 627/627(실 ffmpeg 원장 포함 · 14분 45초)
+- Release `-warnaserror` 0W/0E(앱 · 테스트) · 29차 필터 13/13 × 3회
+- 시작 RAM 가용 10,083 MB · 페이지 파일 6,753/32,768 MB 사용 · 커밋 67,463/81,393 MB · VRAM 0/8,151 MiB 사용
+- 0.75/0.95 리미터 · 24/1 · 균일 PTS · TP ≤ −1.0 dBTP · `|src:model` 캐시 분리 불변(제품 diff 0)
 ## 다음
-- push 여부 결정 · 29차 `Render_WhenMemoryRunsOutMidRender` 부하 의존 플레이크 격리 · 2패스 +0.3 LU 원인
+- 전수 xUnit 2청크 → 0건 실패 시 origin/master · origin/main push · 2패스 +0.3 LU 원인
