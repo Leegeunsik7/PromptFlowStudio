@@ -1560,8 +1560,14 @@ public sealed partial class FFmpegVideoStitchService
         => !FastPreview && (LoudnessProber is not null || _defaultRunner) && BuildLoudnessMeasureArgs(mixArgs) is not null;
 
     /// <summary>
+    /// 44차 — BGM 마스터 캐시 키의 2패스 표지. 종전 "2pass"(loudnorm 내장 계측 게인) 항목은 BS.1770 계측 정렬(<see cref="ParseMeasuredLoudness"/>) 뒤 게인이 달라 적중시키지 않는다.
+    /// </summary>
+    public const string TwoPassLoudnessKeyMarker = "2pass-r128";
+
+    /// <summary>
     /// BGM 마스터 오디오 캐시 키 — 실측 전 인자에서 BGM 경로 · 출력 경로를 고정 표지로 바꾸고 BGM 내용 해시 · ffmpeg 지문 · 라우드니스 방식(1패스/2패스)을 합친다.
     /// 2패스 실측값은 같은 입력 · 같은 인자 · 같은 ffmpeg 의 결정적 함수라 키에 넣지 않는다. BGM 해시 · ffmpeg 지문이 없으면 null(캐시 안 함).
+    /// 실측 방식이 바뀌면 같은 인자라도 게인이 달라지므로 2패스 표지(<see cref="TwoPassLoudnessKeyMarker"/>)를 바꿔 종전 캐시를 재사용하지 않는다.
     /// </summary>
     public static string? ComputeBgmAudioKey(IReadOnlyList<string> preMeasureArgs, string bgmPath, string outputPath, string? bgmHash, string? ffmpegFingerprint, bool twoPass)
     {
@@ -1570,7 +1576,7 @@ public sealed partial class FFmpegVideoStitchService
         var parts = new string[preMeasureArgs.Count + 3];
         parts[0] = bgmHash;
         parts[1] = ffmpegFingerprint;
-        parts[2] = twoPass ? "2pass" : "1pass";
+        parts[2] = twoPass ? TwoPassLoudnessKeyMarker : "1pass";
         for (var i = 0; i < preMeasureArgs.Count; i++)
         {
             var a = preMeasureArgs[i];

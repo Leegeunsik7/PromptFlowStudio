@@ -33,6 +33,14 @@ public sealed partial class FFmpegVideoStitchService
     /// <summary>📺 EBU R128 라우드니스 정규화 — 통합 −14 LUFS · 트루 피크 −1.0 dBTP · 라우드니스 범위 11 LU(스트리밍 플랫폼 공통 목표).</summary>
     public const string LoudnessNormalizeFilter = "loudnorm=I=-14:TP=-1.0:LRA=11";
     /// <summary>
+    /// 📺 44차 — 1차 측정 전용 BS.1770 계측기(<c>ebur128</c> · 프레임 로그 끔 · 오디오 그대로 통과). <c>loudnorm</c> 내장 계측은 페이드 인/아웃이 있는 믹스를
+    /// 0.2~0.3 LU 낮게 읽어(실측: 마스터 −36.19 vs ebur128 −35.9 · 독립 BS.1770-4 구현이 ebur128 과 일치) 2패스 선형 게인이 그만큼 커졌다(완성 파일 −13.7 LUFS).
+    /// 측정 그래프에만 들어가고 완성 믹스 인자에는 없다. 넣어도 <c>loudnorm</c> JSON 은 바이트 단위로 같다(실측).
+    /// </summary>
+    public const string LoudnessMeterFilter = "ebur128=framelog=quiet";
+    /// <summary>44차 — 계측 정렬 문턱(LU): ebur128 요약(소수 1자리)이 <c>loudnorm</c> 측정보다 이만큼 이상 높을 때만 measured_I 를 올린다(반올림 ±0.05 흡수).</summary>
+    public const double MeterAlignDeadbandLu = 0.05;
+    /// <summary>
     /// 📺 30차 — 출력단 트루 피크 안전 리미터(천장 0.75 ≈ −2.5 dBFS · 어택 1ms · 메이크업 게인 없음). 납품 상한은 −1.0 dBTP
     /// (<see cref="PhotoStoryDeliveryGate.MaxTruePeakDb"/>)인데 <c>loudnorm TP=-1.0</c> 뒤의 44.1kHz 복원 · AAC 192k 인코딩 오버슈트로 완성 파일이 상한을 넘었다
     /// (실측: 킥 드럼형 BGM −0.3 ~ 0.0 dBTP → 이 리미터 뒤 −1.3 dBTP). <c>loudnorm</c> 목표 자체를 낮추면 2패스 선형 정규화가 동적 모드로 떨어져
@@ -242,6 +250,39 @@ public sealed partial class FFmpegVideoStitchService
         catch (System.Text.Json.JsonException) { return null; }
     }
 
+    /// <summary>
+    /// 📺 44차 — <see cref="LoudnessMeterFilter"/> 요약(stderr)의 통합 라우드니스(LUFS · 소수 1자리): 마지막 <c>Summary:</c> 뒤 <c>Integrated loudness:</c> 의 <c>I:</c> 값.
+    /// 요약 없음 · 무음(−70.0 이하) · 형식 위반은 null.
+    /// </summary>
+    public static double? ParseEbur128Integrated(string? stderr)
+    {
+        if (string.IsNullOrEmpty(stderr)) return null;
+        var at = stderr.LastIndexOf("Summary:", StringComparison.Ordinal);
+        if (at < 0) return null;
+        const string section = "Integrated loudness:", label = "I:";
+        at = stderr.IndexOf(section, at, StringComparison.Ordinal);
+        if (at < 0) return null;
+        at = stderr.IndexOf(label, at + section.Length, StringComparison.Ordinal);
+        if (at < 0) return null;
+        var s = stderr.AsSpan(at + label.Length).TrimStart();
+        var end = s.IndexOfAny(' ', '\r', '\n');
+        if (end >= 0) s = s[..end];
+        return double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var v) && double.IsFinite(v) && v > -70 && v <= 0 ? v : null;
+    }
+
+    /// <summary>
+    /// 📺 44차 — 1차 측정값(<see cref="ParseLoudnormJson"/>) + 계측 정렬: 같은 stderr 의 BS.1770 계측(<see cref="ParseEbur128Integrated"/>)이
+    /// <c>loudnorm</c> 측정보다 <see cref="MeterAlignDeadbandLu"/> 이상 높으면 measured_I 를 그 값으로 올린다 — 같은 목표 I 에서 선형 게인(목표 − measured_I)은 줄고
+    /// 선형 조건 초과분(<see cref="LinearHoldTargetI"/>)도 그만큼 줄어 선형 판정은 같거나 더 여유로워진다(BS.1770 기준 결과는 목표 I 이하).
+    /// 계측이 더 낮거나 없으면 종전 값 그대로(측정값을 내리지 않는다).
+    /// </summary>
+    public static LoudnessMeasurement? ParseMeasuredLoudness(string? stderr)
+    {
+        var m = ParseLoudnormJson(stderr);
+        if (m is null || ParseEbur128Integrated(stderr) is not { } r128) return m;
+        return r128 - m.InputI >= MeterAlignDeadbandLu ? m with { InputI = r128 } : m;
+    }
+
     /// <summary><see cref="LoudnessNormalizeFilter"/> 의 목표값(통합 LUFS · 트루 피크 dBTP · 라우드니스 범위 LU).</summary>
     public const double LoudnessTargetI = -14, LoudnessTargetTp = -1.0, LoudnessTargetLra = 11;
     /// <summary>43차 — 선형 유지를 위해 목표 I 를 낮출 수 있는 최대폭(dB) · 반올림 여유(dB).</summary>
@@ -293,7 +334,8 @@ public sealed partial class FFmpegVideoStitchService
         if (at < 0 || !mixArgs[at].EndsWith(MasterTail, StringComparison.Ordinal)) return null;
         var args = new List<string>(at + 10);
         for (var i = 0; i < at; i++) args.Add(mixArgs[i] == "error" && i > 0 && mixArgs[i - 1] == "-loglevel" ? "info" : mixArgs[i]);   // 측정 JSON 은 info 수준 로그
-        args.Add(mixArgs[at][..^MasterTail.Length] + MasterLimiterFilter + "," + LoudnessNormalizeFilter + ":print_format=json[aout]");
+        // 44차: BS.1770 계측기를 믹스 직후(리미터 앞)에 끼워 같은 실행에서 함께 잰다 — 리미터가 걸린 극단 소스면 계측이 높게 읽혀 게인이 더 줄 뿐(안전 쪽)
+        args.Add(mixArgs[at][..^MasterTail.Length] + LoudnessMeterFilter + "," + MasterLimiterFilter + "," + LoudnessNormalizeFilter + ":print_format=json[aout]");
         args.AddRange(["-map", "[aout]", "-vn"]);
         for (var i = at + 1; i < mixArgs.Count - 1; i++)
             if (mixArgs[i] == "-t") { args.Add("-t"); args.Add(mixArgs[i + 1]); break; }
@@ -319,7 +361,7 @@ public sealed partial class FFmpegVideoStitchService
     private static async Task<LoudnessMeasurement?> DefaultLoudnessProbeAsync(string ffmpeg, IReadOnlyList<string> measureArgs, CancellationToken ct)
     {
         var pr = await ProcessRunner.RunAsync(ffmpeg, measureArgs, ct: ct).ConfigureAwait(false);
-        return pr.Started && pr.ExitCode == 0 ? ParseLoudnormJson(pr.StdErr) : null;
+        return pr.Started && pr.ExitCode == 0 ? ParseMeasuredLoudness(pr.StdErr) : null;   // 44차: BS.1770 계측 정렬
     }
 
     /// <summary>실측 가능하면 2패스 선형 정규화 인자로, 아니면(주입 실행기 · 측정 실패 · 무음) 단일 패스 인자 그대로.</summary>
