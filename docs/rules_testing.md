@@ -147,3 +147,7 @@
 - **스캔 단언은 위반을 전부 모아 한 번에**: 루프 안 `Assert.False(…)` 금지(첫 위반에서 멈춰 나머지가 다음 실행까지 숨는다). 목록에 모은 뒤 `RepoSourceSnapshot.AssertNoOffenders(offenders, "무엇")` 1회 — 메시지에 건수와 전체 경로가 나온다.
 - 스캔 테스트가 실패하면 고친 뒤 **그 테스트만 필터로 재실행**하고, 통과한 다음에 전체 스위트(약 16분)를 돌린다.
 - 적용: `CommercialLicenseSafetyTests`(Remotion 매니페스트/임포트) · `CoreRobustnessTests` · `HeadlessUiRendererCheck.AuditRazorLifecycle` · `ReleaseClosureAuditTests`(모바일 링크 2종) · `TitanReleaseTests`(모달/구독 감사 2종). 회귀 잠금 = `BroadcastMasteringTests.RepoSnapshot_*`.
+
+## 실행 위치 · 파라미터 부수효과 (2026-12-27)
+- **레포 밖 `-o` 출력 폴더로 테스트 실행 금지** (0136): 소스 검사 테스트는 어셈블리 위치에서 위로 올라가 레포 루트(`CLAUDE.md`)를 찾으므로, 스크래치 `-o` 빌드 DLL로 돌리면 변경과 무관한 대량 적색이 난다(실측: 21/651 적색 · 25 분 손실, 같은 필터를 정식 명령으로 재실행 시 651/651). 스위트는 항상 정식 명령(출력이 레포 아래 `bin/`)으로만 돌리고, A/B 비교가 필요하면 `git worktree` 등 레포 구조를 갖춘 사본에서 돌린다. 레포 밖 `-o` 빌드는 모든 경로를 환경변수로 받는 옵트인 벤치 전용.
+- **외부 도구 파라미터 변경 = 도구 내부 부수효과 먼저 나열** (0145): ffmpeg 필터·명령 인자(예: `loudnorm` `TP`/`I`, `alimiter` `limit`, 인코더 프리셋)를 바꾸면 실행 전에 그 값이 도구 안에서 함께 결정하는 모드 전환·폴백·임계값을 나열하고(예: `loudnorm` 2패스 linear↔dynamic 전환 — dynamic 이면 BGM 덕킹 8 dB → 5 dB 로 평탄화), 나열한 동작마다 테스트 1개 이상을 **첫 표적 실행**에 넣는다. 설계 중 언급된 위험은 가정으로 넓은 회귀까지 끌고 가지 않고 첫 실행에서 측정한다.

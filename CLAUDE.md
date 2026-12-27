@@ -34,3 +34,4 @@
 - 전체 파일 재출력 금지, grep으로 좁혀 읽기. `bin/obj/publish/release`·로그·zip 읽기 금지.
 - 서브태스크 1개 완료 시 멈추고 보고, `/clear` 권장.
 - Release 0/0 + 테스트 통과 직후 `STATUS.md` 덮어쓰기(20줄 이내).
+- `STATUS.md` 20줄 점검은 `wc -l` 또는 `Get-Content -Encoding UTF8` 로만 센다(PS 5.1 기본 `Get-Content`·`Measure-Object -Line` 은 BOM 없는 UTF-8 한글을 cp949로 읽어 줄 수를 틀림). 보고에 사용한 도구를 적는다.
