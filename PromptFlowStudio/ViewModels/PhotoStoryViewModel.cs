@@ -339,7 +339,9 @@ public sealed class PhotoStoryViewModel : IDisposable
 
     private PhotoStoryRhythmPlan ApplyFixedRhythm()
     {
-        var plan = PhotoStoryComposer.ArrangeRhythm(Count);
+        // ✨ 46차 — 지금 스타일(🏢 기업 신뢰형 · 🖼 미니멀 = 오버슈트 · 휩 팬 없음)과 🎯 목표 길이를 리듬 배치에 넘긴다(그 외 · 목표 0 = 종전 배치)
+        Project.TargetSeconds = PhotoStoryComposer.ClampTargetSeconds(Project.TargetSeconds);
+        var plan = PhotoStoryComposer.ArrangeRhythm(Count, ActiveStylePreset, Project.TargetSeconds);
         PhotoStoryComposer.ApplyRhythm(Project.Cards, plan);
         Project.TransitionSfx = plan.TransitionSfx;
         Project.BrandOutro = plan.BrandOutro;
@@ -350,7 +352,8 @@ public sealed class PhotoStoryViewModel : IDisposable
     {
         var inv = CultureInfo.InvariantCulture;
         return "✨ 스토리 리듬 배치 완료 — 오프닝 → 전개(오빗·패럴랙스) → 휩 팬 전환 " + plan.WhipCutIndices.Length.ToString(inv) + "곳 → 엔딩 아웃트로 · 예상 "
-             + EstimatedSeconds.ToString("0.0", inv) + "초" + (beatNote ?? "");
+             + EstimatedSeconds.ToString("0.0", inv) + "초"
+             + (Project.TargetSeconds > 0 ? "(🎯 목표 " + Project.TargetSeconds.ToString("0.0", inv) + "초)" : "") + (beatNote ?? "");
     }
 
     private bool HasBgmSelected

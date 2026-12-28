@@ -75,6 +75,11 @@ public sealed class PhotoStoryProject
     public string BgmId { get; set; } = BuiltInBgmLibraryService.NoneId;
     public string? BgmPath { get; set; }
     public int BgmVolumePct { get; set; } = StitchBgm.DefaultVolumePct;
+    /// <summary>
+    /// 🎯 46차 — 목표 길이(초 · 아웃트로 포함 · 0 = 자동). ✨ 리듬 배치가 예상 길이를 이 값에 맞춰 컷 길이를 배분한다(<see cref="PhotoStoryComposer.ArrangeRhythm(int, PhotoStoryStylePreset, double)"/>).
+    /// 범위 밖은 <see cref="PhotoStoryComposer.ClampTargetSeconds"/> 로 정리.
+    /// </summary>
+    public double TargetSeconds { get; set; }
     /// <summary>🔊 휩 팬 전환 포인트에 Openverse CC0/PDM 전환 효과음.</summary>
     public bool TransitionSfx { get; set; } = true;
     /// <summary>🏁 1.5초 브랜드 아웃트로.</summary>
@@ -430,6 +435,13 @@ public static class PhotoStoryComposer
     public static double ClampDuration(double sec)
         => double.IsFinite(sec) ? Math.Round(Math.Clamp(sec, MinCutSec, MaxCutSec), 2, MidpointRounding.AwayFromZero) : DefaultCutSec;
 
+    /// <summary>🎯 46차 — 목표 길이 범위(초 · 아웃트로 포함). 0 = 자동(목표 없음).</summary>
+    public const double MinTargetSec = 3, MaxTargetSec = 120;
+
+    /// <summary>🎯 46차 — 목표 길이 정리 — 0 이하 · 비유한 = 0(자동) · 그 외 <see cref="MinTargetSec"/>~<see cref="MaxTargetSec"/> · 0.1초 단위.</summary>
+    public static double ClampTargetSeconds(double sec)
+        => double.IsFinite(sec) && sec > 0 ? Math.Round(Math.Clamp(sec, MinTargetSec, MaxTargetSec), 1, MidpointRounding.AwayFromZero) : 0;
+
     /// <summary>모션 키 정규화 — 선택지에 없는 값은 부드러운 줌인.</summary>
     public static string NormalizeMotionKey(string? key)
     {
@@ -495,27 +507,109 @@ public static class PhotoStoryComposer
     /// ✨ 스토리 리듬 자동 배치 — 오프닝(오버슈트 → 줌인) → 전개(오빗 · 패럴랙스 교차) → <see cref="RhythmWhipEvery"/>장마다 전환 포인트(휩 팬 0.3초 + 효과음)
     /// → 엔딩(줌아웃 + 1.5초 브랜드 아웃트로). 길이도 구간별로 달리해(3.0 · 2.5 · 2.0 · 3.5초) 같은 박자가 반복되지 않게 한다.
     /// </summary>
-    public static PhotoStoryRhythmPlan ArrangeRhythm(int count)
+    public static PhotoStoryRhythmPlan ArrangeRhythm(int count) => ArrangeRhythm(count, PhotoStoryStylePreset.Custom, 0);
+
+    /// <summary>
+    /// ✨ 46차 — 톤 · 목표 길이 인지 리듬 배치.
+    ///   ▸ <paramref name="tone"/> = <see cref="PhotoStoryStylePreset.CorporateTrust"/>: 전 컷 오빗 · 패럴랙스 교차(🏢 프리셋의 안정 궤적과 같은 배치) — 오버슈트 · 휩 팬 · 전환 효과음 없음.
+    ///     <see cref="PhotoStoryStylePreset.MinimalOriginal"/>: 줌인 오프닝 → 오빗 · 패럴랙스 → 줌아웃 엔딩 — 오버슈트 · 휩 팬 · 전환 효과음 없음.
+    ///     <see cref="PhotoStoryStylePreset.Custom"/> · <see cref="PhotoStoryStylePreset.DynamicCf"/> = 종전 배치(<see cref="ArrangeRhythm(int)"/> 와 같은 결과).
+    ///     (45차 원장: 🏢 클로즈업 요청이 스타일 → 리듬 순서면 오버슈트 · 줌인이 프리셋 궤적을 덮어써 같은 사진 오빗 속도가 CF 와 비슷해졌다)
+    ///   ▸ <paramref name="targetSec"/> &gt; 0: 예상 길이(<see cref="EstimateSeconds"/> — 휩 팬 겹침 차감 · 아웃트로 1.5초 포함)가 목표가 되도록 컷 길이를 비례 배분
+    ///     (<see cref="FitDurationsToBody"/> — 1.5~4.5초 클램프 · 남는 몫은 클램프되지 않은 컷에 재분배 · 24fps 프레임 정렬). 0 · 비유한 = 종전 길이.
+    ///     (45차 원장: "15초 CF" 6컷 → 예상 17.6초 · 실측 17.58초)
+    /// </summary>
+    public static PhotoStoryRhythmPlan ArrangeRhythm(int count, PhotoStoryStylePreset tone, double targetSec)
     {
         var n = Math.Clamp(count, 0, MaxPhotos);
         var keys = new string[n];
         var durs = new double[n];
         var whips = new List<int>(n / RhythmWhipEvery + 1);
         var develop = 0;
+        var calm = tone is PhotoStoryStylePreset.CorporateTrust or PhotoStoryStylePreset.MinimalOriginal;
         for (var i = 0; i < n; i++)
         {
+            if (tone == PhotoStoryStylePreset.CorporateTrust)
+            {
+                // 🏢 프리셋(ApplyStableMotions)과 같은 교차 — 길이는 자리별 리듬(오프닝 3.0 · 엔딩 3.5 · 오빗 3.0 · 패럴랙스 2.5)
+                keys[i] = i % 2 == 0 ? CinematicMotionPresets.Orbit.Key : CinematicMotionPresets.Parallax.Key;
+                durs[i] = i == 0 ? OpeningSec : i == n - 1 ? EndingSec : i % 2 == 0 ? OrbitSec : ParallaxSec;
+                continue;
+            }
             if (i == 0)
             {
-                keys[i] = n == 1 ? MotionFilterCompiler.ZoomInKey : CinematicMotionPresets.Overshoot.Key;
+                keys[i] = n == 1 || calm ? MotionFilterCompiler.ZoomInKey : CinematicMotionPresets.Overshoot.Key;
                 durs[i] = OpeningSec;
             }
             else if (i == n - 1) { keys[i] = MotionFilterCompiler.ZoomOutKey; durs[i] = EndingSec; }
-            else if (i % RhythmWhipEvery == 0) { keys[i] = CinematicMotionPresets.WhipPan.Key; durs[i] = WhipCutSec; whips.Add(i); }
+            else if (!calm && i % RhythmWhipEvery == 0) { keys[i] = CinematicMotionPresets.WhipPan.Key; durs[i] = WhipCutSec; whips.Add(i); }
             else if (i == 1 && n >= 5) { keys[i] = MotionFilterCompiler.ZoomInKey; durs[i] = DefaultCutSec; }
             else if (develop++ % 2 == 0) { keys[i] = CinematicMotionPresets.Orbit.Key; durs[i] = OrbitSec; }
             else { keys[i] = CinematicMotionPresets.Parallax.Key; durs[i] = ParallaxSec; }
         }
+        if (n > 0 && targetSec > 0 && double.IsFinite(targetSec))
+            FitDurationsToBody(durs, targetSec - BrandOutro.DurationSec + whips.Count * MotionFilterCompiler.WhipPanTransitionSec);   // 계획은 아웃트로 ON(BrandOutro: n > 0)
         return new PhotoStoryRhythmPlan(keys, durs, whips.ToArray(), TransitionSfx: whips.Count > 0, BrandOutro: n > 0);
+    }
+
+    /// <summary>
+    /// 🎯 46차 — 컷 길이 합이 <paramref name="bodySec"/>(초)가 되도록 비례 배분 — 비율을 유지하되 <see cref="MinCutSec"/>~<see cref="MaxCutSec"/> 를 넘는 컷은 경계값에 고정하고
+    /// 나머지 몫을 고정되지 않은 컷끼리 다시 나눈다. 끝으로 24fps 프레임 수로 정렬(최대 잔여 배분 — 합계 프레임 = 목표 프레임)해 0.01초 단위로 적는다.
+    /// 목표가 전 컷 최소/최대 합 밖이면 전부 경계값(가능한 가장 가까운 길이). 반환 = 조정 후 합계(초).
+    /// </summary>
+    public static double FitDurationsToBody(double[] durs, double bodySec)
+    {
+        ArgumentNullException.ThrowIfNull(durs);
+        var n = durs.Length;
+        if (n == 0 || !double.IsFinite(bodySec)) return 0;
+        const double fps = MotionFilterCompiler.StandardFps;
+        var body = Math.Clamp(bodySec, n * MinCutSec, n * MaxCutSec);
+        var pinned = new bool[n];
+        for (var pass = 0; pass <= n; pass++)
+        {
+            double free = 0, fixedSum = 0;
+            for (var i = 0; i < n; i++) if (pinned[i]) fixedSum += durs[i]; else free += durs[i];
+            if (!(free > 0)) break;
+            var f = (body - fixedSum) / free;
+            var changed = false;
+            for (var i = 0; i < n; i++)
+            {
+                if (pinned[i]) continue;
+                var v = durs[i] * f;
+                if (v < MinCutSec) { durs[i] = MinCutSec; pinned[i] = true; changed = true; }
+                else if (v > MaxCutSec) { durs[i] = MaxCutSec; pinned[i] = true; changed = true; }
+            }
+            if (changed) continue;
+            for (var i = 0; i < n; i++) if (!pinned[i]) durs[i] *= f;
+            break;
+        }
+        // 프레임 정렬 — 내림 후 잔여가 큰 컷부터 1프레임씩(경계 안에서만) · 합계 = 목표 프레임
+        int minF = (int)Math.Ceiling(MinCutSec * fps - 1e-9), maxF = (int)Math.Floor(MaxCutSec * fps + 1e-9);
+        var frames = new int[n];
+        var rem = new double[n];
+        var total = 0;
+        for (var i = 0; i < n; i++)
+        {
+            var exact = durs[i] * fps;
+            frames[i] = Math.Clamp((int)Math.Floor(exact + 1e-9), minF, maxF);
+            rem[i] = exact - frames[i];
+            total += frames[i];
+        }
+        var want = (int)Math.Round(body * fps, MidpointRounding.AwayFromZero);
+        while (total < want)
+        {
+            var best = -1;
+            for (var i = 0; i < n; i++) if (frames[i] < maxF && (best < 0 || rem[i] > rem[best])) best = i;
+            if (best < 0) break;
+            frames[best]++; rem[best] -= 1; total++;
+        }
+        double sum = 0;
+        for (var i = 0; i < n; i++)
+        {
+            durs[i] = Math.Round(frames[i] / fps, 2, MidpointRounding.AwayFromZero);   // StillFrameCount(round(d·24)) 로 같은 프레임 수가 돌아오는 표기
+            sum += durs[i];
+        }
+        return sum;
     }
 
     /// <summary>리듬 계획을 카드에 반영(카드 수가 계획과 다르면 겹치는 앞부분만).</summary>
@@ -1141,6 +1235,7 @@ public static class PhotoStoryComposer
         project.Version = SchemaVersion;
         project.Title = CleanLine(project.Title, MaxTitleChars);
         project.BgmVolumePct = StitchBgm.ClampVolume(project.BgmVolumePct);
+        project.TargetSeconds = ClampTargetSeconds(project.TargetSeconds);
         if (string.IsNullOrWhiteSpace(project.BgmId)) project.BgmId = BuiltInBgmLibraryService.NoneId;
         project.OutroCompany = BrandOutro.CleanText(project.OutroCompany);
         project.OutroSlogan = BrandOutro.CleanText(project.OutroSlogan);
@@ -1232,6 +1327,12 @@ public sealed class PhotoStoryService
 
     /// <summary>♻ 컷 캐시 폴더 — null = 캐시 끔(주입 생성자 기본). 앱 기본 생성자는 로컬 앱 데이터 아래 폴더를 쓴다.</summary>
     public string? CutCacheDir { get; init; }
+
+    /// <summary>
+    /// ♻ 46차 — 2패스 라우드니스 1차 측정 캐시(서비스 수명 · 메모리). 컷 캐시가 켜진 렌더(<see cref="CutCacheDir"/> 지정)에서 스티처에 넣어 재렌더끼리 공유 —
+    /// 같은 입력 내용 · 측정 인자 = 측정 생략, 같은 효과음 배치 = 직전 감쇠량 힌트로 감쇠 0 · 힌트를 병렬 1회씩만 잰다.
+    /// </summary>
+    public LoudnessMeasureCache LoudnessMeasureCache { get; } = new();
 
     /// <summary>컷 동시 렌더 상한 재지정 — 0 이하 = <see cref="CutRenderConcurrency(bool)"/>(기본). 벤치·저사양 조정용.</summary>
     public int CutRenderLimit { get; init; }
@@ -2093,6 +2194,7 @@ public sealed class PhotoStoryService
                 stitcher.OutroCacheDir = cacheDir;   // ♻ 아웃트로 단독 클립(로고 · 문구 · 규격 · 인코더 키)
                 stitcher.BurnCacheDir = cacheDir;    // ♻ 번인 결과(본편 해시 + 자막 + 그레인/필터 + 인코더 키) — BGM · 로고만 바꾼 재렌더는 번인 생략
                 stitcher.BgmAudioCacheDir = cacheDir;   // ♻ 26차 — BGM 마스터 오디오(BGM 내용 + 길이 · 볼륨 · 덕킹 구간 키) — 로고 · 아웃트로 문구만 바꾼 재렌더는 2패스 실측 · 마스터 생략
+                stitcher.LoudnessMeasureCache ??= LoudnessMeasureCache;   // ♻ 46차 — 2패스 1차 측정값 정확 캐시(서비스 수명 공유 · 팩토리가 넣은 캐시는 존중)
                 // ♻ 휩 팬 묶음 · 모션 세그먼트도 (입력 컷 내용 키 + 인자)로 캐시 — 자막만 바꾼 재렌더에서 세그먼트 재인코딩 생략
                 var keyByClip = new Dictionary<string, string>(n, StringComparer.OrdinalIgnoreCase);
                 for (var i = 0; i < n; i++) if (contentKeys[i] is { } ck) keyByClip[Path.GetFullPath(clips[i])] = ck;
@@ -2130,6 +2232,7 @@ public sealed class PhotoStoryService
             if (stitcher.SegmentCacheHits > 0) tail += " · ♻ 합본 세그먼트 " + stitcher.SegmentCacheHits.ToString(inv) + "개 재사용";
             if (stitcher.BurnCacheHits > 0) tail += " · ♻ 번인 캐시 재사용(재인코딩 생략)";
             if (stitcher.BgmAudioCacheHits > 0) tail += " · ♻ BGM 마스터 재사용(재마스터 생략)";   // 복원본이 최종본에 먹스된 경우에만 센다(직렬 믹스로 떨어진 실행 = 0)
+            if (stitcher.LoudnessMeasureCacheHits > 0) tail += " · ♻ 라우드니스 실측 " + stitcher.LoudnessMeasureCacheHits.ToString(inv) + "회 재사용";
             if (stitcher.OutroLosslessJoins > 0) tail += stitcher.OutroCacheHits > 0 ? " · 아웃트로 무손실 결합(클립 캐시 재사용)" : " · 아웃트로 무손실 결합";
             if (atmosphere is { Reused: > 0 }) tail += " · 🌫 대기 레이어 캐시 재사용";
             // 🧯 29차 — 부하 가드가 실제로 개입했을 때만(동시 실행 축소 · 메모리 대기) 남긴다

@@ -22,6 +22,10 @@
     <div class="pst-bar">
         <button class="pst-btn go" data-pst-add="1" disabled="@(Vm.IsBusy || !Vm.CanAddMore)" @onclick="AddPhotos" title="jpg · png · webp 사진과 mp4 AI 영상을 여러 개 한꺼번에 고릅니다">📸 사진 추가</button>
         <button class="pst-btn" data-pst-rhythm="1" disabled="@(Vm.IsBusy || Vm.Count == 0)" @onclick="AutoArrange" title="오프닝 → 전개(오빗·패럴랙스) → 휩 팬 전환 + 효과음 → 엔딩 아웃트로 흐름으로 모션과 길이를 자동 배분합니다. 배경 음악을 골라 두면 실제 비트를 분석해 컷 길이를 박자에 맞춥니다">✨ 스토리 리듬 자동 배치</button>
+        <label class="pst-count" data-pst-target="1" title="✨ 리듬 배치가 예상 길이(아웃트로 포함)를 이 값에 맞춰 컷 길이를 나눕니다 · 0 = 자동">🎯 목표
+            <input type="number" min="0" max="@(PhotoStoryComposer.MaxTargetSec.ToString("0", CultureInfo.InvariantCulture))" step="0.5" style="width:4.5em"
+                   value="@(Vm.Project.TargetSeconds.ToString("0.#", CultureInfo.InvariantCulture))" disabled="@Vm.IsBusy"
+                   @onchange="e => { if (double.TryParse(e.Value?.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var t)) { Vm.Project.TargetSeconds = PhotoStoryComposer.ClampTargetSeconds(t); Vm.NotifyOptionsChanged(); } }" />초</label>
         <button class="pst-btn" data-pst-undo="1" disabled="@(!Vm.CanUndo)" @onclick="() => Vm.Undo()" title="실행 취소 (Ctrl+Z) · 최대 @(PhotoStoryHistory.MaxSteps)단계">↩ 실행 취소</button>
         <button class="pst-btn" data-pst-redo="1" disabled="@(!Vm.CanRedo)" @onclick="() => Vm.Redo()" title="다시 실행 (Ctrl+Y)">↪ 다시 실행</button>
         <button class="pst-btn" data-pst-save="1" disabled="@(Vm.IsBusy || Vm.Count == 0)" @onclick="SaveStory">💾 스토리 저장</button>

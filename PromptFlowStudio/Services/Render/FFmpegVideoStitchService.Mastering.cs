@@ -377,10 +377,26 @@ public sealed partial class FFmpegVideoStitchService
         if (FastPreview) return null;   // ⚡ 프리뷰 = 1패스 오디오(실측 생략)
         var prober = LoudnessProber ?? (_defaultRunner ? DefaultLoudnessProbeAsync : null);
         if (prober is null || BuildLoudnessMeasureArgs(mixArgs) is not { } measureArgs) return null;
+        // ♻ 46차 — 같은 입력 내용 · 같은 측정 인자 · 같은 ffmpeg 면 직전 측정값 재사용(측정 = 결정적 함수 → 2패스 인자 동일)
+        var cache = LoudnessMeasureCache;
+        string? key = null;
+        if (cache is not null)
+        {
+            try { key = LoudnessMeasureCache.ComputeMeasureKey(measureArgs, PhotoStoryCutCache.SourceFingerprint(ffmpeg), PhotoStoryCutCache.ContentFingerprint); }
+            catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException) { Program.Log("Stitch.LoudnessMeasureKey", ex); key = null; }
+            if (key is not null && cache.TryGetMeasurement(key, out var hit))
+            {
+                Interlocked.Increment(ref _loudnessMeasureCacheHits);
+                return hit;
+            }
+        }
         try
         {
+            Interlocked.Increment(ref _loudnessMeasureRuns);
             var m = await prober(ffmpeg, measureArgs, ct).ConfigureAwait(false);
-            return ct.IsCancellationRequested ? null : m;
+            if (ct.IsCancellationRequested) return null;
+            if (m is not null && key is not null) cache!.StoreMeasurement(key, m);
+            return m;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { return null; }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception)
@@ -430,6 +446,17 @@ public sealed partial class FFmpegVideoStitchService
 
     /// <summary>🎚 45차 — 직전 효과음 포함 마스터 믹스에서 2패스 선형 유지를 위해 효과음 트랙을 낮춘 양(dB · 0 = 낮추지 않음/효과음 경로 아님).</summary>
     public double LastSfxLinearTrimDb { get; private set; }
+
+    /// <summary>
+    /// ♻ 46차 — 2패스 라우드니스 1차 측정 캐시(null = 끔 · 기본). <see cref="PhotoStoryService"/> 가 컷 캐시를 켠 렌더에서 서비스 소유 캐시를 넣어 스티처끼리 공유한다.
+    /// 정확 캐시만(같은 입력 내용 + 측정 인자 + ffmpeg) — 키가 다르면(BGM 교체 등) 효과음 감쇠 단계까지 45차와 같은 순서로 다시 잰다. 프리뷰는 측정 자체를 하지 않는다.
+    /// </summary>
+    public LoudnessMeasureCache? LoudnessMeasureCache { get; set; }
+
+    private int _loudnessMeasureCacheHits, _loudnessMeasureRuns;
+    /// <summary>♻ 46차 — 이 인스턴스에서 측정 캐시가 받아 준 1차 측정 수 · 실제로 측정기를 돌린 수.</summary>
+    public int LoudnessMeasureCacheHits => Volatile.Read(ref _loudnessMeasureCacheHits);
+    public int LoudnessMeasureRuns => Volatile.Read(ref _loudnessMeasureRuns);
 
     /// <summary>🎚 45차 — 효과음 트랙 누적 감쇠 상한(dB · 기본 게인 0.8 → 약 0.1) · 재측정 횟수 상한.</summary>
     public const double SfxLinearMaxTrimDb = 18;

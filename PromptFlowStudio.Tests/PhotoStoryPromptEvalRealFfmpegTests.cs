@@ -99,7 +99,7 @@ public sealed class PhotoStoryPromptEvalRealFfmpegTests
         return s / (to - from);
     }
 
-    private sealed record PromptSpec(string Tag, string Prompt, int[] Photos, string[] Captions, PhotoStoryStylePreset Preset, string BgmId, bool BrandOutro, bool PresetAfterArrange);
+    private sealed record PromptSpec(string Tag, string Prompt, int[] Photos, string[] Captions, PhotoStoryStylePreset Preset, string BgmId, bool BrandOutro, bool PresetAfterArrange, double TargetSec = 0);
 
     private static string Kind(string fileName)
         => fileName.StartsWith(PhotoStoryCutCache.BurnPrefix, StringComparison.Ordinal) ? "burn"
@@ -228,6 +228,7 @@ public sealed class PhotoStoryPromptEvalRealFfmpegTests
             for (var i = 0; i < p.Captions.Length; i++) vm.SetCaption(i, p.Captions[i]);
             if (!p.PresetAfterArrange && p.Preset != PhotoStoryStylePreset.Custom) Assert.True(vm.ApplyStylePreset(p.Preset));
             vm.Project.BgmId = p.BgmId;
+            vm.Project.TargetSeconds = p.TargetSec;   // 🎯 46차 — 요청에 길이가 있으면(p1 "15초") 리듬 배치에 목표 길이로
             vm.NotifyOptionsChanged();
             Assert.True(await vm.AutoArrangeRhythmAsync());
             var arrangeNote = vm.Status;
@@ -236,18 +237,20 @@ public sealed class PhotoStoryPromptEvalRealFfmpegTests
             if (p.BrandOutro) { vm.Project.OutroCompany = "PromptFlow"; vm.Project.OutroSlogan = "현장을 움직이는 제어"; }
             vm.NotifyOptionsChanged();
             L("== " + p.Tag + " · \"" + p.Prompt + "\"");
-            L("  flow: " + (p.PresetAfterArrange ? "리듬 배치 → 스타일" : "스타일 → 리듬 배치") + " · preset=" + p.Preset + " (detected " + PhotoStoryStylePresets.Detect(vm.Project) + ") · bgm=" + p.BgmId + " · outro=" + vm.Project.BrandOutro + " · sfx=" + vm.Project.TransitionSfx);
+            L("  flow: " + (p.PresetAfterArrange ? "리듬 배치 → 스타일" : "스타일 → 리듬 배치") + " · preset=" + p.Preset + " (detected " + PhotoStoryStylePresets.Detect(vm.Project) + ") · bgm=" + p.BgmId + " · outro=" + vm.Project.BrandOutro + " · sfx=" + vm.Project.TransitionSfx + " · target=" + F(p.TargetSec, "0.0") + "s");
             L("  arrange: " + arrangeNote.Replace('\n', ' '));
             var cards = vm.Project.Cards;
             L("  cards: " + string.Join(" | ", cards.Select((c, i) => i.ToString(Inv) + ":" + Path.GetFileNameWithoutExtension(c.ImagePath) + " " + c.MotionKey + " " + c.DurationSec.ToString("0.00", Inv) + "s" + (c.BeatSnapped ? "♪" : "") + (c.Caption.Length > 0 ? " cap" : ""))));
             return vm;
         }
 
-        var renders = new List<(string Tag, double Sec, int CutRuns, int Cards, PhotoStoryCachePlan? Plan, int Burn, int Bgma, int Outro, Dictionary<string, int> Added, string Msg, double Cpu, double SfxTrim, int Measures, double MeasureSec)>();
+        var renders = new List<(string Tag, double Sec, int CutRuns, int Cards, PhotoStoryCachePlan? Plan, int Burn, int Bgma, int Outro, Dictionary<string, int> Added, string Msg, double Cpu, double SfxTrim, int Measures, double MeasureSec, int MeasureHits)>();
 
         async Task<(PhotoStoryResult Res, string Output, double Sec)> RenderAsync(string tag, PhotoStoryViewModel vm, bool preview = false)
         {
-            var plan = await vm.RefreshCachePlanAsync();
+            // ♻ 46차 — 프리뷰는 프리뷰 프로파일로 예측(화면 예측은 본 렌더 프로파일 고정 → 45차 r5 '6/0 예측 · 6컷 생성' 오예측의 원인)
+            var plan = preview ? await service.PredictCutCacheAsync(PhotoStoryComposer.RestoreSnapshot(PhotoStoryComposer.Snapshot(vm.Project))!, PhotoStoryRenderProfile.Preview)
+                               : await vm.RefreshCachePlanAsync();
             Interlocked.Exchange(ref cutRuns, 0);
             Interlocked.Exchange(ref limiterSeen, 0);
             lock (loudnorms) loudnorms.Clear();
@@ -268,8 +271,9 @@ public sealed class PhotoStoryPromptEvalRealFfmpegTests
             foreach (var name in after) if (!before.Contains(name)) added[Kind(name)]++;
             int burn = 0, bgma = 0, outro = 0;
             double sfxTrim = 0;
-            lock (stitchers) foreach (var s in stitchers) { burn += s.BurnCacheHits; bgma += s.BgmAudioCacheHits; outro += s.OutroCacheHits; sfxTrim = Math.Max(sfxTrim, s.LastSfxLinearTrimDb); }
-            renders.Add((tag, sw.Elapsed.TotalSeconds, Volatile.Read(ref cutRuns), vm.Count, plan, burn, bgma, outro, added, res.Message.Replace('\n', ' '), load.CpuBusyPct, sfxTrim, Volatile.Read(ref measureCount), TimeSpan.FromTicks(Interlocked.Read(ref measureTicks)).TotalSeconds));
+            var mhits = 0;
+            lock (stitchers) foreach (var s in stitchers) { burn += s.BurnCacheHits; bgma += s.BgmAudioCacheHits; outro += s.OutroCacheHits; sfxTrim = Math.Max(sfxTrim, s.LastSfxLinearTrimDb); mhits += s.LoudnessMeasureCacheHits; }
+            renders.Add((tag, sw.Elapsed.TotalSeconds, Volatile.Read(ref cutRuns), vm.Count, plan, burn, bgma, outro, added, res.Message.Replace('\n', ' '), load.CpuBusyPct, sfxTrim, Volatile.Read(ref measureCount), TimeSpan.FromTicks(Interlocked.Read(ref measureTicks)).TotalSeconds, mhits));
             return (res, res.OutputPath ?? output, sw.Elapsed.TotalSeconds);
         }
 
@@ -393,7 +397,7 @@ public sealed class PhotoStoryPromptEvalRealFfmpegTests
         var specs = new[]
         {
             new PromptSpec("p1_cf15", "15초 하이테크 CF — 빠른 컷 · 미래적 BGM · 강한 카메라 무브 · 짧은 임팩트 자막", [0, 2, 3, 7, 1, 8],
-                ["현장을 바꾸는 제어 기술", "PLC 정밀 제어", "안전한 전력 분배", "원터치 비상 정지", "모듈형 제어반 설계", "스마트 팩토리의 시작"], PhotoStoryStylePreset.DynamicCf, "future_tech_pulse", true, false),
+                ["현장을 바꾸는 제어 기술", "PLC 정밀 제어", "안전한 전력 분배", "원터치 비상 정지", "모듈형 제어반 설계", "스마트 팩토리의 시작"], PhotoStoryStylePreset.DynamicCf, "future_tech_pulse", true, false, 15),
             new PromptSpec("p2_closeup", "설비 클로즈업 스토리 — 차분하게 디테일을 따라가는 신뢰감 있는 톤", [1, 2, 3, 5, 7],
                 ["제어반 내부, 배선 한 줄까지 정리했습니다", "PLC 모듈은 확장을 고려해 배치했습니다", "차단기는 회로별로 나눠 점검이 쉽습니다", "접지 바는 동선을 따라 단단히 고정했습니다", "비상 정지 스위치는 손이 먼저 닿는 곳에"],
                 PhotoStoryStylePreset.CorporateTrust, "calm_piano_pad", false, false),
@@ -441,10 +445,10 @@ public sealed class PhotoStoryPromptEvalRealFfmpegTests
                 L("  " + tag + " frames=" + (spec?.Frames ?? -1).ToString(Inv) + " pts=" + (spec?.PtsUniform.ToString() ?? "n/a") + " rate=" + (spec?.FrameRate ?? "n/a")
                   + " lufs=" + F(FFmpegVideoStitchService.ParseEbur128Integrated(loud.Err) ?? double.NaN, "0.0") + " tp=" + (PhotoStoryDeliveryGate.ParseEbur128TruePeak(loud.Err)?.ToString("0.0", Inv) ?? "n/a") + " deliverable=" + res.Delivery?.IsDeliverable);
             }
-            L("== render table: tag · wall s · cut runs/cards · predicted hits/misses · burn/bgma/outro hits · added · cpu% · sfx trim dB · loudness measures n/s");
+            L("== render table: tag · wall s · cut runs/cards · predicted hits/misses · burn/bgma/outro hits · added · cpu% · sfx trim dB · loudness measures n/s · measure cache hits");
             foreach (var r in renders)
                 L("  " + r.Tag + " · " + F(r.Sec) + " · " + r.CutRuns.ToString(Inv) + "/" + r.Cards.ToString(Inv) + " · " + (r.Plan is { } pl ? pl.Hits.ToString(Inv) + "/" + pl.Misses.ToString(Inv) : "n/a")
-                  + " · " + r.Burn.ToString(Inv) + "/" + r.Bgma.ToString(Inv) + "/" + r.Outro.ToString(Inv) + " · " + string.Join(' ', r.Added.Where(kv => kv.Value > 0).Select(kv => kv.Key + "=" + kv.Value.ToString(Inv))) + " · " + F(r.Cpu, "0") + " · " + F(r.SfxTrim, "0.0") + " · " + r.Measures.ToString(Inv) + "/" + F(r.MeasureSec));
+                  + " · " + r.Burn.ToString(Inv) + "/" + r.Bgma.ToString(Inv) + "/" + r.Outro.ToString(Inv) + " · " + string.Join(' ', r.Added.Where(kv => kv.Value > 0).Select(kv => kv.Key + "=" + kv.Value.ToString(Inv))) + " · " + F(r.Cpu, "0") + " · " + F(r.SfxTrim, "0.0") + " · " + r.Measures.ToString(Inv) + "/" + F(r.MeasureSec) + " · " + r.MeasureHits.ToString(Inv));
         }
         finally
         {
