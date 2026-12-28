@@ -1,20 +1,15 @@
-# STATUS (2026-12-28) ✅ 45차 프롬프트 3종 블라인드 실측 · 약축 D(오디오 호흡) 개선 — 효과음 믹스 2패스 선형 유지 · 미커밋
+# STATUS (2026-12-28) ✅ 46차 — 라우드니스 정확 캐시 + 리듬 배치 톤/목표 길이 · BGM 교체 감쇠 힌트 제거 · push 보류
 ## 기준
-- HEAD e9a1d51 · 납품 불변식 유지(24/1 균일 PTS · alimiter 0.75 + 0.95 · TP ≤ −1.0 · |src:model · 2pass-r128) · 변경 2 + 신규 테스트 2
-- 하네스 `PhotoStoryPromptEvalRealFfmpegTests`(opt-in · 외관촬영 9장 · 모델 깊이) · 원장 `_smoke/eval45`(수정 전) → `eval45e`(최종 빌드)
-## 평가(A 카메라/이징 · B 깊이 · C 자막-비트 · D 덕킹/선형)
-- p1 15초 CF: 17.58 s(요청 15) · 비트 스냅 6/6 · 경계→비트 평균 24 ms(≤42 ms 4/5) · 휩 경계 계획 +108 ms
-- p2 클로즈업: 리듬 배치가 CorporateTrust 모션을 덮어씀 · 같은 사진 오빗 중간 속도 CF 11.93 vs 9.79 · BPM 0 → 경계→비트 875 ms
-- p3 부분 자막 9컷: 경계→비트 18 ms(7/8) · B 1:1 크롭 후광/이중 윤곽 없음(3% 줌 차 · 분리감 약함)
-## 원인 · 수정(D축)
-- 효과음 피크로 measured_TP+게인 +8~10 dB 초과 → `linear=true` 인자인데 ffmpeg 요약 판정 Dynamic(p1 · p3) → p3 덕킹 대비 1.30 dB
-- `WithMeasuredLoudnessSfxAsync`: 선형 불가 + TP 원인이면 효과음 트랙만 초과분만큼 낮춰 재측정(≤3회 · ≤18 dB) · 선형 첫 믹스 채택 · 아니면 종전 인자
-- 결과: p1 16.0 · p3 12.7 dB 감쇠 → ffmpeg 판정 Linear · p3 덕킹 1.30 → 7.67 dB · 효과음 돌출 p1 5.5 → 3.7 LU · p3 2.4 → 2.4 LU
-- p3 −14.0 → −14.8 LUFS: 43차 선형 유지 한도(−1 dB) 안 · 베드 단독 측정(I −30.4 · TP −16.71)도 0.74 dB 하향 필요
-## 재렌더(p1 · 최종 빌드 · 벽시계 s · 컷 적중)
-- 동일 4.07 · 자막 1개 5.15 · 자막 톤 5.01 · BGM 교체 4.12 — 컷 6/6 적중 · 효과음 경로 측정 4회 2.15–2.27 s(수정 전 1회)
-- 스타일 교체 5.65(컷 0/6) · 프리뷰 2.88(예측 6/0 · 실제 6컷 생성 = 오예측)
+- 부모 24e45e2(45차) · 납품 불변식 유지(24/1 균일 PTS · alimiter 0.75 + 0.95 · TP ≤ −1.0 · |src:model · 2pass-r128)
+- 변경: `LoudnessMeasureCache`(정확 키만) · Mastering 측정 캐시 · `ArrangeRhythm(count, tone, targetSec)` · `TargetSeconds` · VM · razor 🎯 입력 · 하네스 · 46차 테스트 29
+## 감쇠 힌트 제거 — BGM 교체 = 45차 순서 결정적 재측정
+- 삭제: `ComputeSfxHintKey` · `Try/StoreSfxTrimHint` · `LastSfxTrimFromHint` · 효과음 마스터 병렬 힌트 측정 · Composer "효과음 감쇠 … dB 재사용" · 하네스 hint 열
+- 테스트: BGM 교체 = 캐시 없는 콜드와 같은 측정 순서·같은 그래프(0 → 10.3 → 14.7 dB · 3회 · 적중 0) · 원래 BGM 복귀 = 적중 3 · 감쇠 0 선형 = 1회 · 선형 불가 = 2회 · 힌트 멤버 부재(리플렉션)
+## eval46b(콜드 출력 · 실 ffmpeg · 깊이 pass40 · 타 저장소 빌드/테스트 동시 · 렌더 CPU 76–96%)
+- r3 BGM 교체: 측정 4회/3.65 s · 적중 0 · 감쇠 16.1 dB(eval46 힌트 채택값 16.3 dB) · 벽시계 11.28 s(CPU 91% — 부하로 eval46 3.13 s 와 비교 불가)
+- r3 −14.4 LUFS / TP −2.3 · 360 프레임 · 균일 PTS · 24/1 · 납품 통과
+- r0 동일 · r1 자막 1개 · r2 자막 톤 = 측정 0 · 적중 4 · p1 −14.5/−2.1 · p3 −14.8/−2.3 · p3 덕킹 7.67 dB · p1/p2/p3 ffmpeg Linear
 ## 검증
-- Release `-warnaserror` 0W/0E(16:35:05) · 45차 8/8 · 관련 1,108/1,109(실 ffmpeg · CPU2/스레드2) — 실패 1 = TitanRelease 벽시계 1235.5 µs > 1000(변경 무참조 · 단독 3/3) · 모바일 실빌드 불가(XA5300) → ReleaseClosureAudit
+- Release `-warnaserror` 0W/0E(제품 20:46:11 · 테스트 20:47:02) · 46차 29/29 · 45차 8/8 · PromptEval 1/1(실 ffmpeg 2 m 8 s) = 38/38 · 2.59 분 · CPU2/스레드2
 ## 다음
-- 효과음 경로 측정 캐시(재렌더 +3회 제거) · ArrangeRhythm 톤/길이 인지(프리셋 보존 · 목표 길이 맞춤) · 커밋 결정
+- push 보류(전수 재실행 전) · 부하 없는 창에서 r3 벽시계 재측정 · 프리뷰 예측 화면 분리 여부
