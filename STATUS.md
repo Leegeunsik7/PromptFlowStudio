@@ -1,18 +1,20 @@
-# STATUS (2026-12-28) ✅ 부하 플래키 격리 — 대상 3건 + 게이트 발견 2건 테스트 전용 수정 · 전수 xUnit 2,862/2,862 · push 보류
+# STATUS (2026-12-28) ✅ 45차 프롬프트 3종 블라인드 실측 · 약축 D(오디오 호흡) 개선 — 효과음 믹스 2패스 선형 유지 · 미커밋
 ## 기준
-- HEAD ee821fd(= origin/master = origin/main) 위 로컬 3a1f939 test + 이 docs 커밋 · 제품 코드 · 납품 불변식 무변경
-- 사전(12:28): 가용 10,468 / 48,625 MB · 커밋 여백 15,623 MB · VRAM 7,349 / 8,151 MiB · testhost 0 · 고아 MSBuild/VBCSCompiler 유지
-## 원인 · 수정(표적 `--no-build` · MaxCpuCount=2 · MaxParallelThreads=2)
-- Wan21_I2V · Transient500 = 타임아웃류: 대역 await 가 xUnit 워커 컨텍스트로 복귀 → 포화 시 제품 30 s / 3 s 타임아웃 선발화 → 대역 `ConfigureAwait(false)`
-- SemanticChat = 할당 측정 오염(계층 승격 1회 7,408/7,888 B · 부하 무관): TieredCompilation=0 0/8 · QuickJitForLoops=0 0/8 실패 → 3 s 루프를 `SteadyStateAllocation.MaxWindows`(4) 창 분할 · 창별 0 B 단언
-- 전수 게이트 발견: HungVlm(47 s) · Timeout_ReturnsNull(46 s) 같은 포착 → 대역 ConfigureAwait(false) / 시나리오 `Task.Run`
-- 보류 컨텍스트 회귀 4건(Wan · VLM · HungVlm · Timeout): 수정 전 각 0/3(posts=1) → 수정 후 각 5/5(posts=0)
-## 통과율(수정 전 → 후 · 단독 / trio / 별도 프로세스 실 ffmpeg 부하)
-- Wan: 6/6 · 3/3 · 3/3 → 5/5 · 3/3 · 3/3 (52–227 → 56–138 ms) · Transient500: 6/6 · 3/3 · 3/3 → 5/5 · 3/3 · 3/3 (245–376 → 265–322 ms)
-- SemanticChat: 6/14 · 0/3 · 0/3 → 15/15 · 3/3 · 3/3 (실패 3 s · 통과 11–14 s · 부하 16–18 s)
-## 전수 xUnit(2청크 · 같은 설정)
-- 1차 2,859/2,860(HungVlm) · 2차 2,859/2,861(Timeout_ReturnsNull · LiveCommerce) · 3차 2,862/2,862(청크1 2,815 · 청크2 47)
-- 3차 최저 가용 7,243 MB · 최저 커밋 여백 5,648 MB · CPU 최대 100% · Release `-warnaserror` 0W/0E
-- LiveCommerce 2차 1회 실패(최선 창 레이어 초과 16 · 부하 배수 2.21) → 유휴 3/3 · 3차 통과 · rules_testing 112행 호스트 경합 민감 게이트, 무변경
+- HEAD e9a1d51 · 납품 불변식 유지(24/1 균일 PTS · alimiter 0.75 + 0.95 · TP ≤ −1.0 · |src:model · 2pass-r128) · 변경 2 + 신규 테스트 2
+- 하네스 `PhotoStoryPromptEvalRealFfmpegTests`(opt-in · 외관촬영 9장 · 모델 깊이) · 원장 `_smoke/eval45`(수정 전) → `eval45e`(최종 빌드)
+## 평가(A 카메라/이징 · B 깊이 · C 자막-비트 · D 덕킹/선형)
+- p1 15초 CF: 17.58 s(요청 15) · 비트 스냅 6/6 · 경계→비트 평균 24 ms(≤42 ms 4/5) · 휩 경계 계획 +108 ms
+- p2 클로즈업: 리듬 배치가 CorporateTrust 모션을 덮어씀 · 같은 사진 오빗 중간 속도 CF 11.93 vs 9.79 · BPM 0 → 경계→비트 875 ms
+- p3 부분 자막 9컷: 경계→비트 18 ms(7/8) · B 1:1 크롭 후광/이중 윤곽 없음(3% 줌 차 · 분리감 약함)
+## 원인 · 수정(D축)
+- 효과음 피크로 measured_TP+게인 +8~10 dB 초과 → `linear=true` 인자인데 ffmpeg 요약 판정 Dynamic(p1 · p3) → p3 덕킹 대비 1.30 dB
+- `WithMeasuredLoudnessSfxAsync`: 선형 불가 + TP 원인이면 효과음 트랙만 초과분만큼 낮춰 재측정(≤3회 · ≤18 dB) · 선형 첫 믹스 채택 · 아니면 종전 인자
+- 결과: p1 16.0 · p3 12.7 dB 감쇠 → ffmpeg 판정 Linear · p3 덕킹 1.30 → 7.67 dB · 효과음 돌출 p1 5.5 → 3.7 LU · p3 2.4 → 2.4 LU
+- p3 −14.0 → −14.8 LUFS: 43차 선형 유지 한도(−1 dB) 안 · 베드 단독 측정(I −30.4 · TP −16.71)도 0.74 dB 하향 필요
+## 재렌더(p1 · 최종 빌드 · 벽시계 s · 컷 적중)
+- 동일 4.07 · 자막 1개 5.15 · 자막 톤 5.01 · BGM 교체 4.12 — 컷 6/6 적중 · 효과음 경로 측정 4회 2.15–2.27 s(수정 전 1회)
+- 스타일 교체 5.65(컷 0/6) · 프리뷰 2.88(예측 6/0 · 실제 6컷 생성 = 오예측)
+## 검증
+- Release `-warnaserror` 0W/0E(16:35:05) · 45차 8/8 · 관련 1,108/1,109(실 ffmpeg · CPU2/스레드2) — 실패 1 = TitanRelease 벽시계 1235.5 µs > 1000(변경 무참조 · 단독 3/3) · 모바일 실빌드 불가(XA5300) → ReleaseClosureAudit
 ## 다음
-- 테스트 `ReadAs(String|ByteArray)Async` await 18곳(12파일, grep) ConfigureAwait 미적용 — 대역 여부 점검 · WriteBack_OnReconnect 격리(미검토) · push 결정
+- 효과음 경로 측정 캐시(재렌더 +3회 제거) · ArrangeRhythm 톤/길이 인지(프리셋 보존 · 목표 길이 맞춤) · 커밋 결정
