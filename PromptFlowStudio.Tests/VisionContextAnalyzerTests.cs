@@ -256,6 +256,7 @@ public class LocalVlmHttpClientTests
         => new(new Uri($"http://127.0.0.1:{port}"), "llava", flavor, null, TimeSpan.FromMilliseconds(timeoutMs), attempts, false);
 
     // 요청마다 respond(n) 이 (상태코드, 본문, 지연ms) 반환.
+    // 스텁 루프는 ConfigureAwait(false) — 호출자(xUnit 워커) 컨텍스트로 복귀하면 워커 포화 시 응답이 묶여 제품의 요청별 3 s CTS 가 먼저 끊는다.
     private static async Task RunStubAsync(HttpListener listener, Func<int, (int Status, string Body, int DelayMs)> respond, CancellationToken ct)
     {
         var n = 0;
@@ -263,13 +264,13 @@ public class LocalVlmHttpClientTests
         {
             while (!ct.IsCancellationRequested)
             {
-                var ctx = await listener.GetContextAsync().WaitAsync(ct);
-                using (var r = new StreamReader(ctx.Request.InputStream)) await r.ReadToEndAsync(ct);
+                var ctx = await listener.GetContextAsync().WaitAsync(ct).ConfigureAwait(false);
+                using (var r = new StreamReader(ctx.Request.InputStream)) await r.ReadToEndAsync(ct).ConfigureAwait(false);
                 var (status, body, delay) = respond(++n);
-                if (delay > 0) { try { await Task.Delay(delay, ct); } catch { } }
+                if (delay > 0) { try { await Task.Delay(delay, ct).ConfigureAwait(false); } catch { } }
                 ctx.Response.StatusCode = status;
                 var bytes = Encoding.UTF8.GetBytes(body);
-                try { await ctx.Response.OutputStream.WriteAsync(bytes, ct); ctx.Response.Close(); } catch { /* 클라이언트가 먼저 끊음 */ }
+                try { await ctx.Response.OutputStream.WriteAsync(bytes, ct).ConfigureAwait(false); ctx.Response.Close(); } catch { /* 클라이언트가 먼저 끊음 */ }
             }
         }
         catch (OperationCanceledException) { }
@@ -308,6 +309,56 @@ public class LocalVlmHttpClientTests
         await server;
     }
 
+    /// <summary>게시를 쌓아 두기만 하는 컨텍스트 — 끝나면 <see cref="ReleaseToThreadPool"/> 로 풀어 남은 연속이 새지 않게 한다.</summary>
+    private sealed class HeldPostContext : SynchronizationContext
+    {
+        private readonly System.Collections.Concurrent.ConcurrentQueue<KeyValuePair<SendOrPostCallback, object?>> _held = new();
+        private int _posts;
+        public int Posts => Volatile.Read(ref _posts);
+        public override void Post(SendOrPostCallback d, object? state) { Interlocked.Increment(ref _posts); _held.Enqueue(new(d, state)); }
+        public override void Send(SendOrPostCallback d, object? state) => d(state);
+        public override SynchronizationContext CreateCopy() => this;
+        public void ReleaseToThreadPool()
+        {
+            while (_held.TryDequeue(out var w)) { var cb = w; ThreadPool.QueueUserWorkItem(_ => cb.Key(cb.Value)); }
+        }
+    }
+
+    // 부하 플래키 회귀: 스텁 서버를 게시를 절대 실행하지 않는 컨텍스트에서 시작한다. 스텁 루프가 호출자 컨텍스트로 복귀하면
+    // xUnit 워커 풀(MaxParallelThreads=2)이 막힌 동안 응답이 묶이고, 제품의 요청별 3 s CTS 가 두 시도를 모두 끊어 reply = null 이 된다.
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task Transient500_ThenSuccess_StubStartedUnderAContextThatNeverRunsPosts_StillAnswersBothAttempts()
+    {
+        var port = FreeTcpPort();
+        using var listener = StartListener(port);
+        using var cts = new CancellationTokenSource(SafetyNet);
+        var held = new HeldPostContext();
+        Task server;
+        var prev = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(held);
+        try { server = RunStubAsync(listener, n => n == 1 ? (500, "boom", 0) : (200, OllamaExplosion, 0), cts.Token); }
+        finally { SynchronizationContext.SetSynchronizationContext(prev); }
+        try
+        {
+            using var client = new LocalVlmHttpClient(Opt(port));
+            var sw = Stopwatch.StartNew();
+            var reply = await client.DescribeAsync(new byte[4 * 4 * 3], 4, 4, cts.Token);
+            sw.Stop();
+            var state = "elapsedMs=" + sw.ElapsedMilliseconds + " posts=" + held.Posts + " requests=" + client.Requests + " lastError=" + client.LastError;
+            Assert.True(reply is not null, "두 시도 모두 응답을 받지 못했다(스텁 연속이 호출자 컨텍스트에 묶임): " + state);
+            Assert.Equal(VisionScene.ExplosionFlash, reply!.Value.Scene);
+            Assert.Equal(2, client.Requests);
+            Assert.True(held.Posts == 0, "스텁 연속이 호출자 컨텍스트에 게시되면 안 된다: " + state);
+        }
+        finally
+        {
+            cts.Cancel(); listener.Stop();
+            held.ReleaseToThreadPool();
+            await server;
+        }
+    }
+
     [Fact]
     [Trait("Category", "Integration")]
     public async Task SchemaMismatch_ReturnsNullForHeuristicFallback()
@@ -326,7 +377,33 @@ public class LocalVlmHttpClientTests
 
     [Fact]
     [Trait("Category", "Integration")]
-    public async Task Timeout_ReturnsNull_AndRepeatedFailuresOpenCircuitWithoutFurtherRequests()
+    public Task Timeout_ReturnsNull_AndRepeatedFailuresOpenCircuitWithoutFurtherRequests() => TimeoutCircuitOffWorkerAsync();
+
+    // 시나리오는 스레드 풀에서 돌린다 — 안전망 CTS(벽시계 45 s)를 제품 ct 로 넘긴 채 호출 4 회를 순차 await 하므로, 연속을 호출자(xUnit 워커)
+    // 컨텍스트에 맡기면 워커 포화 시 대기 시간까지 안전망이 소모돼 다음 호출이 취소로 던진다(2026-12-28 전수 청크1 · 46 s · TaskCanceledException).
+    private static Task TimeoutCircuitOffWorkerAsync() => Task.Run(() => TimeoutCircuitScenarioAsync());
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task Timeout_ReturnsNull_StartedUnderAContextThatNeverRunsPosts_StillOpensTheCircuit()
+    {
+        var held = new HeldPostContext();
+        Task run;
+        var prev = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(held);
+        try { run = TimeoutCircuitOffWorkerAsync(); }
+        finally { SynchronizationContext.SetSynchronizationContext(prev); }
+        try
+        {
+            var done = await Task.WhenAny(run, Task.Delay(TimeSpan.FromSeconds(10)));
+            Assert.True(ReferenceEquals(done, run), "타임아웃 시나리오가 10초 안에 끝나지 않았다(연속이 호출자 컨텍스트에 묶임): posts=" + held.Posts);
+            await run;
+            Assert.True(held.Posts == 0, "시나리오 연속이 호출자 컨텍스트에 게시되면 안 된다: posts=" + held.Posts);
+        }
+        finally { held.ReleaseToThreadPool(); }
+    }
+
+    private static async Task TimeoutCircuitScenarioAsync()
     {
         var port = FreeTcpPort();
         using var listener = StartListener(port);

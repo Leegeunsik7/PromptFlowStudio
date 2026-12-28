@@ -31758,6 +31758,9 @@ public sealed class OmniChannelPublisherIsolatedTests
 [Trait("Category", "Integration")]
 public sealed class SemanticChatWeatherIsolatedTests
 {
+    private readonly Xunit.Abstractions.ITestOutputHelper _output;
+    public SemanticChatWeatherIsolatedTests(Xunit.Abstractions.ITestOutputHelper output) => _output = output;
+
     private sealed class Collect : Scw.IUnifiedChatConsumer
     {
         public readonly long[] LastSeqBy = new long[3];
@@ -31810,6 +31813,12 @@ public sealed class SemanticChatWeatherIsolatedTests
         var real = new Scw.UnifiedCrossPlatformChatAggregator();
         var an = new Scw.SemanticSentimentToxicityAnalyzer();
         var producers = new Thread[3]; var prodAlloc = new long[3]; var sent = new long[3];
+        // 생산자 무할당: 같은 3 s 루프를 창 4 개(≈ 750 ms · SteadyStateAllocation.MaxWindows)로 나눠 스레드마다 '0 B 창 ≥ 1' — rules_testing 분류 4.
+        //   실측(2026-12-28 · 단독 프로세스): 전체 창 단언은 기본 계층화 8/14 실패(스레드당 1회 7,408/7,888 B) · TieredCompilation=0 0/8 ·
+        //   TC_QuickJitForLoops=0 0/8 · TC_OnStackReplacement=0 2/8 · TieredPGO=0 7/8 → 루프 메서드 tier0 승격 전이의 1회성 런타임 바이트(제품 Offer/Emit 아님).
+        //   메시지당 누수는 모든 창에 재현되어 그대로 실패한다.
+        const int Wins = SteadyStateAllocation.MaxWindows; const int WinMs = 3_000 / Wins;
+        var winAlloc = new long[3 * Wins]; var winCount = new int[3];
         var go = new ManualResetEventSlim(false); var stopAt = 0L;
         for (var t = 0; t < 3; t++)
         {
@@ -31825,13 +31834,21 @@ public sealed class SemanticChatWeatherIsolatedTests
                 for (var i = 0; i < 200; i++) sim.Emit((SG.ChatPlatform)idx, ref rng, user);
                 var sw = Stopwatch.StartNew(); long n = 0;
                 var a0 = GC.GetAllocatedBytesForCurrentThread();   // Stopwatch 객체 생성 이후부터 측정
+                var wStart = a0; var w = 0;
                 while (Environment.TickCount64 < Volatile.Read(ref stopAt))
                 {
                     var due = (long)(sw.Elapsed.TotalSeconds * 600);
                     while (n < due) { sim.Emit((SG.ChatPlatform)idx, ref rng, user); n++; }
+                    if (w < Wins - 1 && sw.ElapsedMilliseconds >= (w + 1) * WinMs)
+                    {
+                        var now = GC.GetAllocatedBytesForCurrentThread();
+                        winAlloc[idx * Wins + w] = now - wStart; wStart = now; w++;
+                    }
                     Thread.Sleep(1);
                 }
-                prodAlloc[idx] = GC.GetAllocatedBytesForCurrentThread() - a0; sent[idx] = n;
+                var end = GC.GetAllocatedBytesForCurrentThread();
+                winAlloc[idx * Wins + w] = end - wStart; winCount[idx] = w + 1;
+                prodAlloc[idx] = end - a0; sent[idx] = n;
             }) { IsBackground = true };
             producers[t].Start();
         }
@@ -31852,7 +31869,10 @@ public sealed class SemanticChatWeatherIsolatedTests
         while (real.Drain(an, 4096, 100_000) > 0) { }
         var offeredPerSec = real.Offered / 3.0;
         var acceptedPerSec = (real.Accepted - real.PriorityAccepted) / 3.0;
-        Assert.True(prodAlloc.All(a => a == 0) && consAlloc == 0, "할당 생산 " + string.Join("/", prodAlloc) + " 소비 " + consAlloc);
+        long MinWin(int p) { var m = long.MaxValue; for (var k = 0; k < winCount[p]; k++) m = Math.Min(m, winAlloc[p * Wins + k]); return m; }
+        var winText = string.Join(" | ", Enumerable.Range(0, 3).Select(p => string.Join("/", winAlloc.Skip(p * Wins).Take(winCount[p]))));
+        _output.WriteLine("생산자 창 할당(B) " + winText + " · 합 " + string.Join("/", prodAlloc) + " · 소비 " + consAlloc);
+        Assert.True(Enumerable.Range(0, 3).All(p => winCount[p] >= 2 && MinWin(p) == 0) && consAlloc == 0, "할당 생산 " + string.Join("/", prodAlloc) + " 창 " + winText + " 소비 " + consAlloc);
         // Step 35: 제안률 하한은 생산자 3 스레드의 벽시계 CPU 몫에 비례 → 외부 경합 배수로만 완화(유휴에선 1 400/s 그대로) · 밸브 상한(1 350/s)·셰딩·정합은 불변
         Assert.True(CiFrameBudget.MeetsFloor(offeredPerSec, 1_400) && real.Shed > 0 && acceptedPerSec < 1_350 && CiFrameBudget.MeetsFloor(acceptedPerSec, 700) && real.PriorityDropped == 0 && an.Consumed == real.Accepted,
             "제안 " + offeredPerSec + "/s 수용 " + acceptedPerSec + "/s 셰딩 " + real.Shed + " 소비 " + an.Consumed + "/" + real.Accepted);

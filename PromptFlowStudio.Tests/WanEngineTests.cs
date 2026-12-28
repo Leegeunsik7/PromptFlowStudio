@@ -331,6 +331,65 @@ public class WanEngineTests
         }
     }
 
+    /// <summary>게시를 쌓아 두기만 하는 컨텍스트 — 끝나면 <see cref="ReleaseToThreadPool"/> 로 풀어 남은 연속이 새지 않게 한다.</summary>
+    private sealed class HeldPostContext : SynchronizationContext
+    {
+        private readonly System.Collections.Concurrent.ConcurrentQueue<KeyValuePair<SendOrPostCallback, object?>> _held = new();
+        private int _posts;
+        public int Posts => Volatile.Read(ref _posts);
+        public override void Post(SendOrPostCallback d, object? state) { Interlocked.Increment(ref _posts); _held.Enqueue(new(d, state)); }
+        public override void Send(SendOrPostCallback d, object? state) => d(state);
+        public override SynchronizationContext CreateCopy() => this;
+        public void ReleaseToThreadPool()
+        {
+            while (_held.TryDequeue(out var w)) { var cb = w; ThreadPool.QueueUserWorkItem(_ => cb.Key(cb.Value)); }
+        }
+    }
+
+    // 부하 플래키 회귀: 위 ② 단계(DashScope 402 → SiliconFlow base64 i2v)의 동기 앞부분을 게시를 절대 실행하지 않는 컨텍스트에서 시작한다.
+    // RouteHandler 가 비동기 파일 스트림(Base64ImageJsonContent)을 호출자 컨텍스트로 기다리면 xUnit 워커 풀(MaxParallelThreads=2)이
+    // 막힌 동안 연속이 묶이고, 제품 _http 의 30 s 타임아웃이 먼저 터져 "제출이 취소되었습니다"(2026-12-26 청크1 · 52 s)가 된다.
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task Wan21_I2V_SiliconFlowFailover_UnderAContextThatNeverRunsPosts_CompletesWithoutPosting()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "pfs-i2v-held-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var img = Path.Combine(dir, "anchor.png");
+        File.WriteAllBytes(img, new byte[] { 0x89, 0x50, 0x4E, 0x47, 1, 2, 3, 4 });
+        var held = new HeldPostContext();
+        try
+        {
+            var v = new WanTokenVault(null);
+            v.UpdateProviderKeys(WanTokenVault.DashScope, new[] { "ds-x" });
+            v.UpdateProviderKeys(WanTokenVault.SiliconFlow, new[] { "sf-1" });
+            var m = new RouteHandler();
+            m.SubmitStatus["ds-x"] = HttpStatusCode.PaymentRequired;
+            var svc = new WanApiService(new FakeWanConfig(), new QuotaRateGuardService(), v, m);
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            Task<WanSubmitResult> run;
+            var prev = SynchronizationContext.Current;
+            SynchronizationContext.SetSynchronizationContext(held);
+            try { run = svc.SubmitAsync(new WanVideoRequest { Prompt = "아기 웃음", ImagePath = img, Size = "720*1280" }); }
+            finally { SynchronizationContext.SetSynchronizationContext(prev); }
+
+            var done = await Task.WhenAny(run, Task.Delay(TimeSpan.FromSeconds(10)));
+            sw.Stop();
+            var state = "elapsedMs=" + sw.ElapsedMilliseconds + " posts=" + held.Posts;
+            Assert.True(ReferenceEquals(done, run), "제출이 10초 안에 끝나지 않았다(연속이 호출자 컨텍스트에 묶임): " + state);
+            var r = await run;
+            Assert.True(r.Ok, r.Message + " · " + state);
+            Assert.Equal("sf-req-1", r.TaskId);
+            Assert.True(held.Posts == 0, "어떤 연속도 호출자 컨텍스트에 게시되면 안 된다: " + state);
+        }
+        finally
+        {
+            held.ReleaseToThreadPool();
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
     [Fact]
     [Trait("Category", "Integration")]
     public async Task SystemAudit_EdgeCases_And_LocalFallback_Check()
@@ -733,6 +792,7 @@ public class WanEngineTests
     }
 
     // DashScope(getPolicy · OSS · 제출 · 조회) + SiliconFlow(제출 · 조회) 라우팅 모의.
+    // 본문 읽기는 ConfigureAwait(false) — 호출자(xUnit 워커) 컨텍스트로 복귀하면 워커 포화 시 연속이 묶여 제품 _http 30 s 타임아웃이 먼저 터진다.
     internal sealed class RouteHandler : HttpMessageHandler
     {
         public readonly Dictionary<string, HttpStatusCode> SubmitStatus = new();
@@ -769,7 +829,7 @@ public class WanEngineTests
             {
                 SubmitKeys.Add(key);
                 LastSubmitUrl = url;
-                LastSubmitBody = await request.Content!.ReadAsStringAsync(ct);
+                LastSubmitBody = await request.Content!.ReadAsStringAsync(ct).ConfigureAwait(false);
                 var sc = SubmitStatus.TryGetValue(key, out var s) ? s : HttpStatusCode.OK;
                 return sc == HttpStatusCode.OK
                     ? Json(sc, "{\"output\":{\"task_id\":\"task-" + key + "\",\"task_status\":\"PENDING\"},\"request_id\":\"r\"}")
@@ -783,7 +843,7 @@ public class WanEngineTests
             }
             if (url.EndsWith("/v1/video/submit", StringComparison.Ordinal))
             {
-                var raw = await request.Content!.ReadAsByteArrayAsync(ct);
+                var raw = await request.Content!.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
                 LastSiliconByteCount = raw.Length;
                 LastSiliconContentLength = request.Content.Headers.ContentLength;
                 LastSiliconBody = System.Text.Encoding.UTF8.GetString(raw);

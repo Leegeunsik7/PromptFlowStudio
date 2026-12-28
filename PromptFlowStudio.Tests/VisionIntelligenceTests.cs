@@ -108,17 +108,21 @@ public class VisionIntelligenceTests
         await Until(() => handler.Calls == 2);
     }
 
+    // 무응답 VLM 대역 — 데드라인 취소를 받으면 sawCancel 을 올린다. ConfigureAwait(false): Tick 이 호출자(xUnit 워커) 컨텍스트에서
+    // 동기로 여기까지 들어오므로, 복귀를 그 컨텍스트에 맡기면 워커 포화 시 catch 가 묶여 안전망 45 s 를 넘긴다.
+    private static Func<int, CancellationToken, Task<HttpResponseMessage>> HungRespond(TaskCompletionSource sawCancel) => async (_, ct) =>
+    {
+        try { await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false); }
+        catch (OperationCanceledException) { sawCancel.TrySetResult(); throw; }
+        return Ok(OllamaExplosion);
+    };
+
     [Fact]
     [Trait("Category", "Integration")]
     public async Task HungVlm_DeadlineCancelsRequest_ReleasesInFlightSlot_AndNextSampleRetries()
     {
         var sawCancel = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var handler = new ScriptedHandler(async (_, ct) =>
-        {
-            try { await Task.Delay(Timeout.Infinite, ct); }
-            catch (OperationCanceledException) { sawCancel.TrySetResult(); throw; }
-            return Ok(OllamaExplosion);
-        });
+        var handler = new ScriptedHandler(HungRespond(sawCancel));
         using var pipe = Pipe();
         using var analyzer = new VisionContextAnalyzer(pipe, Client(handler), vlmDeadline: TimeSpan.FromMilliseconds(150));
 
@@ -134,6 +138,50 @@ public class VisionIntelligenceTests
         pipe.SubmitFrame(Solid(64, 36, 101), 64, 36, VirtualCamPixelFormat.Rgba32);
         analyzer.Tick();
         await Until(() => handler.Calls == 2);   // 슬롯 해제 → 다음 샘플 재시도
+    }
+
+    // 부하 플래키 회귀: Tick 의 동기 앞부분(RunVlmAsync → 핸들러 진입)을 게시를 절대 실행하지 않는 컨텍스트에서 돌린다.
+    // 대역이 호출자(xUnit 워커) 컨텍스트로 복귀하면 워커 포화 시 데드라인 취소 후의 catch 가 묶여 위 테스트가
+    // 안전망 45 s 에서 TimeoutException(2026-12-28 전수 청크1 · 47 s · 127행)으로 끝난다.
+    /// <summary>게시를 쌓아 두기만 하는 컨텍스트 — 끝나면 <see cref="ReleaseToThreadPool"/> 로 풀어 남은 연속이 새지 않게 한다.</summary>
+    private sealed class HeldPostContext : SynchronizationContext
+    {
+        private readonly ConcurrentQueue<KeyValuePair<SendOrPostCallback, object?>> _held = new();
+        private int _posts;
+        public int Posts => Volatile.Read(ref _posts);
+        public override void Post(SendOrPostCallback d, object? state) { Interlocked.Increment(ref _posts); _held.Enqueue(new(d, state)); }
+        public override void Send(SendOrPostCallback d, object? state) => d(state);
+        public override SynchronizationContext CreateCopy() => this;
+        public void ReleaseToThreadPool()
+        {
+            while (_held.TryDequeue(out var w)) { var cb = w; ThreadPool.QueueUserWorkItem(_ => cb.Key(cb.Value)); }
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task HungVlm_DeadlineCancel_StartedUnderAContextThatNeverRunsPosts_StillReachesTheHandler()
+    {
+        var sawCancel = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new ScriptedHandler(HungRespond(sawCancel));
+        using var pipe = Pipe();
+        using var analyzer = new VisionContextAnalyzer(pipe, Client(handler), vlmDeadline: TimeSpan.FromMilliseconds(150));
+        var held = new HeldPostContext();
+        try
+        {
+            pipe.SubmitFrame(Solid(64, 36, 100), 64, 36, VirtualCamPixelFormat.Rgba32);
+            var prev = SynchronizationContext.Current;
+            SynchronizationContext.SetSynchronizationContext(held);
+            try { analyzer.Tick(); }
+            finally { SynchronizationContext.SetSynchronizationContext(prev); }
+
+            var done = await Task.WhenAny(sawCancel.Task, Task.Delay(TimeSpan.FromSeconds(10)));
+            Assert.True(ReferenceEquals(done, sawCancel.Task), "데드라인 취소가 10초 안에 대역 catch 에 닿지 않았다(연속이 호출자 컨텍스트에 묶임): posts=" + held.Posts);
+            await Until(() => analyzer.VlmTimeouts == 1 && analyzer.VlmHealthState != VlmHealth.InFlight);
+            Assert.Equal(VlmHealth.Degraded, analyzer.VlmHealthState);
+            Assert.True(held.Posts == 0, "대역 연속이 호출자 컨텍스트에 게시되면 안 된다: posts=" + held.Posts);
+        }
+        finally { held.ReleaseToThreadPool(); }
     }
 
     [Fact]
