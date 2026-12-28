@@ -195,14 +195,22 @@ public static class AudioSfxEngine
     /// 경계 수만큼 <c>asplit</c> → 경계별 <c>adelay</c> → <c>amix normalize=0</c> → 합본 길이로 <c>apad/atrim</c>. 결과 라벨 <paramref name="outLabel"/>.
     /// </summary>
     public static string BuildTransitionSfxChain(string inputLabel, IReadOnlyList<double> boundariesSec, double clipSec, double totalSec, string outLabel, bool legacyAmix = false)
+        => BuildTransitionSfxChain(inputLabel, boundariesSec, clipSec, totalSec, outLabel, legacyAmix, TransitionGain);
+
+    /// <summary>
+    /// 🎚 45차 — 믹스 게인 지정판(<paramref name="gain"/> = 선형 배율 · 비유한/0 이하 = <see cref="TransitionGain"/>). 기본 게인이면 위 오버로드와 문자열까지 같다.
+    /// 2패스 선형 유지를 위해 효과음 트랙만 낮출 때(<c>TransitionSfxPlan.TrimDb</c>) 쓴다.
+    /// </summary>
+    public static string BuildTransitionSfxChain(string inputLabel, IReadOnlyList<double> boundariesSec, double clipSec, double totalSec, string outLabel, bool legacyAmix, double gain)
     {
         ArgumentNullException.ThrowIfNull(boundariesSec);
         var inv = System.Globalization.CultureInfo.InvariantCulture;
+        if (!(gain > 0) || !double.IsFinite(gain)) gain = TransitionGain;
         var n = boundariesSec.Count;
         var fade = Math.Min(TransitionFadeSec, clipSec * 0.4);
         var sb = new System.Text.StringBuilder(160 + n * 48);
         sb.Append('[').Append(inputLabel).Append("]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=0:").Append(clipSec.ToString("0.###", inv))
-          .Append(",asetpts=PTS-STARTPTS,volume=").Append(TransitionGain.ToString("0.###", inv))
+          .Append(",asetpts=PTS-STARTPTS,volume=").Append(gain.ToString("0.####", inv))
           .Append(",afade=t=in:st=0:d=").Append(fade.ToString("0.###", inv))
           .Append(",afade=t=out:st=").Append(Math.Max(0, clipSec - fade).ToString("0.###", inv)).Append(":d=").Append(fade.ToString("0.###", inv));
         if (n == 1)

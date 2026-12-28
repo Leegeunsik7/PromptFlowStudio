@@ -367,20 +367,104 @@ public sealed partial class FFmpegVideoStitchService
     /// <summary>실측 가능하면 2패스 선형 정규화 인자로, 아니면(주입 실행기 · 측정 실패 · 무음) 단일 패스 인자 그대로.</summary>
     private async Task<string[]> WithMeasuredLoudnessAsync(string ffmpeg, string[] mixArgs, CancellationToken ct)
     {
-        if (FastPreview) return mixArgs;   // ⚡ 프리뷰 = 1패스 오디오(실측 생략)
+        var m = await MeasureLoudnessAsync(ffmpeg, mixArgs, ct).ConfigureAwait(false);
+        return m is null ? mixArgs : ApplyMeasuredLoudness(mixArgs, m);
+    }
+
+    /// <summary>1차 측정 — 프리뷰 · 측정기 없음 · 마스터 출력단 없음 · 측정 실패/예외 · 취소 = null(호출자는 단일 패스 인자 유지).</summary>
+    private async Task<LoudnessMeasurement?> MeasureLoudnessAsync(string ffmpeg, string[] mixArgs, CancellationToken ct)
+    {
+        if (FastPreview) return null;   // ⚡ 프리뷰 = 1패스 오디오(실측 생략)
         var prober = LoudnessProber ?? (_defaultRunner ? DefaultLoudnessProbeAsync : null);
-        if (prober is null || BuildLoudnessMeasureArgs(mixArgs) is not { } measureArgs) return mixArgs;
+        if (prober is null || BuildLoudnessMeasureArgs(mixArgs) is not { } measureArgs) return null;
         try
         {
             var m = await prober(ffmpeg, measureArgs, ct).ConfigureAwait(false);
-            return m is null || ct.IsCancellationRequested ? mixArgs : ApplyMeasuredLoudness(mixArgs, m);
+            return ct.IsCancellationRequested ? null : m;
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return mixArgs; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return null; }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception)
         {
             Program.Log("Stitch.LoudnessProbe", ex);
-            return mixArgs;
+            return null;
         }
+    }
+
+    /// <summary>
+    /// 🎚 45차 — 효과음 포함 마스터 믹스의 2패스. 1차 측정이 <c>loudnorm</c> 선형 조건을 못 지키고(<see cref="LinearLoudnessHolds"/> false)
+    /// 그 원인이 트루 피크 초과(<see cref="SfxLinearTrimDb"/> &gt; 0 — 전환 효과음 피크)면 효과음 트랙만 낮춰 다시 측정한다. 효과음은 피크뿐 아니라
+    /// 통합 라우드니스도 끌어올리므로(실측: 10.3 dB 낮추자 I −31.7 → −35.2 · 게인이 그만큼 커져 TP+게인 +3.3 dBTP 잔존) 새 측정의 초과분을 누적해
+    /// 최대 <see cref="SfxLinearMaxRounds"/>회 · 총 <see cref="SfxLinearMaxTrimDb"/> dB 까지 반복하고, 선형이 된 첫 믹스를 쓴다.
+    /// 끝내 선형이 안 되면(베드 자체가 원인 · LRA 초과 지속 · 측정 실패) 종전 인자 그대로(동적 폴백 · 회귀 없음).
+    /// 실측: 효과음 1곳 CF 6컷 measured_TP −8.52 / I −31.7 → TP+게인 +9.2 dBTP 로 ffmpeg 가 동적 모드 — 부분 자막 덕킹 대비 7.30 → 1.30 dB.
+    /// 적용 후(같은 원장): CF 16.0 dB · 부분 자막 9컷 12.7 dB 감쇠(각 재측정 3회)로 ffmpeg 판정 Linear · 덕킹 대비 7.67 dB.
+    /// </summary>
+    private async Task<string[]> WithMeasuredLoudnessSfxAsync(string ffmpeg, Func<double, string[]> buildMix, CancellationToken ct)
+    {
+        LastSfxLinearTrimDb = 0;
+        var mixArgs = buildMix(0);
+        var m = await MeasureLoudnessAsync(ffmpeg, mixArgs, ct).ConfigureAwait(false);
+        if (m is null) return mixArgs;
+        var cur = m;
+        double total = 0;
+        for (var round = 0; round < SfxLinearMaxRounds; round++)
+        {
+            var step = SfxLinearTrimDb(cur);
+            if (!(step > 0)) break;
+            var next = Math.Round(total + step, 1, MidpointRounding.AwayFromZero);
+            if (next > SfxLinearMaxTrimDb) break;
+            var trimmed = buildMix(next);
+            var mt = await MeasureLoudnessAsync(ffmpeg, trimmed, ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested) return mixArgs;
+            if (mt is null) break;
+            if (LinearLoudnessHolds(mt))
+            {
+                LastSfxLinearTrimDb = next;
+                return ApplyMeasuredLoudness(trimmed, mt);
+            }
+            total = next;
+            cur = mt;
+        }
+        return ApplyMeasuredLoudness(mixArgs, m);
+    }
+
+    /// <summary>🎚 45차 — 직전 효과음 포함 마스터 믹스에서 2패스 선형 유지를 위해 효과음 트랙을 낮춘 양(dB · 0 = 낮추지 않음/효과음 경로 아님).</summary>
+    public double LastSfxLinearTrimDb { get; private set; }
+
+    /// <summary>🎚 45차 — 효과음 트랙 누적 감쇠 상한(dB · 기본 게인 0.8 → 약 0.1) · 재측정 횟수 상한.</summary>
+    public const double SfxLinearMaxTrimDb = 18;
+    public const int SfxLinearMaxRounds = 3;
+
+    /// <summary>
+    /// 🎚 45차 — ffmpeg <c>loudnorm</c> 가 2패스 인자(<see cref="BuildLinearLoudnessFilter"/>)를 선형 모드로 처리하는지 — 필터 문자열에 적힌 2자리 값으로
+    /// measured_TP + (목표 I − measured_I) ≤ TP 이고 0 &lt; measured_LRA ≤ LRA(af_loudnorm 판정과 같음 · 목표 I 는 <see cref="LinearHoldTargetI"/>).
+    /// </summary>
+    public static bool LinearLoudnessHolds(LoudnessMeasurement m)
+    {
+        ArgumentNullException.ThrowIfNull(m);
+        var inv = CultureInfo.InvariantCulture;
+        var mi = double.Parse(m.InputI.ToString("0.##", inv), inv);
+        var tp = double.Parse(m.InputTp.ToString("0.##", inv), inv);
+        var lra = double.Parse(m.InputLra.ToString("0.##", inv), inv);
+        var ti = LinearHoldTargetI(m);
+        return tp + (ti - mi) <= LoudnessTargetTp + 1e-9 && lra > 0 && lra <= LoudnessTargetLra;
+    }
+
+    /// <summary>
+    /// 🎚 45차 — 선형 조건을 트루 피크가 깨는 양(목표 I 보정 한도 <see cref="LinearHoldMaxTrimDb"/> 초과분)을 효과음 감쇠량(dB · 0.1 dB 올림)으로.
+    /// 이미 선형 · TP 는 목표 I 보정으로 해결되는 근소 초과 · 상한(<see cref="SfxLinearMaxTrimDb"/>) 초과면 0.
+    /// </summary>
+    public static double SfxLinearTrimDb(LoudnessMeasurement m)
+    {
+        ArgumentNullException.ThrowIfNull(m);
+        if (LinearLoudnessHolds(m)) return 0;
+        var inv = CultureInfo.InvariantCulture;
+        var mi = double.Parse(m.InputI.ToString("0.##", inv), inv);
+        var tp = double.Parse(m.InputTp.ToString("0.##", inv), inv);
+        var over = tp + (LoudnessTargetI - mi) - LoudnessTargetTp;
+        if (!(over + LinearHoldMarginDb > LinearHoldMaxTrimDb)) return 0;
+        var trim = Math.Ceiling(Math.Round((over + LinearHoldMarginDb) * 10, 6)) / 10;
+        return trim <= SfxLinearMaxTrimDb ? trim : 0;
     }
 
     /// <summary>🌈 그라데이션 색 띠(밴딩) 제거 — 하늘·벽 같은 완만한 계조에 디더를 얹는다.</summary>
@@ -958,7 +1042,13 @@ public sealed partial class FFmpegVideoStitchService
     // ───────────── 🔊 컷 경계 전환 효과음 — 3트랙(원본/나레이션 · BGM · 효과음) 마스터 믹스 ─────────────
 
     /// <summary>전환 효과음 배치 계획 — 경계 시각(초 · 실측 컷 길이 누적) · 1회 길이 · 출처(Openverse 면 credits.md 기록).</summary>
-    public sealed record TransitionSfxPlan(string Path, double[] BoundariesSec, double ClipSec, OpenverseSfxTrack? Credit);
+    public sealed record TransitionSfxPlan(string Path, double[] BoundariesSec, double ClipSec, OpenverseSfxTrack? Credit)
+    {
+        /// <summary>🎚 45차 — 2패스 선형 유지를 위해 효과음 트랙만 낮춘 양(dB · 0 = 종전 <see cref="AudioSfxEngine.TransitionGain"/> 그대로).</summary>
+        public double TrimDb { get; init; }
+        /// <summary>효과음 믹스 선형 게인 = <see cref="AudioSfxEngine.TransitionGain"/> × 10^(−<see cref="TrimDb"/>/20).</summary>
+        public double Gain => TrimDb > 0 && double.IsFinite(TrimDb) ? AudioSfxEngine.TransitionGain * Math.Pow(10, -TrimDb / 20) : AudioSfxEngine.TransitionGain;
+    }
 
     /// <summary>
     /// 🎚 3트랙 마스터 믹스 인자 — 입력 0 = 합본 영상, (BGM 있으면) 1 = BGM 루프, 마지막 = 효과음.
@@ -1004,7 +1094,7 @@ public sealed partial class FFmpegVideoStitchService
             f.Append(",apad,atrim=0:").Append(ds).Append("[bgm];");
             tracks++;
         }
-        f.Append(AudioSfxEngine.BuildTransitionSfxChain((hasBgm ? "2" : "1") + ":a", sfx.BoundariesSec, sfx.ClipSec, d, "sfx", legacyAmix)).Append(';');
+        f.Append(AudioSfxEngine.BuildTransitionSfxChain((hasBgm ? "2" : "1") + ":a", sfx.BoundariesSec, sfx.ClipSec, d, "sfx", legacyAmix, sfx.Gain)).Append(';');
         tracks++;
         if (videoHasAudio) f.Append("[orig]");
         if (hasClip) f.Append("[clip]");
@@ -1070,7 +1160,9 @@ public sealed partial class FFmpegVideoStitchService
             var legacy = !await SupportsAmixNormalizeAsync(ffmpeg, ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested) return false;
             var bgmFull = bgm is null ? null : Path.GetFullPath(bgm.Path);
-            var mixArgs = await WithMeasuredLoudnessAsync(ffmpeg, BuildMasterMixArgs(videoPath, bgmFull, sfx, durationSec, bgm?.VolumePct ?? StitchBgm.DefaultVolumePct, hasAudio, tmp, legacy, duck, clipBed), ct).ConfigureAwait(false);
+            var volumePct = bgm?.VolumePct ?? StitchBgm.DefaultVolumePct;
+            var mixArgs = await WithMeasuredLoudnessSfxAsync(ffmpeg,
+                trimDb => BuildMasterMixArgs(videoPath, bgmFull, trimDb > 0 ? sfx with { TrimDb = trimDb } : sfx, durationSec, volumePct, hasAudio, tmp, legacy, duck, clipBed), ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested) return false;
             var ran = await _run(ffmpeg, mixArgs, ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested || !ran || !File.Exists(tmp) || new FileInfo(tmp).Length == 0)
