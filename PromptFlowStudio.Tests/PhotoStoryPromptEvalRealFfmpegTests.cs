@@ -277,6 +277,8 @@ public sealed class PhotoStoryPromptEvalRealFfmpegTests
             return (res, res.OutputPath ?? output, sw.Elapsed.TotalSeconds);
         }
 
+        var orbitMids = new List<(string Tag, string Photo, double Mid)>();   // 🏢 47차 — 오빗 컷 중간 속도(프롬프트 간 같은 사진 비교)
+
         async Task AnalyzeAsync(string tag, PhotoStoryViewModel vm, PhotoStoryResult res, string output, string bgmId)
         {
             var cards = vm.Project.Cards;
@@ -332,6 +334,8 @@ public sealed class PhotoStoryPromptEvalRealFfmpegTests
                 var mean = Avg(diff, s, e);
                 cutMeans.Add(mean);
                 var len = e - s;
+                if (string.Equals(cards[k].MotionKey, CinematicMotionPresets.Orbit.Key, StringComparison.OrdinalIgnoreCase))
+                    orbitMids.Add((tag, Path.GetFileNameWithoutExtension(cards[k].ImagePath), Avg(diff, s + len / 3, e - len / 3)));
                 var stall = 0; double jerk = 0;
                 for (var j = s; j < e && j < diff.Length; j++) { if (diff[j] < 0.25 * mean) stall++; if (j + 1 < e && j + 1 < diff.Length) jerk += Math.Abs(diff[j + 1] - diff[j]); }
                 sb.Append(k.ToString(Inv)).Append('(').Append(cards[k].MotionKey).Append(") ").Append(F(Avg(diff, s, s + 5))).Append('/').Append(F(Avg(diff, s + len / 3, e - len / 3))).Append('/').Append(F(Avg(diff, e - 5, e)))
@@ -420,6 +424,18 @@ public sealed class PhotoStoryPromptEvalRealFfmpegTests
                 L("  render " + F(sec) + " s (cold)");
                 await AnalyzeAsync(p.Tag, vm, res, output, p.BgmId);
                 if (p.Tag == "p1_cf15") cf = vm;
+            }
+
+            // 🏢 47차 — 오빗 중간 속도 대비(CF ÷ 프롬프트): 같은 사진끼리 · 오빗 컷 평균끼리(톤 분리 기준 ≥ 1.5)
+            var cfOrbits = orbitMids.Where(o => o.Tag == "p1_cf15").ToList();
+            var cfMean = cfOrbits.Select(o => o.Mid).DefaultIfEmpty(double.NaN).Average();
+            foreach (var p in specs)
+            {
+                if (p.Tag == "p1_cf15") continue;
+                var mine = orbitMids.Where(o => o.Tag == p.Tag).ToList();
+                var mineMean = mine.Select(o => o.Mid).DefaultIfEmpty(double.NaN).Average();
+                var same = string.Join(" ", cfOrbits.SelectMany(c => mine.Where(m => m.Photo == c.Photo).Select(m => c.Photo + " " + F(c.Mid) + "/" + F(m.Mid) + "=" + F(c.Mid / m.Mid))));
+                L("  [A] orbit mid CF/" + p.Tag + ": same photo " + (same.Length > 0 ? same : "n/a") + " · orbit mean " + F(cfMean) + "/" + F(mineMean) + "=" + F(cfMean / mineMean));
             }
 
             // 3 — 문구/톤만 바꾼 재렌더(p1 기준 · 같은 서비스 · 같은 컷 캐시)

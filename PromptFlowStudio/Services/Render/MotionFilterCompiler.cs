@@ -29,6 +29,11 @@ public readonly record struct StillMotionStyle(bool Dynamic, bool Handheld)
     /// <c>default</c>(꺼짐) = 종전 식과 문자열까지 동일.
     /// </summary>
     public CutEase Ease { get; init; }
+    /// <summary>
+    /// 🏢 47차 — 차분한 오빗: 비다이내믹 오빗(프리셋 식 · 3초 1회전)의 회전 반경을 <see cref="MotionFilterCompiler.CalmOrbitRadiusScale"/> 배로 줄인다(줌 · 회전 각도 · 시작점 복귀는 그대로).
+    /// 다이내믹 오빗 · 다른 모션에는 걸리지 않는다. false = 종전 식과 문자열까지 동일.
+    /// </summary>
+    public bool CalmOrbit { get; init; }
     public static StillMotionStyle Classic => default;
     public static StillMotionStyle Cinematic => new(true, true);
 }
@@ -67,6 +72,15 @@ public static class MotionFilterCompiler
     public const double StaggerStepZoom = 0.03, StaggerStepSec = 0.35;
     /// <summary>오빗 고정 줌(크롭 창이 원 궤도로 1회전).</summary>
     public const double OrbitZoom = 1.10;
+    /// <summary>
+    /// 🏢 47차 — 차분한 오빗(<see cref="StillMotionStyle.CalmOrbit"/>) 반경 배율. 46차 원장: 같은 사진(IMG_1651) 오빗 중간 속도 CF 13.98 / 🏢 9.79 = 1.43배 —
+    /// 톤 분리 기준(≥ 1.5배)에 못 미쳐 🏢 쪽 회전 반경만 줄인다(줌 1.10 · 각도 곡선 · 3초 1회전 유지 → 프레이밍 · 길이 불변).
+    /// </summary>
+    public const double CalmOrbitRadiusScale = 0.85;
+
+    /// <summary>🏢 47차 — 차분한 오빗이 실제로 걸리는 조합(비다이내믹 · 오빗 키).</summary>
+    public static bool CalmOrbitApplies(string? motionKey, StillMotionStyle style)
+        => style.CalmOrbit && !style.Dynamic && CinematicMotionPresets.FindByKey(motionKey) is { Kind: CinematicMotionKind.Orbit };
     /// <summary>패럴랙스 시작 줌 · 추가 줌(좌 → 우 슬라이드와 동시 진행).</summary>
     public const double ParallaxBaseZoom = 1.08, ParallaxExtraZoom = 0.04;
     /// <summary>휩 팬 진입 추가 줌 · 수평 블러 시그마(px).</summary>
@@ -190,8 +204,8 @@ public static class MotionFilterCompiler
         return f.ToString();
     }
 
-    // 프리셋 5종의 zoompan z/x/y 식 + 꼬리 필터(휩 팬 블러). 진행도는 프리셋 기본 길이 기준.
-    private static bool TryPresetExpr(CinematicMotionPreset preset, double fps, double fx, double fy, out string z, out string x, out string y, out string? tail)
+    // 프리셋 5종의 zoompan z/x/y 식 + 꼬리 필터(휩 팬 블러). 진행도는 프리셋 기본 길이 기준. orbitRadiusScale = 오빗 반경 배율(1 = 종전 · 🏢 47차 차분한 오빗).
+    private static bool TryPresetExpr(CinematicMotionPreset preset, double fps, double fx, double fy, out string z, out string x, out string y, out string? tail, double orbitRadiusScale = 1)
     {
         x = FocalOffsetExpr(true, fx);
         y = FocalOffsetExpr(false, fy);
@@ -214,8 +228,8 @@ public static class MotionFilterCompiler
             {
                 var a = "2*PI*(" + EaseExpr(preset.Kind, Progress(preset.DefaultDurationSec, fps, 0)) + ")";
                 z = Num(OrbitZoom);
-                x = "(iw-iw/zoom)*(" + Num(fx) + "+" + Num(Math.Min(fx, 1 - fx)) + "*cos(" + a + "))";
-                y = "(ih-ih/zoom)*(" + Num(fy) + "+" + Num(Math.Min(fy, 1 - fy)) + "*sin(" + a + "))";
+                x = "(iw-iw/zoom)*(" + Num(fx) + "+" + Num(Math.Min(fx, 1 - fx) * orbitRadiusScale) + "*cos(" + a + "))";
+                y = "(ih-ih/zoom)*(" + Num(fy) + "+" + Num(Math.Min(fy, 1 - fy) * orbitRadiusScale) + "*sin(" + a + "))";
                 break;
             }
             case CinematicMotionKind.Parallax:
@@ -519,7 +533,8 @@ public static class MotionFilterCompiler
         var dual = style.DualLayer && IsDualLayerKey(motionKey);
         if (style.Ease.Enabled && !EaseApplies(motionKey, style)) style = style with { Ease = CutEase.None };   // 🎚 대상 모션이 아니면 종전 식 그대로
         var eased = style.Ease.Enabled;
-        if (!style.Dynamic && !style.Handheld && !dual && !eased) return CompileStill(motionKey, width, height, fps, durationSec, focalX, focalY);
+        var calmOrbit = CalmOrbitApplies(motionKey, style);   // 🏢 47차
+        if (!style.Dynamic && !style.Handheld && !dual && !eased && !calmOrbit) return CompileStill(motionKey, width, height, fps, durationSec, focalX, focalY);
         if (width < 16 || height < 16 || !double.IsFinite(fps) || fps < 1 || fps > 240 || !double.IsFinite(durationSec) || durationSec <= 0) return null;
         var frames = StillFrameCount(durationSec, fps);
         var n = frames.ToString(Inv);
@@ -564,7 +579,7 @@ public static class MotionFilterCompiler
             }
             else
             {
-                if (!TryPresetExpr(preset, fps, fx, fy, out z, out x, out y, out tail)) return null;
+                if (!TryPresetExpr(preset, fps, fx, fy, out z, out x, out y, out tail, calmOrbit ? CalmOrbitRadiusScale : 1)) return null;
                 if (preset.Kind is CinematicMotionKind.Overshoot or CinematicMotionKind.Stagger or CinematicMotionKind.WhipPan)
                     z = Num(StillDriftZoom) + "*on/" + n + "+" + z;
             }

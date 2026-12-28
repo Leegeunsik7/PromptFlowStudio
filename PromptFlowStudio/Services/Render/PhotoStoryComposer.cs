@@ -112,6 +112,11 @@ public readonly record struct PhotoStoryLook(bool DynamicMotion, bool Handheld, 
     /// 시간축 노이즈가 중간 컷(ultrafast)에 들어가면 컷 크기 · 합본/디코드 비용이 커진다(실측 8컷: 컷 합계 163MB → 68MB · 전체 −15%). 기본 false = 종전.
     /// </summary>
     public bool GrainAtMaster { get; init; }
+    /// <summary>
+    /// 🏢 47차 — 차분한 오빗(<see cref="StillMotionStyle.CalmOrbit"/>): 토글 조합이 🏢 기업 신뢰형과 일치할 때(<see cref="PhotoStoryStylePresets.Detect"/>)만 켠다 —
+    /// 새 저장 필드 없이 프리셋 룩 = 오빗 반경 축소. 다른 조합(사용자 지정 · CF · 미니멀) = 종전 그래프.
+    /// </summary>
+    public bool CalmOrbit { get; init; }
     /// <summary>컷 그래프에 그레인을 넣는지 — 필름 질감 ON 이고 마스터 패스로 미루지 않았을 때.</summary>
     public bool GrainInCut => FilmTexture && !GrainAtMaster;
     /// <summary>번인 패스로 미룬 그레인 필터(미루지 않았거나 질감 OFF = null).</summary>
@@ -126,9 +131,10 @@ public readonly record struct PhotoStoryLook(bool DynamicMotion, bool Handheld, 
             Atmosphere = project.AtmosphereOverlay,
             Bloom = project.HighlightBloom,
             SubtleGrain = project.FilmGrainSubtle,
+            CalmOrbit = PhotoStoryStylePresets.Detect(project) == PhotoStoryStylePreset.CorporateTrust,   // 🏢 47차
         };
     }
-    public StillMotionStyle MotionStyle => new(DynamicMotion, Handheld) { DualLayer = DualLayer };
+    public StillMotionStyle MotionStyle => new(DynamicMotion, Handheld) { DualLayer = DualLayer, CalmOrbit = CalmOrbit };
 }
 
 /// <summary>🎛 원클릭 시네마틱 스타일 프리셋 — <see cref="Custom"/> = 어느 프리셋과도 일치하지 않는 개별 조합.</summary>
