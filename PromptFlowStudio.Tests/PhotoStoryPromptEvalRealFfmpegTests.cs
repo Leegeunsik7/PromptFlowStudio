@@ -283,9 +283,9 @@ public sealed class PhotoStoryPromptEvalRealFfmpegTests
 
         async Task<(PhotoStoryResult Res, string Output, double Sec)> RenderAsync(string tag, PhotoStoryViewModel vm, bool preview = false)
         {
-            // ♻ 46차 — 프리뷰는 프리뷰 프로파일로 예측(화면 예측은 본 렌더 프로파일 고정 → 45차 r5 '6/0 예측 · 6컷 생성' 오예측의 원인)
-            var plan = preview ? await service.PredictCutCacheAsync(PhotoStoryComposer.RestoreSnapshot(PhotoStoryComposer.Snapshot(vm.Project))!, PhotoStoryRenderProfile.Preview)
-                               : await vm.RefreshCachePlanAsync();
+            // ♻ 50차 — 프리뷰는 ViewModel 의 버튼별 예측(렌더와 같은 PhotoStoryRenderProfile.For) · 칩(본 렌더 기준) 예측은 대비로만 기록
+            var plan = preview ? await vm.PredictCachePlanAsync(preview: true) : await vm.RefreshCachePlanAsync();
+            var chip = preview ? await vm.PredictCachePlanAsync(preview: false) : null;
             Interlocked.Exchange(ref cutRuns, 0);
             Interlocked.Exchange(ref limiterSeen, 0);
             lock (loudnorms) loudnorms.Clear();
@@ -309,6 +309,15 @@ public sealed class PhotoStoryPromptEvalRealFfmpegTests
             var mhits = 0;
             lock (stitchers) foreach (var s in stitchers) { burn += s.BurnCacheHits; bgma += s.BgmAudioCacheHits; outro += s.OutroCacheHits; sfxTrim = Math.Max(sfxTrim, s.LastSfxLinearTrimDb); mhits += s.LoudnessMeasureCacheHits; }
             renders.Add((tag, sw.Elapsed.TotalSeconds, Volatile.Read(ref cutRuns), vm.Count, plan, burn, bgma, outro, added, res.Message.Replace('\n', ' '), load.CpuBusyPct, sfxTrim, Volatile.Read(ref measureCount), TimeSpan.FromTicks(Interlocked.Read(ref measureTicks)).TotalSeconds, mhits));
+            if (preview)
+            {
+                // ♻ 50차 — 프리뷰 예측 정확도: 예측 재렌더 수 = 실제 컷 렌더 수(분석 미확정 0) · 칩(본 렌더) 예측과 나란히
+                L("  [cache] " + tag + " preview predict hits/misses/unknown " + (plan is { } pp ? pp.Hits.ToString(Inv) + "/" + pp.Misses.ToString(Inv) + "/" + pp.Unknown.ToString(Inv) : "n/a")
+                  + " · master chip " + (chip is { } cp ? cp.Hits.ToString(Inv) + "/" + cp.Misses.ToString(Inv) : "n/a") + " · cut runs " + Volatile.Read(ref cutRuns).ToString(Inv) + "/" + vm.Count.ToString(Inv));
+                Assert.True(plan.HasValue, tag + ": 프리뷰 예측 없음");
+                Assert.Equal(0, plan!.Value.Unknown);
+                Assert.Equal(plan.Value.Misses, Volatile.Read(ref cutRuns));
+            }
             return (res, res.OutputPath ?? output, sw.Elapsed.TotalSeconds);
         }
 
@@ -533,6 +542,7 @@ public sealed class PhotoStoryPromptEvalRealFfmpegTests
             var r4 = await RenderAsync("r4_style_tone", v);
             v.SetCaption(0, "제어 기술이 현장을 바꿉니다");
             await RenderAsync("r5_preview_caption", v, preview: true);
+            await RenderAsync("r6_preview_same", v, preview: true);   // ♻ 50차 — 같은 구성 프리뷰 재실행(웜 프리뷰 캐시 예측)
             foreach (var (tag, res, output) in new[] { ("r0_same", r0.Res, r0.Output), ("r1_caption1", r1.Res, r1.Output), ("r2_caption_all_tone", r2.Res, r2.Output), ("r3_bgm_tone", r3.Res, r3.Output), ("r4_style_tone", r4.Res, r4.Output) })
             {
                 var spec = await FFmpegVideoStitchService.ProbeOutroJoinAsync(ff, output);

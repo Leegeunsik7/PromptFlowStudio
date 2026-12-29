@@ -290,6 +290,16 @@ public sealed record PhotoStoryRenderProfile(string Label, int LongEdge, int Sho
         return project.FastCutRender ? Fast : Master;
     }
 
+    /// <summary>
+    /// ♻ 50차 — 렌더 버튼 → 프로파일 단일 선택기(⚡ 프리뷰 = <see cref="Preview"/> · 🚀 본 렌더 = <see cref="MasterFor"/>).
+    /// 렌더와 컷 캐시 예측이 같은 선택을 쓴다 — 45차 r5 '프리뷰를 본 렌더 프로파일로 예측(6/0) · 실제 6컷 생성' 불일치의 재발 방지.
+    /// </summary>
+    public static PhotoStoryRenderProfile For(PhotoStoryProject project, bool preview)
+    {
+        ArgumentNullException.ThrowIfNull(project);
+        return preview ? Preview : MasterFor(project);
+    }
+
     /// <summary>x264 <c>-tune</c>(null = 지정 안 함 · 종전 인자와 동일).</summary>
     public string? Tune { get; init; }
 

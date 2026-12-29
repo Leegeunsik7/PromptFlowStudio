@@ -290,7 +290,8 @@
                 <span class="pst-plan">예상 @(Vm.EstimatedSeconds.ToString("0.0", CultureInfo.InvariantCulture))초 · 휩 팬 전환 @(Vm.WhipTransitionCount)곳</span>
                 @if (!Vm.IsBusy)
                 {
-                    // ♻ 다음 렌더 예측 칩 — 대기(점선 · 회색) · 계산 중(주황 · 깜박임) · 확정(실선 · 하늘색). 직전 렌더 실측 칩(아래 결과 줄)과 섞이지 않게 라벨을 분리
+                    // ♻ 본 렌더 예측 칩 — 대기(점선 · 회색) · 계산 중(주황 · 깜박임) · 확정(실선 · 하늘색). 직전 렌더 실측 칩(아래 결과 줄)과 섞이지 않게 라벨을 분리
+                    // ♻ 50차 — 칩 = 🚀 본 렌더 프로파일 기준(⚡ 프리뷰 854x480 컷 캐시는 별개 → 프리뷰 예측은 Vm.PredictCachePlanAsync(preview: true))
                     var planState = Vm.CachePlanState;
                     var planKey = planState == PhotoStoryCachePlanState.Ready ? "ready" : planState == PhotoStoryCachePlanState.Computing ? "computing" : "pending";
                     var planText = planState == PhotoStoryCachePlanState.Ready ? StripLead(Vm.CachePlanSummary, "♻ ")
@@ -299,8 +300,8 @@
                     if (planText.Length > 0)
                     {
                         <span class="pst-chip plan @planKey" data-pst-cacheplan="1" data-pst-cacheplan-state="@planKey" aria-live="polite"
-                              title="@(planKey == "ready" ? "렌더 전에 컷 캐시를 조회한 예측 — 적중 컷은 ffmpeg 렌더 없이 재사용됩니다(분석 캐시가 없는 컷은 재렌더로 셉니다)" : planKey == "computing" ? "지금 구성의 캐시 적중을 계산하고 있습니다 — 직전 구성의 수치는 숨겼습니다" : "편집이 멈추면 캐시 적중을 다시 계산합니다 — 직전 구성의 수치는 숨겼습니다")">
-                            <span class="pst-chip-k">♻ 다음 렌더 예측 · @(planKey == "ready" ? "확정" : planKey == "computing" ? "계산 중" : "대기")</span>
+                              title="@(planKey == "ready" ? "🚀 본 렌더 전에 컷 캐시를 조회한 예측 — 적중 컷은 ffmpeg 렌더 없이 재사용됩니다(분석 캐시가 없는 컷은 재렌더로 셉니다 · ⚡ 프리뷰 854×480 컷은 별도 캐시라 이 수치에 들지 않습니다)" :planKey == "computing" ? "지금 구성의 캐시 적중을 계산하고 있습니다 — 직전 구성의 수치는 숨겼습니다" : "편집이 멈추면 캐시 적중을 다시 계산합니다 — 직전 구성의 수치는 숨겼습니다")">
+                            <span class="pst-chip-k">♻ 본 렌더 예측 · @(planKey == "ready" ? "확정" : planKey == "computing" ? "계산 중" : "대기")</span>
                             <span class="pst-chip-v">@(planText)</span>
                         </span>
                     }
@@ -344,7 +345,7 @@
                 @* 30차 — → 구분자는 뒤따르는 칩과 한 묶음(pst-chip-step · 줄바꿈 없음): 좁은 폭(1040px)에서 화살표만 줄 끝/줄 머리에 홀로 남지 않는다 *@
                 <span class="pst-chip-step">
                     <span class="pst-chip-arrow" aria-hidden="true">→</span>
-                    <span class="pst-chip @(delivery.CacheNoteKo.Length > 0 ? "ok" : "off")" data-pst-chip="cache" title="직전 본 렌더가 실제로 재사용한 컷(확정 실측) — 위 '다음 렌더 예측' 과 다른 값입니다">
+                    <span class="pst-chip @(delivery.CacheNoteKo.Length > 0 ? "ok" : "off")" data-pst-chip="cache" title="직전 본 렌더가 실제로 재사용한 컷(확정 실측) — 위 '본 렌더 예측' 과 다른 값입니다">
                         <span class="pst-chip-k">♻ 캐시</span><span class="pst-chip-v">@(delivery.CacheNoteKo.Length > 0 ? StripLead(delivery.CacheNoteKo, "♻ 캐시 ") : "꺼짐")</span>
                     </span>
                 </span>

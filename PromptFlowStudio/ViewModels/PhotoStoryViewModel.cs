@@ -162,6 +162,26 @@ public sealed class PhotoStoryViewModel : IDisposable
     /// </summary>
     public Task<PhotoStoryCachePlan?> RefreshCachePlanAsync() => RefreshCachePlanAsync(PhotoStoryComposer.Snapshot(Project), TimeSpan.Zero);
 
+    /// <summary>
+    /// ♻ 50차 — 렌더 버튼별 컷 캐시 예측: ⚡ 프리뷰 = 854x480 프리뷰 프로파일 · 🚀 본 렌더 = 고속 토글을 따르는 본 렌더 프로파일(렌더와 같은 <see cref="PhotoStoryRenderProfile.For"/>).
+    /// 칩(<see cref="CachePlan"/> · <see cref="CachePlanState"/> = 본 렌더 기준)은 건드리지 않는다. 예외를 던지지 않는다(실패 · 취소 · 해제 = null).
+    /// </summary>
+    public async Task<PhotoStoryCachePlan?> PredictCachePlanAsync(bool preview, CancellationToken ct = default)
+    {
+        lock (_gate) if (_disposed) return null;
+        try
+        {
+            if (PhotoStoryComposer.RestoreSnapshot(PhotoStoryComposer.Snapshot(Project)) is not { } project) return null;   // 확정 스냅샷 기준(칩 예측과 같은 입력)
+            return await _service.PredictCutCacheAsync(project, PhotoStoryRenderProfile.For(project, preview), ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) { return null; }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Program.Log("PhotoStoryViewModel.PredictCachePlan", ex);   // 예측 실패는 렌더와 무관
+            return null;
+        }
+    }
+
     private async Task<PhotoStoryCachePlan?> RefreshCachePlanAsync(string snapshot, TimeSpan debounce)
     {
         CancellationTokenSource cts;
@@ -189,7 +209,7 @@ public sealed class PhotoStoryViewModel : IDisposable
                 SetPlanState(gen, PhotoStoryCachePlanState.None);
                 return null;   // 확정 스냅샷 기준(화면 스레드가 고치는 Project 를 동시에 읽지 않는다)
             }
-            var plan = await _service.PredictCutCacheAsync(project, PhotoStoryRenderProfile.MasterFor(project), cts.Token).ConfigureAwait(false);
+            var plan = await _service.PredictCutCacheAsync(project, PhotoStoryRenderProfile.For(project, preview: false), cts.Token).ConfigureAwait(false);   // 칩 = 🚀 본 렌더 기준
             lock (_gate)
             {
                 if (_disposed || gen != _planGeneration) return null;
@@ -510,13 +530,13 @@ public sealed class PhotoStoryViewModel : IDisposable
     /// 🚀 합성 실행 — 이미 실행 중이면 무시(null). <paramref name="outputPath"/> null = 기본 폴더에 시각 기반 파일명.
     /// 예외를 던지지 않는다(취소·실패 모두 결과로 보고).
     /// </summary>
-    public Task<PhotoStoryResult?> RenderAsync(string? outputPath = null) => RenderCoreAsync(outputPath, PhotoStoryRenderProfile.MasterFor(Project));   // ⚡ 고속 렌더 토글 = 720p 컷 → 1080p 마스터
+    public Task<PhotoStoryResult?> RenderAsync(string? outputPath = null) => RenderCoreAsync(outputPath, PhotoStoryRenderProfile.For(Project, preview: false));   // ⚡ 고속 렌더 토글 = 720p 컷 → 1080p 마스터
 
     /// <summary>
     /// ⚡ 초고속 프리뷰 — 본 렌더(1080p · 2패스 loudnorm) 전에 박자·모션·자막 흐름을 854x480 · ultrafast · 1패스 오디오로 수 초 만에 확인.
     /// 결과는 <see cref="LastPreviewPath"/>(<c>…_preview.mp4</c>). 실행 중이면 null.
     /// </summary>
-    public Task<PhotoStoryResult?> RenderPreviewAsync(string? outputPath = null) => RenderCoreAsync(outputPath, PhotoStoryRenderProfile.Preview);
+    public Task<PhotoStoryResult?> RenderPreviewAsync(string? outputPath = null) => RenderCoreAsync(outputPath, PhotoStoryRenderProfile.For(Project, preview: true));
 
     private async Task<PhotoStoryResult?> RenderCoreAsync(string? outputPath, PhotoStoryRenderProfile profile)
     {
