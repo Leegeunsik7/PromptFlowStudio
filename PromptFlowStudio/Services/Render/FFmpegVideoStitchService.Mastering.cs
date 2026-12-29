@@ -1380,6 +1380,49 @@ public sealed partial class FFmpegVideoStitchService
         return r;
     }
 
+    /// <summary>
+    /// 💬 48차 — 자막 호흡(초). 0(기본) = 종전(연속 자막이 컷 경계에서 바로 이어짐 · SRT/ASS 바이트 동일). &gt; 0 이면 '바로 다음 컷도 자막인' 자막의 끝을
+    /// 이만큼 당겨 두 자막 사이에 빈 화면(숨 쉴 틈)을 둔다(<see cref="ApplyCaptionBreath"/>). 자막 시작(컷 경계 · 비트 스냅) · 총 길이 ·
+    /// BGM 덕킹 구간(<see cref="BuildDuckWindows"/> — 컷 단위 자막 유무)은 그대로라 오디오는 바뀌지 않는다.
+    /// </summary>
+    public double CaptionBreathSec { get; set; }
+
+    /// <summary>호흡을 뺀 뒤에도 남아야 하는 최소 표시 길이(초) — 미만이 되는 자막은 줄이지 않는다(<see cref="KineticFadeOutMinSec"/> 와 같은 값 · 퇴장 페이드 유지).</summary>
+    public const double CaptionBreathMinShowSec = KineticFadeOutMinSec;
+
+    /// <summary>
+    /// 💬 48차 — 표시용 자막 타임라인. 자막 i 의 바로 다음 컷(i+1)도 자막이면 i 를 (길이 − 호흡) + 빈 컷(호흡)으로 나눈다 → SRT · ASS 에서 두 자막 사이 쉼 = 호흡.
+    /// 마지막 자막 · 다음 컷이 빈 자막 · 줄인 길이가 <see cref="CaptionBreathMinShowSec"/> 미만인 자막은 그대로. 길이 합 · 자막 시작 시각 불변.
+    /// 결과는 컷 인덱스와 어긋나므로 SRT · ASS 기록에만 쓴다(덕킹은 원본 컷 단위 배열). 호흡 ≤ 0 · 비정상 값 · 줄일 자막이 없으면 입력 그대로(같은 참조).
+    /// </summary>
+    public static IReadOnlyList<SubtitleCut> ApplyCaptionBreath(IReadOnlyList<SubtitleCut> cuts, double breathSec)
+    {
+        ArgumentNullException.ThrowIfNull(cuts);
+        if (!(breathSec > 0) || !double.IsFinite(breathSec)) return cuts;
+        List<SubtitleCut>? r = null;
+        for (var i = 0; i < cuts.Count; i++)
+        {
+            var c = cuts[i];
+            var breathe = i + 1 < cuts.Count && IsShownCaption(c) && IsShownCaption(cuts[i + 1]) && c.DurationSec - breathSec >= CaptionBreathMinShowSec;
+            if (breathe && r is null)
+            {
+                r = new List<SubtitleCut>(cuts.Count * 2);
+                for (var j = 0; j < i; j++) r.Add(cuts[j]);
+            }
+            if (r is null) continue;
+            if (breathe)
+            {
+                r.Add(c with { DurationSec = c.DurationSec - breathSec });
+                r.Add(new SubtitleCut(breathSec, null));
+            }
+            else r.Add(c);
+        }
+        return r is null ? cuts : r;
+    }
+
+    // SRT · ASS 에 실제로 찍히는 자막(문구 있음 · 길이 > 0) — BuildSrt / BuildKineticAss 와 같은 판정
+    private static bool IsShownCaption(SubtitleCut c) => !string.IsNullOrWhiteSpace(c.Script) && c.DurationSec > 0 && double.IsFinite(c.DurationSec);
+
     private static string CollapseWhitespace(string s)
     {
         var sb = new StringBuilder(s.Length);

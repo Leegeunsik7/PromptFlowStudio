@@ -815,6 +815,24 @@ public static class PhotoStoryComposer
         return Math.Max(0, sum);
     }
 
+    /// <summary>💬 48차 — 숏폼 CF 자막 호흡(초) · 24fps 6프레임. 연속 자막 사이에 두는 빈 화면.</summary>
+    public const double CfCaptionBreathSec = 0.25;
+    /// <summary>💬 48차 — 자막 호흡을 거는 숏폼 상한(본편 예상 길이 · 아웃트로 제외 · 초).</summary>
+    public const double CfCaptionBreathMaxMainSec = 20.0;
+
+    /// <summary>
+    /// 💬 48차 — 자막 호흡 규칙. 토글 조합이 🎬 다이내믹 CF형(<see cref="PhotoStoryStylePresets.Detect"/>)이고 본편 예상 길이(<see cref="EstimateSeconds"/> · 아웃트로 제외)가
+    /// <see cref="CfCaptionBreathMaxMainSec"/> 이하인 숏폼이면 <see cref="CfCaptionBreathSec"/>, 아니면 0(종전 — 연속 자막이 컷 경계에서 바로 이어짐).
+    /// 숏폼 CF 는 1.5~2.7초마다 자막이 바뀌어 숨 없이 이어지면 한 덩어리로 읽힌다(47차 원장 p1 자막 사이 쉼 5곳 전부 0.00초). 시작(컷 경계 · 비트 스냅)은 그대로.
+    /// </summary>
+    public static double CaptionBreathSecFor(PhotoStoryProject project)
+    {
+        ArgumentNullException.ThrowIfNull(project);
+        if (PhotoStoryStylePresets.Detect(project) != PhotoStoryStylePreset.DynamicCf) return 0;
+        var main = EstimateSeconds(project.Cards ?? new(), brandOutro: false);
+        return main > 0 && main <= CfCaptionBreathMaxMainSec ? CfCaptionBreathSec : 0;
+    }
+
     /// <summary>출력 해상도 — 가로 1920x1080 / 세로 1080x1920.</summary>
     public static (int Width, int Height) OutputSize(bool vertical) => vertical ? (LandscapeHeight, LandscapeWidth) : (LandscapeWidth, LandscapeHeight);
 
@@ -2193,6 +2211,7 @@ public sealed class PhotoStoryService
             stitcher.StillSequenceSource = true;          // 🖼 스틸 시퀀스 — 터보 선예도(cas 0.48) 대상 아님(기본 0.35 유지)
             stitcher.BurnPreFilter = look.DeferredGrainFilter;    // 🎞 컷에서 뺀 그레인 → 자막 번인 패스(자막 아래)
             stitcher.KineticCaptions = project.KineticCaptions;   // 💬 모션 자막(페이드인 + 슬라이드업 · 균형 줄바꿈) — OFF = 종전 고정 자막
+            stitcher.CaptionBreathSec = PhotoStoryComposer.CaptionBreathSecFor(project);   // 💬 48차 — 숏폼 CF 연속 자막 사이 쉼(SRT/ASS 만 · 덕킹 무변경)
             if (clipAudio.Count > 0) stitcher.CutSourceAudio = clipAudio;   // 🎙 소리가 있는 영상 컷만 원본 오디오 베드로(4트랙 마스터)
             stitcher.LosslessOutro = true;   // 🏁 24차 — 아웃트로는 단독 클립을 번인된 본편 뒤에 stream copy(본편 재인코딩 없음 · 불일치/실패 = 본편 유지 + 아웃트로 누락)
             if (cacheDir is not null)

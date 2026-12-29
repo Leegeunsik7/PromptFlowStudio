@@ -365,6 +365,16 @@ public sealed class PhotoStoryPromptEvalRealFfmpegTests
                 prevEnd = b;
             }
             L(csb.ToString());
+            // 💬 48차 — 자막 호흡: 이웃 자막(컷 1개 차이) 사이 쉼만 — 빈 컷을 건넌 긴 공백(p3 12.21초)은 제외
+            var breaths = new List<double>();
+            var cpsMax = 0.0;
+            for (var si = 0; si < spans.Count; si++)
+            {
+                cpsMax = Math.Max(cpsMax, spans[si].Text.Count(ch => !char.IsWhiteSpace(ch)) / Math.Max(0.01, spans[si].B - spans[si].A));
+                if (si > 0 && spans[si].A - spans[si - 1].B < 1.0) breaths.Add(spans[si].A - spans[si - 1].B);
+            }
+            L("  [C] caption breath: rule=" + F(PhotoStoryComposer.CaptionBreathSecFor(vm.Project)) + "s · adjacent gaps=" + breaths.Count.ToString(Inv) + " zero(<10ms)=" + breaths.Count(gap => gap < 0.01).ToString(Inv)
+              + " min=" + F(breaths.DefaultIfEmpty(double.NaN).Min()) + " mean=" + F(breaths.DefaultIfEmpty(double.NaN).Average()) + " · cps max=" + F(cpsMax, "0.0"));
 
             // D — 덕킹(자막 구간 vs 비자막 구간)
             var mom = Momentary(loud.Err);

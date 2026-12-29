@@ -791,6 +791,8 @@ public sealed partial class FFmpegVideoStitchService
         var subCuts = subtitles is not null || burnSubtitles ? (SubtitlePostProcessorOverride ?? SubtitlePostProcessor.Shared).Apply(BuildSubtitleCuts(cuts, burnSubtitles)) : null;
         // 💬 모션 자막 — 어절 단위 균형 2줄(외톨이 줄 방지). 번인 직전에 같은 문구로 ASS(페이드인 · 슬라이드업)를 만든다. OFF 면 종전과 동일.
         if (KineticCaptions && subCuts is not null) subCuts = BalanceCaptionCuts(subCuts);
+        // 💬 48차 — 표시용 타임라인(자막 호흡 · SRT/ASS 전용). 덕킹 구간은 아래에서 컷 단위 subCuts 그대로(오디오 무변경). 호흡 0 = 같은 참조(종전).
+        var shownSubs = subCuts is null ? null : ApplyCaptionBreath(subCuts, CaptionBreathSec);
 
         var cropped = false;
         var wantFilter = !string.IsNullOrWhiteSpace(videoFilter);
@@ -801,13 +803,13 @@ public sealed partial class FFmpegVideoStitchService
         if (SinglePassMastering && wantFilter && burnSubtitles && !r.IsVirtual && r.OutputPath is not null)
         {
             var srtPath = SubtitleGeneratorService.SrtPathFor(Path.GetFullPath(outputPath));
-            srt = (subtitles ?? new SubtitleGeneratorService()).WriteSrt(subCuts ?? BuildSubtitleCuts(cuts, burnSubtitles), srtPath);
+            srt = (subtitles ?? new SubtitleGeneratorService()).WriteSrt(shownSubs ?? BuildSubtitleCuts(cuts, burnSubtitles), srtPath);
             if (srt is null) TryDelete(srtPath);   // 🧹 이번 합본에 자막이 없으면 이전 실행의 낡은 .srt 가 새 영상과 함께 발행되지 않게
             srtWritten = true;
             if (srt is not null)
             {
                 var master = BuildMasteringVideoFilter(videoFilter, await IsTurboUpscaleAsync(r.OutputPath, videoFilter, ct).ConfigureAwait(false));
-                var ass = KineticCaptions && subCuts is not null ? WriteKineticAss(subCuts, outputPath) : null;   // 💬 실패 = null → SRT
+                var ass = KineticCaptions && shownSubs is not null ? WriteKineticAss(shownSubs, outputPath) : null;   // 💬 실패 = null → SRT
                 try { singlePass = cropped = burned = await ApplyFilterAndBurnAsync(r.OutputPath, master, ass ?? srt, ct).ConfigureAwait(false); }
                 finally { if (ass is not null) TryDelete(ass); }
                 kineticBurned = burned && ass is not null;
@@ -890,7 +892,7 @@ public sealed partial class FFmpegVideoStitchService
         if (!srtWritten && (subtitles is not null || burnSubtitles))
         {
             var srtPath = SubtitleGeneratorService.SrtPathFor(Path.GetFullPath(outputPath));
-            srt = (subtitles ?? new SubtitleGeneratorService()).WriteSrt(subCuts ?? BuildSubtitleCuts(cuts, burnSubtitles), srtPath);
+            srt = (subtitles ?? new SubtitleGeneratorService()).WriteSrt(shownSubs ?? BuildSubtitleCuts(cuts, burnSubtitles), srtPath);
             if (srt is null) TryDelete(srtPath);   // 🧹 이번 합본에 자막이 없으면 이전 실행의 낡은 .srt 가 새 영상과 함께 발행되지 않게
         }
         string? burnSkip = null;
@@ -900,7 +902,7 @@ public sealed partial class FFmpegVideoStitchService
             else if (r.IsVirtual || r.OutputPath is null) burnSkip = "ffmpeg 부재 — .srt 만 기록";
             else
             {
-                var ass = KineticCaptions && subCuts is not null ? WriteKineticAss(subCuts, outputPath) : null;   // 💬 모션 자막 ASS(실패 = null → SRT)
+                var ass = KineticCaptions && shownSubs is not null ? WriteKineticAss(shownSubs, outputPath) : null;   // 💬 모션 자막 ASS(실패 = null → SRT)
                 if (ass is not null)
                 {
                     try { burned = kineticBurned = await BurnSubtitlesAsync(r.OutputPath, ass, ct).ConfigureAwait(false); }
