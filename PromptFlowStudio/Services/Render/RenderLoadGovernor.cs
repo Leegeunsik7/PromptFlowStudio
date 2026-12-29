@@ -55,7 +55,7 @@ public static class RenderLoadGovernor
     public const double MinCpuWindowSec = 0.25, MaxCpuWindowSec = 120;
     /// <summary>구간이 짧아 새로 못 잴 때 직전 값을 믿는 시간(초).</summary>
     public const double MaxLastValueAgeSec = 120;
-    /// <summary>메모리 부족 대기 — 확인 간격 · 컷 1개가 기다리는 최대 횟수(= 15초 · 그 뒤에는 그대로 진행: 멈춤 방지).</summary>
+    /// <summary>메모리 부족 대기 — 확인 간격 · 컷 1개가 기다리는 최대 횟수(= 15초 · 그 뒤에는 그대로 진행: 멈춤 방지 · 🧯 54차 빈 물리 메모리 부족만 — 커밋 여유 부족은 <see cref="HoldContinues"/>).</summary>
     public static readonly TimeSpan MemoryHoldPoll = TimeSpan.FromMilliseconds(200);
     public const int MemoryHoldMaxPolls = 75;
 
@@ -103,6 +103,25 @@ public static class RenderLoadGovernor
     /// <summary>🧯 53차 — 새 컷 진입 판정: 빈 물리 메모리(<see cref="MemoryAllowsAnotherCut(long, long)"/>)와 커밋 여유(<see cref="CommitAllowsAnotherCut"/>) 둘 다.</summary>
     public static bool LoadAllowsAnotherCut(RenderLoadSample load, long cutFreeBytes, long cutCommitBytes)
         => MemoryAllowsAnotherCut(load.AvailablePhysicalBytes, cutFreeBytes) && CommitAllowsAnotherCut(load.AvailableCommitBytes, cutCommitBytes);
+
+    /// <summary>
+    /// 🧯 54차 — 새 컷 진입 대기를 이어 갈까(순수 계산 · <paramref name="polls"/> = 지금까지 확인 횟수 · <paramref name="commitShort"/> = 직전 확인에서 커밋 여유 부족).
+    /// 빈 물리 메모리 부족은 종전대로 <see cref="MemoryHoldMaxPolls"/>회(15초) 뒤 그대로 진행(OS 가 페이징으로 버틴다) ·
+    /// 커밋 여유 부족(예비분 근접)은 시한 없이 기다린다 — 커밋 한도를 넘기면 ffmpeg 할당 실패라, 시작 상한(<see cref="CommitCutCap"/> 하한 1)과 같은 최소 동시성을 렌더 도중에도 지킨다.
+    /// 멈춤 없음은 호출부의 0 → 1 원자적 선점이 보장한다(도는 컷이 끝나면 기다리던 컷 1개가 들어간다).
+    /// </summary>
+    public static bool HoldContinues(int polls, bool commitShort) => commitShort || polls < MemoryHoldMaxPolls;
+
+    /// <summary>
+    /// 🧯 54차 — 메모리 대기 사유 꼬리(순수 계산 · 렌더당 1회): 기다린 컷 <paramref name="held"/> 중 커밋 여유 부족 컷 <paramref name="commitHeld"/>(첫 확인 기준 · 둘 다 부족 = 커밋).
+    /// 시작 상한 사유(<c>(커밋 여유 NMB)</c> · <c>(빈 메모리 부족)</c>)와 같은 낱말 · 대기 없음 = 빈 문자열.
+    /// </summary>
+    public static string HoldReasonSuffix(int held, int commitHeld)
+        => held <= 0 ? ""
+            : commitHeld <= 0 ? "(빈 메모리 부족)"
+            : commitHeld >= held ? "(커밋 여유 부족)"
+            : "(빈 메모리 부족 " + (held - commitHeld).ToString(System.Globalization.CultureInfo.InvariantCulture)
+              + " + 커밋 여유 부족 " + commitHeld.ToString(System.Globalization.CultureInfo.InvariantCulture) + ")";
 
     /// <summary>
     /// 🧯 53차 — 컷 1개 커밋 예산: ⚡ 고속 렌더 = 실측 <see cref="FastCutCommitBytes"/> · 프리뷰 = 물리 예산 <see cref="PreviewCutFreeBytes"/>(eval53b r5 프리뷰 컷 커밋 225~226MB 로 안쪽) ·
