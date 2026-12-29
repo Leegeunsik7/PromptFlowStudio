@@ -7,12 +7,16 @@ namespace PromptFlowStudio.Services.Render;
 
 /// <summary>
 /// 🧯 렌더 직전 시스템 부하 표본 — <see cref="CpuBusyPct"/> = 렌더 시작 전 구간의 전체 CPU 사용률(0~100 · 모르면 음수) ·
-/// <see cref="AvailablePhysicalBytes"/> = 지금 비어 있는 물리 메모리(모르면 음수).
+/// <see cref="AvailablePhysicalBytes"/> = 지금 비어 있는 물리 메모리(모르면 음수) ·
+/// <see cref="AvailableCommitBytes"/> = 🧯 53차 시스템 커밋 여유(커밋 한도 − 커밋 사용량 · 모르면 음수).
 /// </summary>
-public readonly record struct RenderLoadSample(double CpuBusyPct, long AvailablePhysicalBytes)
+public readonly record struct RenderLoadSample(double CpuBusyPct, long AvailablePhysicalBytes, long AvailableCommitBytes)
 {
+    /// <summary>커밋 여유를 모르는 표본(53차 이전 형태) — 커밋 가드는 아무것도 줄이지 않는다.</summary>
+    public RenderLoadSample(double cpuBusyPct, long availablePhysicalBytes) : this(cpuBusyPct, availablePhysicalBytes, -1) { }
+
     /// <summary>부하를 모름 — 가드는 아무것도 줄이지 않는다.</summary>
-    public static readonly RenderLoadSample Unknown = new(-1, -1);
+    public static readonly RenderLoadSample Unknown = new(-1, -1, -1);
 }
 
 /// <summary>
@@ -21,6 +25,8 @@ public readonly record struct RenderLoadSample(double CpuBusyPct, long Available
 ///     우리 ffmpeg 가 올린 부하를 다시 세지 않도록 표본 구간은 '직전 편집 ~ 렌더 시작' 이고, 렌더가 끝나면 구간을 새로 연다(<see cref="ResetCpuWindow"/>).
 ///   ▸ 메모리: 비어 있는 물리 메모리 ÷ 컷당 예산(본 렌더 1GB · 프리뷰 256MB)을 동시 실행 상한으로 삼고(하한 1),
 ///     렌더 도중에도 새 컷을 띄우기 직전에 다시 확인해 부족하면 진행 중인 컷이 끝나기를 기다린다(<see cref="MemoryAllowsAnotherCut"/>).
+///   ▸ 🧯 53차 커밋 여유: 물리 메모리가 넉넉해도 시스템 커밋 한도가 먼저 찬다(eval52: 시작 6초 만에 커밋 여유 4,989 → 656MB · eval53a: p1 컷 6개 동시 4,951 → 2,641 · p2 컷 5개 동시 3,930 → 1,110MB).
+///     (커밋 여유 − <see cref="CommitReserveBytes"/>) ÷ 컷 커밋 예산(<see cref="CutCommitBytes"/>)도 상한으로 삼고(하한 1), 새 컷 진입 대기도 같은 기준으로 본다(<see cref="LoadAllowsAnotherCut"/>).
 /// 감속 폭은 경험값 — 부하 조건 ABBA 실측 전이므로 <see cref="PhotoStoryService.CutRenderLimit"/> 로 고정하면 가드를 통째로 건너뛴다(벤치 A/B).
 /// </summary>
 public static class RenderLoadGovernor
@@ -34,6 +40,17 @@ public static class RenderLoadGovernor
     /// 고속 렌더 컷 407~430MB(2.5D 컷 430) · 1080p 직접 컷 487~532MB → 430MB × 1.5 ≈ 640MB. 종전에는 고속 렌더도 1GB 로 나눠 빈 메모리 3GB 에서 3컷(지금 4컷)이었다.
     /// </summary>
     public const long FastCutFreeBytes = 640L << 20;
+    /// <summary>
+    /// 🧯 53차 — ⚡ 고속 렌더 컷 ffmpeg 1개가 시스템 커밋에서 가져가는 양. 실측(eval53a · eval53b · 외관촬영 고속 컷 42개 · 프로세스 개인 커밋 최고치):
+    /// 대부분 615~785MB · 휩 팬 컷 1개 1,125MB → 최고치를 64MB 단위로 올려 1,152MB(800MB 예산의 eval53b 는 p2 · r4 컷 3개 동시에 커밋 여유 2,301 · 2,227MB — 예비 2,048MB 직전).
+    /// 같은 컷의 작업 집합(31차 407~430MB)보다 크다 — 물리 예산(<see cref="FastCutFreeBytes"/>)으로는 커밋을 못 막는다.
+    /// </summary>
+    public const long FastCutCommitBytes = 1152L << 20;
+    /// <summary>
+    /// 🧯 53차 — 컷을 띄운 뒤에도 남겨 둘 시스템 커밋 여유. eval53a 컷 렌더 사이 다른 프로그램 몫만으로 표본 간 0.5~1GB 오르내림 +
+    /// 합본 · 측정 ffmpeg(최고 1,116MB)이 컷 꼬리와 겹칠 수 있다 → 2GB(가드 밖 감시기 중단선 800MB 위에 1.2GB).
+    /// </summary>
+    public const long CommitReserveBytes = 2L << 30;
     /// <summary>CPU 표본 구간 하한 · 상한(초) — 너무 짧으면 잡음, 너무 길면 지금 부하가 아니다.</summary>
     public const double MinCpuWindowSec = 0.25, MaxCpuWindowSec = 120;
     /// <summary>구간이 짧아 새로 못 잴 때 직전 값을 믿는 시간(초).</summary>
@@ -54,6 +71,12 @@ public static class RenderLoadGovernor
     /// ⚡ 고속 렌더(720p 연산)는 1080p 직접 렌더보다 컷 ffmpeg 가 작아, 같은 빈 메모리에서 1GB 예산으로 나누면 동시 실행을 필요 이상 깎는다.
     /// </summary>
     public static int ThrottleCutLimit(int baseLimit, RenderLoadSample load, long cutFreeBytes)
+        => ThrottleCutLimit(baseLimit, load, cutFreeBytes, cutFreeBytes);
+
+    /// <summary>
+    /// 🧯 53차 — 커밋 예산 지정형: CPU · 빈 물리 메모리에 더해 커밋 여유(<see cref="CommitCutCap"/>)로도 줄인다. 커밋 여유를 모르면(음수) 종전과 같다.
+    /// </summary>
+    public static int ThrottleCutLimit(int baseLimit, RenderLoadSample load, long cutFreeBytes, long cutCommitBytes)
     {
         if (baseLimit <= 1) return 1;
         var c = baseLimit;
@@ -61,8 +84,32 @@ public static class RenderLoadGovernor
         else if (load.CpuBusyPct >= CpuBusyThresholdPct) c = Math.Max(2, c - c / 4);
         if (load.AvailablePhysicalBytes >= 0)
             c = (int)Math.Min(c, Math.Max(1, load.AvailablePhysicalBytes / Math.Max(1, cutFreeBytes)));
+        c = Math.Min(c, CommitCutCap(load.AvailableCommitBytes, cutCommitBytes));
         return Math.Clamp(c, 1, baseLimit);
     }
+
+    /// <summary>
+    /// 🧯 53차 — 커밋 여유로 동시에 띄울 수 있는 컷 수(순수 계산): (여유 − <see cref="CommitReserveBytes"/>) ÷ 컷 커밋 예산, 하한 1(멈추지 않음).
+    /// 여유를 모르면(음수) <see cref="int.MaxValue"/>(제한 없음).
+    /// </summary>
+    public static int CommitCutCap(long availableCommitBytes, long cutCommitBytes)
+        => availableCommitBytes < 0 ? int.MaxValue
+            : (int)Math.Clamp((availableCommitBytes - CommitReserveBytes) / Math.Max(1, cutCommitBytes), 1, int.MaxValue);
+
+    /// <summary>🧯 53차 — 커밋 여유가 컷 1개를 더 받아도 예비분이 남는가(순수 계산) — 여유를 모르면(음수) 허용.</summary>
+    public static bool CommitAllowsAnotherCut(long availableCommitBytes, long cutCommitBytes)
+        => availableCommitBytes < 0 || availableCommitBytes - CommitReserveBytes >= cutCommitBytes;
+
+    /// <summary>🧯 53차 — 새 컷 진입 판정: 빈 물리 메모리(<see cref="MemoryAllowsAnotherCut(long, long)"/>)와 커밋 여유(<see cref="CommitAllowsAnotherCut"/>) 둘 다.</summary>
+    public static bool LoadAllowsAnotherCut(RenderLoadSample load, long cutFreeBytes, long cutCommitBytes)
+        => MemoryAllowsAnotherCut(load.AvailablePhysicalBytes, cutFreeBytes) && CommitAllowsAnotherCut(load.AvailableCommitBytes, cutCommitBytes);
+
+    /// <summary>
+    /// 🧯 53차 — 컷 1개 커밋 예산: ⚡ 고속 렌더 = 실측 <see cref="FastCutCommitBytes"/> · 프리뷰 = 물리 예산 <see cref="PreviewCutFreeBytes"/>(eval53b r5 프리뷰 컷 커밋 225~226MB 로 안쪽) ·
+    /// 1080p 직접 렌더 = 커밋 실측 전이라 물리 예산 <see cref="MasterCutFreeBytes"/> 와 같게.
+    /// </summary>
+    public static long CutCommitBytes(bool fastPreview, bool upscaleMaster)
+        => fastPreview ? PreviewCutFreeBytes : upscaleMaster ? FastCutCommitBytes : MasterCutFreeBytes;
 
     /// <summary>새 컷을 지금 띄워도 되는가(순수 계산) — 빈 메모리를 모르면(음수) 허용.</summary>
     public static bool MemoryAllowsAnotherCut(long availablePhysicalBytes, bool fastPreview)
@@ -132,7 +179,22 @@ public static class RenderLoadGovernor
                 if (s_lastPct >= 0 && Stopwatch.GetElapsedTime(s_lastAt, now).TotalSeconds <= MaxLastValueAgeSec) pct = s_lastPct;
             }
         }
-        return new RenderLoadSample(pct, AvailablePhysicalBytes());
+        ReadMemory(out var availPhys, out var availCommit);   // 🧯 53차 — 물리 · 커밋 여유를 한 번의 조회로
+        return new RenderLoadSample(pct, availPhys, availCommit);
+    }
+
+    /// <summary>지금 비어 있는 물리 메모리(바이트) — 조회 실패 · 조회 수단 없음 = 음수(모름).</summary>
+    public static long AvailablePhysicalBytes()
+    {
+        ReadMemory(out var availPhys, out _);
+        return availPhys;
+    }
+
+    /// <summary>🧯 53차 — 지금 시스템 커밋 여유(바이트 · 이 프로세스가 더 커밋할 수 있는 양) — 조회 실패 · 조회 수단 없음 = 음수(모름).</summary>
+    public static long AvailableCommitBytes()
+    {
+        ReadMemory(out _, out var availCommit);
+        return availCommit;
     }
 
     /// <summary>CPU 표본 구간을 지금부터 다시 연다(값은 계산하지 않음) — 렌더가 끝난 직후: 우리 ffmpeg 부하가 다음 표본에 섞이지 않게.</summary>
@@ -183,21 +245,26 @@ public static class RenderLoadGovernor
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException) { return 0; }
     }
 
-    /// <summary>지금 비어 있는 물리 메모리(바이트) — 조회 실패 = 음수(모름).</summary>
-    public static long AvailablePhysicalBytes()
+    /// <summary>
+    /// 빈 물리 메모리 · 🧯 53차 커밋 여유(<c>ullAvailPageFile</c> = 이 프로세스가 더 커밋할 수 있는 양 · 시스템 커밋 여유 이하) — 조회 실패 = 둘 다 음수(모름). 할당 없음.
+    /// </summary>
+    private static void ReadMemory(out long availPhys, out long availCommit)
     {
+        availPhys = availCommit = -1;
         try
         {
             var m = new MemoryStatusEx { Length = (uint)Marshal.SizeOf<MemoryStatusEx>() };
-            return GlobalMemoryStatusEx(ref m) ? (long)Math.Min(m.AvailPhys, long.MaxValue) : -1;
+            if (!GlobalMemoryStatusEx(ref m)) return;
+            availPhys = (long)Math.Min(m.AvailPhys, long.MaxValue);
+            availCommit = (long)Math.Min(m.AvailPageFile, long.MaxValue);
         }
-        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException) { return -1; }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException) { availPhys = availCommit = -1; }
     }
 #else
     private static bool TryReadCpuTimes(out long idle, out long kernel, out long user) { idle = kernel = user = 0; return false; }
     private static long ReadSelfCpuTime() => 0;
 
-    /// <summary>지금 비어 있는 물리 메모리(바이트) — 이 플랫폼은 조회 수단 없음 = 음수(모름 · 가드 끔).</summary>
-    public static long AvailablePhysicalBytes() => -1;
+    /// <summary>이 플랫폼은 조회 수단 없음 = 음수(모름 · 가드 끔).</summary>
+    private static void ReadMemory(out long availPhys, out long availCommit) => availPhys = availCommit = -1;
 #endif
 }

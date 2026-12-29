@@ -296,7 +296,7 @@ public sealed class PhotoStoryPromptEvalRealFfmpegTests
             return vm;
         }
 
-        var renders = new List<(string Tag, double Sec, int CutRuns, int Cards, PhotoStoryCachePlan? Plan, int Burn, int Bgma, int Outro, Dictionary<string, int> Added, string Msg, double Cpu, double SfxTrim, int Measures, double MeasureSec, int MeasureHits)>();
+        var renders = new List<(string Tag, double Sec, int CutRuns, int Cards, PhotoStoryCachePlan? Plan, int Burn, int Bgma, int Outro, Dictionary<string, int> Added, string Msg, double Cpu, double SfxTrim, int Measures, double MeasureSec, int MeasureHits, long CommitMb)>();
 
         async Task<(PhotoStoryResult Res, string Output, double Sec)> RenderAsync(string tag, PhotoStoryViewModel vm, bool preview = false)
         {
@@ -325,7 +325,8 @@ public sealed class PhotoStoryPromptEvalRealFfmpegTests
             double sfxTrim = 0;
             var mhits = 0;
             lock (stitchers) foreach (var s in stitchers) { burn += s.BurnCacheHits; bgma += s.BgmAudioCacheHits; outro += s.OutroCacheHits; sfxTrim = Math.Max(sfxTrim, s.LastSfxLinearTrimDb); mhits += s.LoudnessMeasureCacheHits; }
-            renders.Add((tag, sw.Elapsed.TotalSeconds, Volatile.Read(ref cutRuns), vm.Count, plan, burn, bgma, outro, added, res.Message.Replace('\n', ' '), load.CpuBusyPct, sfxTrim, Volatile.Read(ref measureCount), TimeSpan.FromTicks(Interlocked.Read(ref measureTicks)).TotalSeconds, mhits));
+            renders.Add((tag, sw.Elapsed.TotalSeconds, Volatile.Read(ref cutRuns), vm.Count, plan, burn, bgma, outro, added, res.Message.Replace('\n', ' '), load.CpuBusyPct, sfxTrim, Volatile.Read(ref measureCount), TimeSpan.FromTicks(Interlocked.Read(ref measureTicks)).TotalSeconds, mhits,
+                load.AvailableCommitBytes < 0 ? -1 : load.AvailableCommitBytes >> 20));
             if (preview)
             {
                 // ♻ 50차 — 프리뷰 예측 정확도: 예측 재렌더 수 = 실제 컷 렌더 수(분석 미확정 0) · 칩(본 렌더) 예측과 나란히
@@ -573,10 +574,12 @@ public sealed class PhotoStoryPromptEvalRealFfmpegTests
                 L("  " + tag + " frames=" + (spec?.Frames ?? -1).ToString(Inv) + " pts=" + (spec?.PtsUniform.ToString() ?? "n/a") + " rate=" + (spec?.FrameRate ?? "n/a")
                   + " lufs=" + F(FFmpegVideoStitchService.ParseEbur128Integrated(loud.Err) ?? double.NaN, "0.0") + " tp=" + (PhotoStoryDeliveryGate.ParseEbur128TruePeak(loud.Err)?.ToString("0.0", Inv) ?? "n/a") + " deliverable=" + res.Delivery?.IsDeliverable);
             }
-            L("== render table: tag · wall s · cut runs/cards · predicted hits/misses · burn/bgma/outro hits · added · cpu% · sfx trim dB · loudness measures n/s · measure cache hits");
+            // 🧯 53차 — 렌더 직전 커밋 여유(MB)와 메시지의 부하 가드 조각(동시 축소 · 메모리 대기)을 같은 행에
+            L("== render table: tag · wall s · cut runs/cards · predicted hits/misses · burn/bgma/outro hits · added · cpu% · sfx trim dB · loudness measures n/s · measure cache hits · start commit MB · guard");
             foreach (var r in renders)
                 L("  " + r.Tag + " · " + F(r.Sec) + " · " + r.CutRuns.ToString(Inv) + "/" + r.Cards.ToString(Inv) + " · " + (r.Plan is { } pl ? pl.Hits.ToString(Inv) + "/" + pl.Misses.ToString(Inv) : "n/a")
-                  + " · " + r.Burn.ToString(Inv) + "/" + r.Bgma.ToString(Inv) + "/" + r.Outro.ToString(Inv) + " · " + string.Join(' ', r.Added.Where(kv => kv.Value > 0).Select(kv => kv.Key + "=" + kv.Value.ToString(Inv))) + " · " + F(r.Cpu, "0") + " · " + F(r.SfxTrim, "0.0") + " · " + r.Measures.ToString(Inv) + "/" + F(r.MeasureSec) + " · " + r.MeasureHits.ToString(Inv));
+                  + " · " + r.Burn.ToString(Inv) + "/" + r.Bgma.ToString(Inv) + "/" + r.Outro.ToString(Inv) + " · " + string.Join(' ', r.Added.Where(kv => kv.Value > 0).Select(kv => kv.Key + "=" + kv.Value.ToString(Inv))) + " · " + F(r.Cpu, "0") + " · " + F(r.SfxTrim, "0.0") + " · " + r.Measures.ToString(Inv) + "/" + F(r.MeasureSec) + " · " + r.MeasureHits.ToString(Inv)
+                  + " · " + r.CommitMb.ToString(Inv) + " · " + (string.Join(" ", r.Msg.Split(" · ").Where(static s => s.StartsWith("🧯", StringComparison.Ordinal))) is { Length: > 0 } g ? g : "-"));
 
             // ♻ 52차 — r0–r6 측정 키 정합(효과음 2패스): 오디오 입력이 같은 재렌더(r0 동일 · r1/r2 문구만)는 p1 의 측정을 전부 정확 키로 재사용(측정 0 · 감쇠량 동일),
             //    BGM 교체(r3)는 정확 키 미적중(재측정 · 힌트 없음), 프리뷰(r5/r6)는 1패스(측정 · 캐시 조회 없음)

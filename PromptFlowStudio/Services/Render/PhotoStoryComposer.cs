@@ -1420,7 +1420,7 @@ public sealed class PhotoStoryService
     public int CutRenderLimit { get; init; }
 
     /// <summary>
-    /// 🧯 29차 부하 표본기(<see cref="RenderLoadGovernor"/>) — 렌더 시작 시 1회(CPU · 빈 메모리 → 컷 동시 실행 상한 조절) + 새 컷을 띄우기 직전(빈 메모리 → 대기).
+    /// 🧯 29차 부하 표본기(<see cref="RenderLoadGovernor"/>) — 렌더 시작 시 1회(CPU · 빈 메모리 · 53차 커밋 여유 → 컷 동시 실행 상한 조절) + 새 컷을 띄우기 직전(빈 메모리 · 커밋 여유 → 대기).
     /// null = 기본 실행기일 때만 <see cref="RenderLoadGovernor.Sample"/>(주입 실행기 = 가드 끔 · 종전 동작). <see cref="CutRenderLimit"/> 를 고정하면 건너뛴다.
     /// </summary>
     public Func<RenderLoadSample>? LoadSampler { get; init; }
@@ -2068,16 +2068,17 @@ public sealed class PhotoStoryService
             progress?.Report(new PhotoStoryProgress("사진 클립 렌더", 0, n));
             var baseLimit = CutRenderLimit > 0 ? CutRenderLimit : CutRenderConcurrency(profile.FastPreview);
             var cutFreeBytes = RenderLoadGovernor.CutFreeBytes(profile.FastPreview, profile.UpscaleMaster);   // 🧯 31차 — ⚡ 고속 렌더(720p 연산)는 1GB 가 아니라 실측 기반 예산
-            var limit = loadSampler is null ? baseLimit : RenderLoadGovernor.ThrottleCutLimit(baseLimit, startLoad, cutFreeBytes);
+            var cutCommitBytes = RenderLoadGovernor.CutCommitBytes(profile.FastPreview, profile.UpscaleMaster);   // 🧯 53차 — 커밋 여유도 같은 가드에서(물리 메모리가 넉넉해도 커밋 한도가 먼저 찬다)
+            var limit = loadSampler is null ? baseLimit : RenderLoadGovernor.ThrottleCutLimit(baseLimit, startLoad, cutFreeBytes, cutCommitBytes);
             var load = new[] { 0, 0 };   // 🧯 [0] = 지금 ffmpeg 를 돌리는 컷 수 · [1] = 메모리 부족으로 기다린 컷 수
-            // 🧯 새 컷을 띄우기 직전 — 빈 메모리가 컷 1개 예산보다 적으면 진행 중인 컷이 끝날 때까지 대기. 돌아올 때는 실행 수(load[0])를 이미 올린 상태.
+            // 🧯 새 컷을 띄우기 직전 — 빈 메모리 · 커밋 여유(53차 · 예비분 제외)가 컷 1개 예산보다 적으면 진행 중인 컷이 끝날 때까지 대기. 돌아올 때는 실행 수(load[0])를 이미 올린 상태.
             //    멈춤 없음: 도는 컷이 없으면 부족해도 1개는 진행(0 → 1 원자적 선점 — 기다리던 컷이 한꺼번에 풀리지 않는다) · 15초가 지나면 그대로 진행.
             async Task EnterCutAsync()
             {
                 if (loadSampler is not null)
                     for (var polls = 0; polls < RenderLoadGovernor.MemoryHoldMaxPolls; polls++)
                     {
-                        if (RenderLoadGovernor.MemoryAllowsAnotherCut(SafeLoad(loadSampler).AvailablePhysicalBytes, cutFreeBytes)) break;
+                        if (RenderLoadGovernor.LoadAllowsAnotherCut(SafeLoad(loadSampler), cutFreeBytes, cutCommitBytes)) break;
                         if (Interlocked.CompareExchange(ref load[0], 1, 0) == 0) return;
                         if (polls == 0) Interlocked.Increment(ref load[1]);
                         await Task.Delay(RenderLoadGovernor.MemoryHoldPoll, ct).ConfigureAwait(false);
@@ -2321,7 +2322,9 @@ public sealed class PhotoStoryService
             if (atmosphere is { Reused: > 0 }) tail += " · 🌫 대기 레이어 캐시 재사용";
             // 🧯 29차 — 부하 가드가 실제로 개입했을 때만(동시 실행 축소 · 메모리 대기) 남긴다
             if (limit < baseLimit) tail += " · 🧯 부하 가드 동시 " + baseLimit.ToString(inv) + "→" + limit.ToString(inv) + "컷"
-                                         + (startLoad.CpuBusyPct >= RenderLoadGovernor.CpuBusyThresholdPct ? "(CPU " + startLoad.CpuBusyPct.ToString("0", inv) + "%)" : "(빈 메모리 부족)");
+                                         + (RenderLoadGovernor.CommitCutCap(startLoad.AvailableCommitBytes, cutCommitBytes) <= limit   // 🧯 53차 — 커밋 여유가 상한을 정했으면 그쪽을 먼저 알린다
+                                             ? "(커밋 여유 " + (startLoad.AvailableCommitBytes >> 20).ToString("#,0", inv) + "MB)"
+                                             : startLoad.CpuBusyPct >= RenderLoadGovernor.CpuBusyThresholdPct ? "(CPU " + startLoad.CpuBusyPct.ToString("0", inv) + "%)" : "(빈 메모리 부족)");
             if (load[1] > 0) tail += " · 🧯 메모리 대기 " + load[1].ToString(inv) + "컷";
             // 🎨 29차 — 색감 통일 뒤에도 남는 이웃 컷 휘도 단차(보정 상한에 걸린 컷)를 확인 대상으로 알린다
             if (SceneColorHarmonizer.MaxAdjacentLumaStep(tones) is { Step: >= SceneColorHarmonizer.LumaStepNotice } jump)
