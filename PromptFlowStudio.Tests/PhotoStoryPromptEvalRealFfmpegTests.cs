@@ -102,9 +102,8 @@ public sealed class PhotoStoryPromptEvalRealFfmpegTests
     private sealed record PromptSpec(string Tag, string Prompt, int[] Photos, string[] Captions, PhotoStoryStylePreset Preset, string BgmId, bool BrandOutro, bool PresetAfterArrange, double TargetSec = 0);
 
     /// <summary>
-    /// 📐 49차 — 사진 띠 점유(0..1): 프레임 <paramref name="frame"/> 의 상단 60%(자막 밖)를 회색조 소벨 에지로 바꿔 열 480개 평균 → 5열 이동 평균 →
-    /// 하위 10% 값(흐린 배경)과 상위 10% 값 사이 30% 문턱보다 뚜렷한 첫 열 ~ 끝 열 범위 ÷ 열 수. 흐린 배경(시그마 48)은 에지가 거의 없고 띠 경계는 밝기 단차라 범위 끝이 경계에 걸린다.
-    /// 파일 · 측정 실패 = NaN.
+    /// 📐 49차 — 사진 띠 점유(0..1): 프레임 <paramref name="frame"/> 의 상단 60%(자막 밖)를 회색조 소벨 에지로 바꿔 열 480개 평균 →
+    /// <see cref="BandSpanFraction"/>(51차 — 이동 평균 없이 원 열 값). 파일 · 측정 실패 = NaN.
     /// </summary>
     internal static async Task<double> BandOccupancyAsync(string ff, string mp4, int frame, string raw)
     {
@@ -114,22 +113,36 @@ public sealed class PhotoStoryPromptEvalRealFfmpegTests
             "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", raw]);
         if (r.Code != 0 || !File.Exists(raw)) return double.NaN;
         var px = await File.ReadAllBytesAsync(raw);
-        if (px.Length < Cols) return double.NaN;
-        var sm = new double[Cols];
-        for (var x = 0; x < Cols; x++)
+        return px.Length < Cols ? double.NaN : BandSpanFraction(px.AsSpan(0, Cols));
+    }
+
+    /// <summary>
+    /// 📐 51차 — 열 에지 프로필 → 띠 폭(0..1): 하위 10% 값(흐린 배경)과 상위 10% 값 사이 30% 문턱보다 큰 첫 열 ~ 끝 열 범위 ÷ 열 수.
+    /// 흐린 배경(시그마 48)은 에지가 거의 없고, 눈송이 점은 세로 648행 평균에서 이미 0 으로 희석되므로 열 방향 평활이 필요 없다.
+    /// 띠 경계는 1~2열 폭의 밝기 단차라 <paramref name="smoothRadius"/> 열 이동 평균(49~50차 = 2)이 값을 1/5 로 깎아, 경계 안쪽이 매끈한 패널이면
+    /// (eval48 p3 IMG_1654 오른쪽 경계 22 · 34 → 11.2 &lt; 문턱) 범위 끝이 경계가 아닌 마지막 질감 열에 걸려 띠가 과소 측정됐다. 기본 0 = 원 열 값.
+    /// 값 없음 · 평평한 프로필 = NaN.
+    /// </summary>
+    internal static double BandSpanFraction(ReadOnlySpan<byte> px, int smoothRadius = 0)
+    {
+        var n = px.Length;
+        if (n < 10) return double.NaN;
+        var sm = new double[n];
+        var rad = Math.Max(0, smoothRadius);
+        for (var x = 0; x < n; x++)
         {
             double s = 0; var c = 0;
-            for (var j = Math.Max(0, x - 2); j <= Math.Min(Cols - 1, x + 2); j++) { s += px[j]; c++; }
+            for (var j = Math.Max(0, x - rad); j <= Math.Min(n - 1, x + rad); j++) { s += px[j]; c++; }
             sm[x] = s / c;
         }
         var sorted = (double[])sm.Clone();
         Array.Sort(sorted);
-        double lo = sorted[Cols / 10], hi = sorted[Cols * 9 / 10];
+        double lo = sorted[n / 10], hi = sorted[n * 9 / 10];
         if (!(hi > lo)) return double.NaN;
         var t = lo + 0.3 * (hi - lo);
         int first = -1, last = -1;
-        for (var x = 0; x < Cols; x++) if (sm[x] > t) { if (first < 0) first = x; last = x; }
-        return first < 0 ? double.NaN : (last - first + 1) / (double)Cols;
+        for (var x = 0; x < n; x++) if (sm[x] > t) { if (first < 0) first = x; last = x; }
+        return first < 0 ? double.NaN : (last - first + 1) / (double)n;
     }
 
     private static string Kind(string fileName)
@@ -173,7 +186,7 @@ public sealed class PhotoStoryPromptEvalRealFfmpegTests
         L("# 채점 기준(렌더 전 고정)");
         L("#  A 카메라/이징: 컷 내부 속도(160x56 회색 프레임 차 평균 · 자막 영역 제외 상단 70%) — 머리/꼬리/중간 · 정지 프레임(<25% 평균) · 요동(|Δ속도|/평균) · 프롬프트 간 속도 대비(CF/클로즈업 ≥1.5 = 톤 분리)");
         L("#  B 깊이 경계·잔상: 이중 레이어 컷 끝 프레임(변위 최대) 육안 — 후광 · 늘어짐 · 이중 윤곽 · 마스크 경계 떨림");
-        L("#  B 세로 사진 띠(49차): 세로 사진 컷 한가운데 프레임 · 상단 60% 열별 소벨 에지 → 흐린 배경보다 뚜렷한 열 범위 ÷ 폭(점유) · 선택 PFS_EVAL_BASELINE(이전 원장 폴더 · 읽기만) 같은 프레임 대비");
+        L("#  B 세로 사진 띠(49차): 세로 사진 컷 한가운데 프레임 · 상단 60% 열별 소벨 에지 → 흐린 배경보다 뚜렷한 열 범위 ÷ 폭(점유 · 51차 열 평활 없음 = 경계 단차까지) · 선택 PFS_EVAL_BASELINE(이전 원장 폴더 · 읽기만) 같은 프레임 대비");
         var baselineDir = Environment.GetEnvironmentVariable("PFS_EVAL_BASELINE");
         if (string.IsNullOrWhiteSpace(baselineDir) || !Directory.Exists(baselineDir)) baselineDir = null;
         var portraitBands = new List<(string Tag, double New, double Old)>();
