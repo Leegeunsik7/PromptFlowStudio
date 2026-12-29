@@ -2074,7 +2074,7 @@ public sealed class PhotoStoryService
             progress?.Report(new PhotoStoryProgress("사진 클립 렌더", 0, n));
             var baseLimit = CutRenderLimit > 0 ? CutRenderLimit : CutRenderConcurrency(profile.FastPreview);
             var cutFreeBytes = RenderLoadGovernor.CutFreeBytes(profile.FastPreview, profile.UpscaleMaster);   // 🧯 31차 — ⚡ 고속 렌더(720p 연산)는 1GB 가 아니라 실측 기반 예산
-            var cutCommitBytes = RenderLoadGovernor.CutCommitBytes(profile.FastPreview, profile.UpscaleMaster);   // 🧯 53차 — 커밋 여유도 같은 가드에서(물리 메모리가 넉넉해도 커밋 한도가 먼저 찬다)
+            var cutCommitBytes = RenderLoadGovernor.CutCommitBytes(profile.FastPreview, profile.UpscaleMaster);   // 🧯 53차 — 커밋 여유도 같은 가드에서(물리 메모리가 넉넉해도 커밋 한도가 먼저 찬다) · 55차 1080p 직접(Master) = 1,152MB 분리 · 물리는 1GB 그대로
             var limit = loadSampler is null ? baseLimit : RenderLoadGovernor.ThrottleCutLimit(baseLimit, startLoad, cutFreeBytes, cutCommitBytes);
             var load = new[] { 0, 0, 0 };   // 🧯 [0] = 지금 ffmpeg 를 돌리는 컷 수 · [1] = 메모리 부족으로 기다린 컷 수 · [2] = 54차 그중 커밋 여유 부족(첫 확인 기준)
             // 🧯 새 컷을 띄우기 직전 — 빈 메모리 · 커밋 여유(53차 · 예비분 제외)가 컷 1개 예산보다 적으면 진행 중인 컷이 끝날 때까지 대기. 돌아올 때는 실행 수(load[0])를 이미 올린 상태.

@@ -47,6 +47,12 @@ public static class RenderLoadGovernor
     /// </summary>
     public const long FastCutCommitBytes = 1152L << 20;
     /// <summary>
+    /// 🧯 55차 — 1080p 직접 렌더(⚡ 고속 렌더 OFF · 본 렌더 Master 프로파일) 컷 ffmpeg 1개 커밋 예산. 53~54차는 커밋 실측 전이라 물리 예산(<see cref="MasterCutFreeBytes"/> 1,024MB)을 그대로 썼다.
+    /// 55차 실측(외관촬영 p1/p2/p3 · 상한 1/0/0/4 · 컷 80개): 1080p 직접 컷 ffmpeg 개인 커밋 최고 1,092MB · 동시 컷 1개당 시스템 커밋 여유 하락 최대 1,141MB → 둘 다 1,024MB 초과 → 64MB 단위로 올려 1,152MB.
+    /// 고속 예산(<see cref="FastCutCommitBytes"/>)과 값은 같지만 실측 근거가 달라 따로 둔다 · 물리 예산(<see cref="MasterCutFreeBytes"/>)은 그대로.
+    /// </summary>
+    public const long MasterCutCommitBytes = 1152L << 20;
+    /// <summary>
     /// 🧯 53차 — 컷을 띄운 뒤에도 남겨 둘 시스템 커밋 여유. eval53a 컷 렌더 사이 다른 프로그램 몫만으로 표본 간 0.5~1GB 오르내림 +
     /// 합본 · 측정 ffmpeg(최고 1,116MB)이 컷 꼬리와 겹칠 수 있다 → 2GB(가드 밖 감시기 중단선 800MB 위에 1.2GB).
     /// </summary>
@@ -125,10 +131,10 @@ public static class RenderLoadGovernor
 
     /// <summary>
     /// 🧯 53차 — 컷 1개 커밋 예산: ⚡ 고속 렌더 = 실측 <see cref="FastCutCommitBytes"/> · 프리뷰 = 물리 예산 <see cref="PreviewCutFreeBytes"/>(eval53b r5 프리뷰 컷 커밋 225~226MB 로 안쪽) ·
-    /// 1080p 직접 렌더 = 커밋 실측 전이라 물리 예산 <see cref="MasterCutFreeBytes"/> 와 같게.
+    /// 🧯 55차 1080p 직접 렌더 = 실측 <see cref="MasterCutCommitBytes"/>(53~54차는 커밋 실측 전이라 물리 예산 <see cref="MasterCutFreeBytes"/> 와 같았다).
     /// </summary>
     public static long CutCommitBytes(bool fastPreview, bool upscaleMaster)
-        => fastPreview ? PreviewCutFreeBytes : upscaleMaster ? FastCutCommitBytes : MasterCutFreeBytes;
+        => fastPreview ? PreviewCutFreeBytes : upscaleMaster ? FastCutCommitBytes : MasterCutCommitBytes;
 
     /// <summary>새 컷을 지금 띄워도 되는가(순수 계산) — 빈 메모리를 모르면(음수) 허용.</summary>
     public static bool MemoryAllowsAnotherCut(long availablePhysicalBytes, bool fastPreview)

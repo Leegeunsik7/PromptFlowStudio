@@ -79,10 +79,10 @@ public sealed class PhotoStoryFiftyThirdPassTests : IDisposable
         Assert.Equal(5, RenderLoadGovernor.ThrottleCutLimit(8, new RenderLoadSample(97, 64 * GB, 64 * GB), fastFree, fastCommit));      // CPU 5/8
         Assert.Equal(3, RenderLoadGovernor.ThrottleCutLimit(8, new RenderLoadSample(-1, 3 * fastFree, 64 * GB), fastFree, fastCommit)); // 물리 3
 
-        // 프로파일별 커밋 예산: 고속 = 실측 · 프리뷰 · 1080p 직접 = 물리 예산과 같게(커밋 실측 전)
+        // 프로파일별 커밋 예산: 고속 = 실측 · 프리뷰 = 물리 예산 · 1080p 직접 = 55차 실측 분리(종전 물리 예산과 같게 → PhotoStoryFiftyFifthPassTests)
         Assert.Equal(fastCommit, RenderLoadGovernor.CutCommitBytes(fastPreview: false, upscaleMaster: true));
         Assert.Equal(RenderLoadGovernor.PreviewCutFreeBytes, RenderLoadGovernor.CutCommitBytes(true, false));
-        Assert.Equal(RenderLoadGovernor.MasterCutFreeBytes, RenderLoadGovernor.CutCommitBytes(false, false));
+        Assert.Equal(RenderLoadGovernor.MasterCutCommitBytes, RenderLoadGovernor.CutCommitBytes(false, false));
     }
 
     [Fact]
