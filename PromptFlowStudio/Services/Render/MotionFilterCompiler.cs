@@ -185,6 +185,13 @@ public static class MotionFilterCompiler
     }
 
     /// <summary>
+    /// 📐 49차 세로 사진 띠 크롭 — 캔버스 높이 × 배율로 키운 사진에서 폭은 그대로 두고 높이만 <paramref name="height"/> 로, 🎯 피사체 높이(<paramref name="focalY"/> · 원본 비율 좌표)가
+    /// 창 한가운데 오게 자른다(<c>clip</c> — 창이 사진 밖으로 나가지 않음 · 사진이 더 낮으면 그 높이 그대로). 사진 체인과 깊이 마스크 체인이 같은 조각을 쓴다.
+    /// </summary>
+    public static string CompilePortraitBandCrop(int height, double focalY)
+        => "crop=w=iw:h='min(ih," + (height & ~1).ToString(Inv) + ")':x=0:y='clip(ih*" + Num(NormalizeFocal(focalY)) + "-oh/2,0,ih-oh)'";
+
+    /// <summary>
     /// <see cref="Compile(string?, int, int, double)"/> + 🎯 피사체 중심 — 줌(오버슈트·스태거)은 그 지점을 고정점으로, 오빗은 그 지점을 중심으로(반경은 가까운 가장자리까지),
     /// 패럴랙스는 세로 위치만, 휩 팬은 그 지점에 안착한다. <c>(0.5, 0.5)</c> 는 종전 식과 동일.
     /// </summary>

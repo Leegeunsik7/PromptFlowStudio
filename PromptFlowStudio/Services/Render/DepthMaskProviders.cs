@@ -95,6 +95,14 @@ public static class DepthMaskChain
     /// 헤더를 못 읽으면(미지원 형식 · 없음) 정규화 없이 종전 체인과 문자열까지 동일.
     /// </summary>
     public static string Build(string depthMapPath, int width, int height, bool fill, double focalX, double focalY, string? sourceImagePath)
+        => Build(depthMapPath, width, height, fill, focalX, focalY, sourceImagePath, portraitScale: 1);
+
+    /// <summary>
+    /// <see cref="Build(string, int, int, bool, double, double, string?)"/> + 📐 49차 세로 사진 띠 배율(<paramref name="portraitScale"/>) — 맞춤에서 1 초과면 사진 체인
+    /// (<see cref="PhotoStoryComposer.BuildFitChain(int, int, int, bool, double, double, string?, double)"/>)과 같은 배율 · 같은 크롭 조각으로 키우고 잘라 가운데 놓는다(여백 = 검정 = 배경).
+    /// 1 · 채움 = 종전 체인과 문자열까지 동일.
+    /// </summary>
+    public static string Build(string depthMapPath, int width, int height, bool fill, double focalX, double focalY, string? sourceImagePath, double portraitScale)
     {
         ArgumentNullException.ThrowIfNull(depthMapPath);
         int w = Math.Max(16, width & ~1), h = Math.Max(16, height & ~1);
@@ -103,9 +111,12 @@ public static class DepthMaskChain
         var head = "movie=filename=" + FFmpegVideoStitchService.EscapeFilterPath(depthMapPath) + ",format=gray,";
         if (sourceImagePath is not null && AspectNormalizeSize(depthMapPath, sourceImagePath) is { } norm)
             head += "scale=" + norm.Width.ToString(Inv) + ":" + norm.Height.ToString(Inv) + ":flags=bilinear,setsar=1,";
-        return fill
-            ? head + "scale=" + ws + ":" + hs + ":force_original_aspect_ratio=increase:flags=bilinear," + MotionFilterCompiler.CompileFocalCrop(w, h, focalX, focalY) + ",setsar=1"
-            : head + "scale=" + ws + ":" + hs + ":force_original_aspect_ratio=decrease:flags=bilinear,pad=" + ws + ":" + hs + ":(ow-iw)/2:(oh-ih)/2:color=black,setsar=1";
+        if (fill)
+            return head + "scale=" + ws + ":" + hs + ":force_original_aspect_ratio=increase:flags=bilinear," + MotionFilterCompiler.CompileFocalCrop(w, h, focalX, focalY) + ",setsar=1";
+        if (PhotoStoryComposer.IsPortraitBand(portraitScale))
+            return head + "scale=" + ws + ":" + PhotoStoryComposer.PortraitBandHeight(h, portraitScale).ToString(Inv) + ":force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bilinear,"
+                 + MotionFilterCompiler.CompilePortraitBandCrop(h, focalY) + ",pad=" + ws + ":" + hs + ":(ow-iw)/2:(oh-ih)/2:color=black,setsar=1";
+        return head + "scale=" + ws + ":" + hs + ":force_original_aspect_ratio=decrease:flags=bilinear,pad=" + ws + ":" + hs + ":(ow-iw)/2:(oh-ih)/2:color=black,setsar=1";
     }
 
     /// <summary>비율 불일치 허용 오차(상대) — 이하이면 같은 비율(정규화 없음).</summary>

@@ -176,6 +176,14 @@ public static class ImageFocalPointAnalyzer
     /// 원본 비율을 모르거나(0) 피사체가 불분명하면 정중앙.
     /// </summary>
     public static (double X, double Y) MapToCanvas(SubjectFocalPoint focal, int canvasWidth, int canvasHeight, bool fill)
+        => MapToCanvas(focal, canvasWidth, canvasHeight, fill, portraitScale: 1);
+
+    /// <summary>
+    /// <see cref="MapToCanvas(SubjectFocalPoint, int, int, bool)"/> + 📐 49차 세로 사진 띠 배율(<paramref name="portraitScale"/> — 맞춤 · 사진이 캔버스보다 좁을 때만).
+    /// 띠 폭 = 배율 ÷ ratio(배율은 ratio 이하로 묶임 — 체인의 <c>force_original_aspect_ratio=decrease</c> 와 같은 상한) · 세로 = 배율배로 키운 사진을
+    /// <see cref="CoverCropFraction"/> 로 자른 창 안 좌표(<see cref="MotionFilterCompiler.CompilePortraitBandCrop"/> 와 1:1). 1 = 종전과 동일.
+    /// </summary>
+    public static (double X, double Y) MapToCanvas(SubjectFocalPoint focal, int canvasWidth, int canvasHeight, bool fill, double portraitScale)
     {
         if (canvasWidth <= 0 || canvasHeight <= 0 || !(focal.Aspect > 0) || !double.IsFinite(focal.X) || !double.IsFinite(focal.Y)) return (0.5, 0.5);
         var canvasAspect = canvasWidth / (double)canvasHeight;
@@ -187,6 +195,13 @@ public static class ImageFocalPointAnalyzer
             // 넘치는 축만 잘린다 — 창 안 좌표 = 피사체 위치(스케일 단위) − 창 시작
             if (wide) x = x * ratio - CoverCropFraction(x, ratio) * (ratio - 1);
             else y = y * ratio - CoverCropFraction(y, ratio) * (ratio - 1);
+        }
+        else if (!wide && double.IsFinite(portraitScale) && portraitScale > 1.0001)
+        {
+            // 📐 49차 세로 띠 — 가로는 배율만큼 넓은 띠 안, 세로는 키운 사진에서 피사체 높이 기준으로 자른 창 안
+            var s = Math.Min(portraitScale, ratio);
+            x = 0.5 + (x - 0.5) * s / ratio;
+            y = y * s - CoverCropFraction(y, s) * (s - 1);
         }
         else
         {

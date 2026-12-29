@@ -101,6 +101,37 @@ public sealed class PhotoStoryPromptEvalRealFfmpegTests
 
     private sealed record PromptSpec(string Tag, string Prompt, int[] Photos, string[] Captions, PhotoStoryStylePreset Preset, string BgmId, bool BrandOutro, bool PresetAfterArrange, double TargetSec = 0);
 
+    /// <summary>
+    /// 📐 49차 — 사진 띠 점유(0..1): 프레임 <paramref name="frame"/> 의 상단 60%(자막 밖)를 회색조 소벨 에지로 바꿔 열 480개 평균 → 5열 이동 평균 →
+    /// 하위 10% 값(흐린 배경)과 상위 10% 값 사이 30% 문턱보다 뚜렷한 첫 열 ~ 끝 열 범위 ÷ 열 수. 흐린 배경(시그마 48)은 에지가 거의 없고 띠 경계는 밝기 단차라 범위 끝이 경계에 걸린다.
+    /// 파일 · 측정 실패 = NaN.
+    /// </summary>
+    internal static async Task<double> BandOccupancyAsync(string ff, string mp4, int frame, string raw)
+    {
+        const int Cols = 480;
+        if (!File.Exists(mp4)) return double.NaN;
+        var r = await RunAsync(ff, ["-hide_banner", "-loglevel", "error", "-y", "-i", mp4, "-vf", "select='eq(n\\," + frame.ToString(Inv) + ")',crop=iw:ih*6/10:0:0,format=gray,sobel,scale=" + Cols.ToString(Inv) + ":1:flags=area",
+            "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", raw]);
+        if (r.Code != 0 || !File.Exists(raw)) return double.NaN;
+        var px = await File.ReadAllBytesAsync(raw);
+        if (px.Length < Cols) return double.NaN;
+        var sm = new double[Cols];
+        for (var x = 0; x < Cols; x++)
+        {
+            double s = 0; var c = 0;
+            for (var j = Math.Max(0, x - 2); j <= Math.Min(Cols - 1, x + 2); j++) { s += px[j]; c++; }
+            sm[x] = s / c;
+        }
+        var sorted = (double[])sm.Clone();
+        Array.Sort(sorted);
+        double lo = sorted[Cols / 10], hi = sorted[Cols * 9 / 10];
+        if (!(hi > lo)) return double.NaN;
+        var t = lo + 0.3 * (hi - lo);
+        int first = -1, last = -1;
+        for (var x = 0; x < Cols; x++) if (sm[x] > t) { if (first < 0) first = x; last = x; }
+        return first < 0 ? double.NaN : (last - first + 1) / (double)Cols;
+    }
+
     private static string Kind(string fileName)
         => fileName.StartsWith(PhotoStoryCutCache.BurnPrefix, StringComparison.Ordinal) ? "burn"
          : fileName.StartsWith(PhotoStoryCutCache.BgmAudioPrefix, StringComparison.Ordinal) ? "bgma"
@@ -142,6 +173,10 @@ public sealed class PhotoStoryPromptEvalRealFfmpegTests
         L("# 채점 기준(렌더 전 고정)");
         L("#  A 카메라/이징: 컷 내부 속도(160x56 회색 프레임 차 평균 · 자막 영역 제외 상단 70%) — 머리/꼬리/중간 · 정지 프레임(<25% 평균) · 요동(|Δ속도|/평균) · 프롬프트 간 속도 대비(CF/클로즈업 ≥1.5 = 톤 분리)");
         L("#  B 깊이 경계·잔상: 이중 레이어 컷 끝 프레임(변위 최대) 육안 — 후광 · 늘어짐 · 이중 윤곽 · 마스크 경계 떨림");
+        L("#  B 세로 사진 띠(49차): 세로 사진 컷 한가운데 프레임 · 상단 60% 열별 소벨 에지 → 흐린 배경보다 뚜렷한 열 범위 ÷ 폭(점유) · 선택 PFS_EVAL_BASELINE(이전 원장 폴더 · 읽기만) 같은 프레임 대비");
+        var baselineDir = Environment.GetEnvironmentVariable("PFS_EVAL_BASELINE");
+        if (string.IsNullOrWhiteSpace(baselineDir) || !Directory.Exists(baselineDir)) baselineDir = null;
+        var portraitBands = new List<(string Tag, double New, double Old)>();
         L("#  C 자막-비트 호흡: 컷 경계 실측(프레임 차 최대) vs 비트 오차 · 자막 시작 = 경계 일치 · CPS(공백 제외 글자/초) · 자막 사이 쉼(초)");
         L("#  D 덕킹/선형: loudnorm linear=true · −14 LUFS(±0.5) · TP ≤ −1.0 · 자막 구간 vs 비자막 구간 BGM 차(부분 자막 ≥ 6 dB)");
 
@@ -406,6 +441,30 @@ public sealed class PhotoStoryPromptEvalRealFfmpegTests
                 var sel = string.Join("+", picks.Select(p => "eq(n\\," + p.ToString(Inv) + ")"));
                 await RunAsync(ff, ["-hide_banner", "-loglevel", "error", "-y", "-i", output, "-vf", "select='" + sel + "'", "-fps_mode", "vfr", Path.Combine(outDir, tag + "_depth_%02d.png")]);
             }
+
+            // 📐 49차 — 세로 사진 컷 띠 점유(컷 한가운데 프레임) · 규칙 배율 · 이전 원장 같은 프레임(선택)
+            var psb = new StringBuilder("  [B] portrait band(cut · photo · rule scale · occupancy" + (baselineDir is null ? "" : " · baseline · ratio") + "): ");
+            var mids = new List<int>();
+            for (var k = 0; k < n; k++)
+            {
+                if (cards[k].IsVideo || !DepthMapInspector.TryReadSize(cards[k].ImagePath, out var iw, out var ih) || iw >= ih) continue;
+                var mid = ((int)Math.Round((k == 0 ? 0 : detected[k - 1]) * Fps) + (int)Math.Round((k == n - 1 ? planned[k] : detected[k]) * Fps)) / 2;
+                mids.Add(mid);
+                var scale = PhotoStoryComposer.PortraitFitScaleFor(vm.Project, new SubjectFocalPoint(0.5, 0.5, iw / (double)ih, 1), 1920, 1080);
+                var occ = await BandOccupancyAsync(ff, output, mid, Path.Combine(outDir, tag + "_band_" + k.ToString(Inv) + ".raw"));
+                var old = baselineDir is null ? double.NaN : await BandOccupancyAsync(ff, Path.Combine(baselineDir, tag + ".mp4"), mid, Path.Combine(outDir, tag + "_band_base_" + k.ToString(Inv) + ".raw"));
+                portraitBands.Add((tag, occ, old));
+                psb.Append(k.ToString(Inv)).Append('(').Append(Path.GetFileNameWithoutExtension(cards[k].ImagePath)).Append(' ').Append(cards[k].MotionKey).Append(" f").Append(mid.ToString(Inv)).Append(") x")
+                   .Append(F(scale)).Append(' ').Append(F(occ, "0.000"));
+                if (baselineDir is not null) psb.Append(" / ").Append(F(old, "0.000")).Append(" = ").Append(F(occ / old));
+                psb.Append(" · ");
+            }
+            L(psb.ToString());
+            if (mids.Count > 0)
+            {
+                var sel = string.Join("+", mids.Select(p => "eq(n\\," + p.ToString(Inv) + ")"));
+                await RunAsync(ff, ["-hide_banner", "-loglevel", "error", "-y", "-i", output, "-vf", "select='" + sel + "'", "-fps_mode", "vfr", Path.Combine(outDir, tag + "_portrait_%02d.png")]);
+            }
         }
 
         var specs = new[]
@@ -446,6 +505,16 @@ public sealed class PhotoStoryPromptEvalRealFfmpegTests
                 var mineMean = mine.Select(o => o.Mid).DefaultIfEmpty(double.NaN).Average();
                 var same = string.Join(" ", cfOrbits.SelectMany(c => mine.Where(m => m.Photo == c.Photo).Select(m => c.Photo + " " + F(c.Mid) + "/" + F(m.Mid) + "=" + F(c.Mid / m.Mid))));
                 L("  [A] orbit mid CF/" + p.Tag + ": same photo " + (same.Length > 0 ? same : "n/a") + " · orbit mean " + F(cfMean) + "/" + F(mineMean) + "=" + F(cfMean / mineMean));
+            }
+
+            // 📐 49차 — 세로 사진 띠 점유 요약(프롬프트별 평균 · 이전 원장 대비)
+            foreach (var p in specs)
+            {
+                var mine = portraitBands.Where(b => b.Tag == p.Tag).ToList();
+                if (mine.Count == 0) continue;
+                var nw = mine.Select(b => b.New).Where(double.IsFinite).DefaultIfEmpty(double.NaN).Average();
+                var od = mine.Select(b => b.Old).Where(double.IsFinite).DefaultIfEmpty(double.NaN).Average();
+                L("  [B] portrait band mean " + p.Tag + ": cuts=" + mine.Count.ToString(Inv) + " occupancy " + F(nw, "0.000") + (baselineDir is null ? "" : " · baseline " + F(od, "0.000") + " · ratio " + F(nw / od)));
             }
 
             // 3 — 문구/톤만 바꾼 재렌더(p1 기준 · 같은 서비스 · 같은 컷 캐시)

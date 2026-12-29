@@ -850,6 +850,14 @@ public static class PhotoStoryComposer
     /// <paramref name="inputPrefix"/> = 입력 직후 선처리 필터(동영상 컷의 <c>fps=24,setpts=…</c>).
     /// </summary>
     public static string BuildFitChain(int width, int height, int supersample, bool fill, double focalX, double focalY, string? inputPrefix)
+        => BuildFitChain(width, height, supersample, fill, focalX, focalY, inputPrefix, portraitScale: 1);
+
+    /// <summary>
+    /// <see cref="BuildFitChain(int, int, int, bool, double, double, string?)"/> + 📐 49차 세로 사진 띠 배율(<paramref name="portraitScale"/> — <see cref="PortraitFitScaleFor"/>).
+    /// 맞춤(<paramref name="fill"/> = false)에서 1 초과면 사진을 캔버스 높이 × 배율로 키운 뒤 높이를 캔버스에 맞춰 🎯 피사체 높이(<paramref name="focalY"/>) 기준으로 위아래를 잘라
+    /// (<see cref="MotionFilterCompiler.CompilePortraitBandCrop"/>) 흐린 배경 위 가운데에 놓는다 — 띠 폭 = 배율배. 흐린 배경 · 채움 · 배율 1 = 종전 체인과 문자열까지 동일.
+    /// </summary>
+    public static string BuildFitChain(int width, int height, int supersample, bool fill, double focalX, double focalY, string? inputPrefix, double portraitScale)
     {
         var ss = Math.Clamp(supersample, 1, 4);
         int cwi = (width & ~1) * ss, chi = (height & ~1) * ss;
@@ -861,11 +869,40 @@ public static class PhotoStoryComposer
             return head + "scale=" + cw + ":" + ch + ":force_original_aspect_ratio=increase:flags=lanczos:out_range=tv,"
                  + MotionFilterCompiler.CompileFocalCrop(cwi, chi, focalX, focalY) + ",setsar=1";
         var sigma = Math.Max(2, BackdropBlurSigma * ss / SupersampleFactor);   // 블러 반경은 캔버스 크기에 비례
+        var fg = IsPortraitBand(portraitScale)
+            ? "[psf]scale=" + cw + ":" + PortraitBandHeight(chi, portraitScale).ToString(Inv) + ":force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos:out_range=tv,"
+              + MotionFilterCompiler.CompilePortraitBandCrop(chi, focalY) + "[psfg];"
+            : "[psf]scale=" + cw + ":" + ch + ":force_original_aspect_ratio=decrease:flags=lanczos:out_range=tv[psfg];";
         return head + "split=2[psb][psf];[psb]scale=" + cw + ":" + ch + ":force_original_aspect_ratio=increase:flags=bilinear:out_range=tv,crop=" + cw + ":" + ch
              + ",gblur=sigma=" + sigma.ToString(Inv) + ",eq=brightness=" + BackdropBrightness.ToString("0.###", Inv) + "[psbg];"
-             + "[psf]scale=" + cw + ":" + ch + ":force_original_aspect_ratio=decrease:flags=lanczos:out_range=tv[psfg];"
+             + fg
              + "[psbg][psfg]overlay=(W-w)/2:(H-h)/2,setsar=1";
     }
+
+    /// <summary>
+    /// 📐 49차 — 세로 사진 띠 배율. 3:4 세로 사진을 가로 16:9 캔버스에 맞추면 사진 띠가 화면 폭의 42%뿐이고 나머지 58%가 흐린 배경이었다(45차 평가 p1 · p2).
+    /// 띠를 1.25배로 키우고 높이는 캔버스에 맞춰 잘라 원본 높이의 80%(위아래 합 20% · 🎯 피사체 높이 기준)를 남긴다 → 3:4 띠 42% → 53%.
+    /// </summary>
+    public const double PortraitFitScale = 1.25;
+
+    /// <summary>
+    /// 📐 49차 — 컷 1개의 세로 사진 띠 배율. 🖼 화면 채움이 꺼져 있고 · 🖼 미니멀 원본형(원본 그대로 보여 주는 룩)이 아니고 · 캔버스가 가로이고 ·
+    /// 사진 비율(<see cref="SubjectFocalPoint.Aspect"/> — 피사체 분석이 읽은 회전 반영 가로/세로)이 세로(1 미만)이면 <see cref="PortraitFitScale"/>, 아니면 1(종전 맞춤).
+    /// 비율을 모르면(분석 끔 · 실패) 1 — 가로 사진 · 동영상 컷 · 세로 출력 인자는 바뀌지 않는다(그 컷들의 캐시 키 유지).
+    /// </summary>
+    public static double PortraitFitScaleFor(PhotoStoryProject project, SubjectFocalPoint focal, int width, int height)
+    {
+        ArgumentNullException.ThrowIfNull(project);
+        if (project.FillFrame || width <= height || !(focal.Aspect > 0) || focal.Aspect >= 1) return 1;
+        return PhotoStoryStylePresets.Detect(project) == PhotoStoryStylePreset.MinimalOriginal ? 1 : PortraitFitScale;
+    }
+
+    /// <summary>📐 49차 — 배율이 1 을 넘는지(부동소수 오차 · NaN 은 종전 맞춤).</summary>
+    public static bool IsPortraitBand(double portraitScale) => double.IsFinite(portraitScale) && portraitScale > 1.0001;
+
+    /// <summary>📐 49차 — 세로 사진 띠를 키울 높이(px · 짝수) = 캔버스 높이 × 배율. 사진 체인과 깊이 마스크 체인이 같은 식을 쓴다(마스크가 피사체에서 어긋나지 않게).</summary>
+    public static int PortraitBandHeight(int canvasHeight, double portraitScale)
+        => (int)Math.Round(canvasHeight * portraitScale, MidpointRounding.AwayFromZero) & ~1;
 
     /// <summary>클립 마감 체인 — [색보정(S-커브 · 비네팅)] → 밴딩 제거 → 적응형 선명화.</summary>
     public static string BuildFinishChain(bool cinematicGrade)
@@ -1017,26 +1054,37 @@ public static class PhotoStoryComposer
     /// </summary>
     public static string[]? BuildStillClipArgs(string imagePath, string? motionKey, double durationSec, int width, int height, bool cinematicGrade, string outputPath,
                                                PhotoStoryRenderProfile profile, bool fill, SubjectFocalPoint focal, string? toneFilter, PhotoStoryLook look, string? depthMapPath, CutEase ease)
+        => BuildStillClipArgs(imagePath, motionKey, durationSec, width, height, cinematicGrade, outputPath, profile, fill, focal, toneFilter, look, depthMapPath, ease, portraitScale: 1);
+
+    /// <summary>
+    /// <see cref="BuildStillClipArgs(string, string?, double, int, int, bool, string, PhotoStoryRenderProfile, bool, SubjectFocalPoint, string?, PhotoStoryLook, string?, CutEase)"/> +
+    /// 📐 49차 세로 사진 띠 배율(<paramref name="portraitScale"/> — <see cref="PortraitFitScaleFor"/>). 사진 체인 · 깊이 마스크 체인 · 모션 고정점(피사체 캔버스 좌표)이 같은 기하를 쓴다.
+    /// 1 = 종전 인자와 동일.
+    /// </summary>
+    public static string[]? BuildStillClipArgs(string imagePath, string? motionKey, double durationSec, int width, int height, bool cinematicGrade, string outputPath,
+                                               PhotoStoryRenderProfile profile, bool fill, SubjectFocalPoint focal, string? toneFilter, PhotoStoryLook look, string? depthMapPath, CutEase ease,
+                                               double portraitScale)
     {
         ArgumentNullException.ThrowIfNull(imagePath);
         ArgumentNullException.ThrowIfNull(outputPath);
         ArgumentNullException.ThrowIfNull(profile);
         var d = ClampDuration(durationSec);
         int w = width & ~1, h = height & ~1;
+        var band = !fill && IsPortraitBand(portraitScale) ? portraitScale : 1;
         var tracked = focal.Confidence > 0 && focal.Aspect > 0;
-        var (cx, cy) = tracked ? ImageFocalPointAnalyzer.MapToCanvas(focal, w, h, fill) : (0.5, 0.5);
+        var (cx, cy) = tracked ? ImageFocalPointAnalyzer.MapToCanvas(focal, w, h, fill, band) : (0.5, 0.5);
         var key = NormalizeMotionKey(motionKey);
         var style = ease.Enabled ? look.MotionStyle with { Ease = ease } : look.MotionStyle;
         if (!string.IsNullOrWhiteSpace(depthMapPath) && look.DualLayer && MotionFilterCompiler.IsDualLayerKey(key))
             style = style with
             {
-                DepthMaskChain = DepthMaskChain.Build(depthMapPath, w, h, fill, tracked ? focal.X : 0.5, tracked ? focal.Y : 0.5, imagePath),   // 📐 비율 불일치 = 원본 비율로 정규화
+                DepthMaskChain = DepthMaskChain.Build(depthMapPath, w, h, fill, tracked ? focal.X : 0.5, tracked ? focal.Y : 0.5, imagePath, band),   // 📐 비율 불일치 = 원본 비율로 정규화 · 49차 세로 띠 = 사진과 같은 배율 · 크롭
                 DepthLayers = DepthSidecarStore.SourceOf(depthMapPath) == DepthMapSource.Model ? 3 : 0,   // 🧠 35차 — 모델 칸 깊이 맵만 전경 · 중경 · 배경 3레이어
             };
         var motion = MotionFilterCompiler.CompileStill(key, w, h, MotionFilterCompiler.StandardFps, d, cx, cy, style);
         if (motion is null) return null;
         var frames = MotionFilterCompiler.StillFrameCount(d, MotionFilterCompiler.StandardFps).ToString(Inv);
-        var fit = BuildFitChain(w, h, profile.Supersample, fill, tracked ? focal.X : 0.5, tracked ? focal.Y : 0.5, null);
+        var fit = BuildFitChain(w, h, profile.Supersample, fill, tracked ? focal.X : 0.5, tracked ? focal.Y : 0.5, null, band);
         var graph = fit + "," + motion + ToneSegment(toneFilter) + FinishSegment(cinematicGrade, profile) + OverlaySegment(look, cinematicGrade, d, w, h, profile)
                   + BuildUpscaleTail(profile, w, h, look, stillPhoto: true) + ",format=" + MotionFilterCompiler.StandardPixFmt + "[psv]";
         return ClipArgs(imagePath, graph, frames, profile, outputPath);
@@ -1759,7 +1807,8 @@ public sealed class PhotoStoryService
         var motionKey = PhotoStoryComposer.InCutMotionKey(cards, i);
         var depthMap = look.DualLayer && MotionFilterCompiler.IsDualLayerKey(motionKey) ? await depthAsync(media).ConfigureAwait(false) : null;
         var ease = PhotoStoryComposer.CutEaseFor(cards, i, project.BoundaryEasing);   // 🎚 31차 — 경계 속도를 잇는 가감속(예측과 같은 계산)
-        var args = PhotoStoryComposer.BuildStillClipArgs(media, motionKey, cards[i].DurationSec, w, h, project.CinematicGrade, clipPath, cutProfile, project.FillFrame, focal, toneFilter, look, depthMap, ease);
+        var portrait = PhotoStoryComposer.PortraitFitScaleFor(project, focal, w, h);   // 📐 49차 — 세로 사진 띠 배율(가로 사진 · 비율 불명 = 1 → 종전 인자 · 캐시 키 유지)
+        var args = PhotoStoryComposer.BuildStillClipArgs(media, motionKey, cards[i].DurationSec, w, h, project.CinematicGrade, clipPath, cutProfile, project.FillFrame, focal, toneFilter, look, depthMap, ease, portrait);
         var normalized = depthMap is not null && args is not null && DepthMaskChain.AspectNormalizeSize(depthMap, media) is not null;   // 📐 체인 조립과 같은 판정(진단용)
         return new CutPlan(args, depthMap, tracked, normalized);
     }
