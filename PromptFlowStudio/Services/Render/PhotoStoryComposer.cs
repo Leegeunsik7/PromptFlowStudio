@@ -834,11 +834,13 @@ public static class PhotoStoryComposer
     /// 💬 48차 — 자막 호흡 규칙. 토글 조합이 🎬 다이내믹 CF형(<see cref="PhotoStoryStylePresets.Detect"/>)이고 본편 예상 길이(<see cref="EstimateSeconds"/> · 아웃트로 제외)가
     /// <see cref="CfCaptionBreathMaxMainSec"/> 이하인 숏폼이면 <see cref="CfCaptionBreathSec"/>, 아니면 0(종전 — 연속 자막이 컷 경계에서 바로 이어짐).
     /// 숏폼 CF 는 1.5~2.7초마다 자막이 바뀌어 숨 없이 이어지면 한 덩어리로 읽힌다(47차 원장 p1 자막 사이 쉼 5곳 전부 0.00초). 시작(컷 경계 · 비트 스냅)은 그대로.
+    /// 💬 57차 — 🎯 목표 길이(<see cref="PhotoStoryProject.TargetSeconds"/> &gt; 0 · 요청한 숏폼)가 있으면 토글 조합과 무관하게 같은 규칙. eval55 r4(p1 15초 CF → 🏢 기업 신뢰형 전환)는
+    /// 컷 1.67~2.71초 · 자막 6개 그대로인데 토글만 바뀌어 쉼이 0.25 → 0.00초로 사라졌다. 목표 길이 미지정(p2 🏢 · p3 26초)은 종전 그대로 · SRT/ASS 만 바뀌고 덕킹 · 라우드니스는 불변.
     /// </summary>
     public static double CaptionBreathSecFor(PhotoStoryProject project)
     {
         ArgumentNullException.ThrowIfNull(project);
-        if (PhotoStoryStylePresets.Detect(project) != PhotoStoryStylePreset.DynamicCf) return 0;
+        if (!(project.TargetSeconds > 0) && PhotoStoryStylePresets.Detect(project) != PhotoStoryStylePreset.DynamicCf) return 0;
         var main = EstimateSeconds(project.Cards ?? new(), brandOutro: false);
         return main > 0 && main <= CfCaptionBreathMaxMainSec ? CfCaptionBreathSec : 0;
     }

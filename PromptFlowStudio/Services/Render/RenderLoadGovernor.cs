@@ -53,8 +53,10 @@ public static class RenderLoadGovernor
     /// </summary>
     public const long MasterCutCommitBytes = 1152L << 20;
     /// <summary>
-    /// 🧯 53차 — 컷을 띄운 뒤에도 남겨 둘 시스템 커밋 여유. eval53a 컷 렌더 사이 다른 프로그램 몫만으로 표본 간 0.5~1GB 오르내림 +
-    /// 합본 · 측정 ffmpeg(최고 1,116MB)이 컷 꼬리와 겹칠 수 있다 → 2GB(가드 밖 감시기 중단선 800MB 위에 1.2GB).
+    /// 🧯 53차 — 컷을 띄운 뒤에도 남겨 둘 시스템 커밋 여유 2GB(가드 밖 감시기 중단선 800MB 위에 1.2GB).
+    /// 53차 근거: eval53a 컷 렌더 사이 다른 프로그램 몫만으로 표본 간 0.5~1GB 오르내림 + 합본 · 측정 ffmpeg(최고 1,116MB)이 컷 꼬리와 겹칠 수 있다는 가정.
+    /// 🧯 56차 실측(pass55 원장): 합본 · 측정 ffmpeg 이 컷 꼬리와 겹친 경우 0건 · 외부 커밋 변동 최대 +436MB →
+    /// 동시 컷 1개 창 하락이 컷 예산(<see cref="MasterCutCommitBytes"/> 1,152MB)을 넘은 몫(run0 L1 p3 1,273MB)은 외부 변동이며 이 예비분이 받는다 · 값 2GB · 컷 예산 1,152MB 유지.
     /// </summary>
     public const long CommitReserveBytes = 2L << 30;
     /// <summary>CPU 표본 구간 하한 · 상한(초) — 너무 짧으면 잡음, 너무 길면 지금 부하가 아니다.</summary>
