@@ -221,6 +221,9 @@ public sealed class PhotoStoryPromptEvalRealFfmpegTests
         var measureCount = 0;
         long measureTicks = 0;
         var diag = Environment.GetEnvironmentVariable("PFS_EVAL_DIAG") == "1";   // 진단 패스는 제품이 하지 않는 측정 — 시간 표에 섞이지 않게 기본 끔
+        // 🧯 52차 — 옵트인 컷 동시 렌더 상한(커밋 여유가 낮은 PC · 미지정/0 = 앱과 같은 부하 가드). 컷 출력은 같고 시간만 달라진다(원장 머리말에 기록)
+        var cutLimit = int.TryParse(Environment.GetEnvironmentVariable("PFS_EVAL_CUT_LIMIT"), NumberStyles.Integer, Inv, out var cl) && cl > 0 ? cl : 0;
+        if (cutLimit > 0) L("# PFS_EVAL_CUT_LIMIT=" + cutLimit.ToString(Inv) + " (컷 동시 렌더 고정 · 부하 가드 끔 → 시간 열은 기본 실행과 비교 불가)");
         FFmpegVideoStitchService.FfmpegLoudnessProber prober = async (f, measureArgs, c) =>
         {
             var msw = Stopwatch.StartNew();
@@ -267,6 +270,7 @@ public sealed class PhotoStoryPromptEvalRealFfmpegTests
             PrewarmClipProbes = true, PrerenderAtmosphereLayers = true, VideoEdgeDissolve = true,
             CutCacheDir = cutCache,
             DepthMaskProvider = new SidecarDepthMapProvider(string.IsNullOrWhiteSpace(depthDir) ? null : depthDir),
+            CutRenderLimit = cutLimit,
         };
 
         async Task<PhotoStoryViewModel> BuildAsync(PromptSpec p)
@@ -330,6 +334,12 @@ public sealed class PhotoStoryPromptEvalRealFfmpegTests
                 Assert.True(plan.HasValue, tag + ": 프리뷰 예측 없음");
                 Assert.Equal(0, plan!.Value.Unknown);
                 Assert.Equal(plan.Value.Misses, Volatile.Read(ref cutRuns));
+            }
+            else if (plan is { } mp)
+            {
+                // ♻ 52차 — 본 렌더 칩 예측 ↔ 실제 컷 렌더(p1–p3 · r0–r4): 분석 미확정 0 이면 같은 수 · 미확정이 있으면 과대 예측 없음(재렌더 ≤ 예측 재렌더)
+                if (mp.Unknown == 0) Assert.Equal(mp.Misses, Volatile.Read(ref cutRuns));
+                else Assert.InRange(Volatile.Read(ref cutRuns), 0, mp.Misses);
             }
             return (res, res.OutputPath ?? output, sw.Elapsed.TotalSeconds);
         }
@@ -567,6 +577,28 @@ public sealed class PhotoStoryPromptEvalRealFfmpegTests
             foreach (var r in renders)
                 L("  " + r.Tag + " · " + F(r.Sec) + " · " + r.CutRuns.ToString(Inv) + "/" + r.Cards.ToString(Inv) + " · " + (r.Plan is { } pl ? pl.Hits.ToString(Inv) + "/" + pl.Misses.ToString(Inv) : "n/a")
                   + " · " + r.Burn.ToString(Inv) + "/" + r.Bgma.ToString(Inv) + "/" + r.Outro.ToString(Inv) + " · " + string.Join(' ', r.Added.Where(kv => kv.Value > 0).Select(kv => kv.Key + "=" + kv.Value.ToString(Inv))) + " · " + F(r.Cpu, "0") + " · " + F(r.SfxTrim, "0.0") + " · " + r.Measures.ToString(Inv) + "/" + F(r.MeasureSec) + " · " + r.MeasureHits.ToString(Inv));
+
+            // ♻ 52차 — r0–r6 측정 키 정합(효과음 2패스): 오디오 입력이 같은 재렌더(r0 동일 · r1/r2 문구만)는 p1 의 측정을 전부 정확 키로 재사용(측정 0 · 감쇠량 동일),
+            //    BGM 교체(r3)는 정확 키 미적중(재측정 · 힌트 없음), 프리뷰(r5/r6)는 1패스(측정 · 캐시 조회 없음)
+            var p1Row = renders.Single(x => x.Tag == "p1_cf15");
+            L("  [cache] measure keys: p1 " + p1Row.Measures.ToString(Inv) + " measures · trim " + F(p1Row.SfxTrim, "0.0") + " · "
+              + string.Join(" · ", renders.Where(x => x.Tag.StartsWith('r')).Select(x => x.Tag + " " + x.Measures.ToString(Inv) + "/" + x.MeasureHits.ToString(Inv) + " trim " + F(x.SfxTrim, "0.0"))));
+            Assert.True(p1Row.Measures > 0, "p1: 2패스 측정 없음");
+            foreach (var t in new[] { "r0_same", "r1_caption1", "r2_caption_all_tone" })
+            {
+                var row = renders.Single(x => x.Tag == t);
+                Assert.Equal(0, row.Measures);
+                Assert.Equal(p1Row.Measures, row.MeasureHits);
+                Assert.Equal(p1Row.SfxTrim, row.SfxTrim);
+            }
+            var r3Row = renders.Single(x => x.Tag == "r3_bgm_tone");
+            Assert.True(r3Row.Measures > 0, "r3: BGM 교체인데 측정 없음");
+            Assert.Equal(0, r3Row.MeasureHits);
+            foreach (var t in new[] { "r5_preview_caption", "r6_preview_same" })
+            {
+                var row = renders.Single(x => x.Tag == t);
+                Assert.Equal((0, 0), (row.Measures, row.MeasureHits));
+            }
         }
         finally
         {
