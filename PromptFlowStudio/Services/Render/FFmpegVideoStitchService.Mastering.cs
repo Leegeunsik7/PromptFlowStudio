@@ -1393,6 +1393,7 @@ public sealed partial class FFmpegVideoStitchService
     /// <summary>
     /// 💬 48차 — 표시용 자막 타임라인. 자막 i 의 바로 다음 컷(i+1)도 자막이면 i 를 (길이 − 호흡) + 빈 컷(호흡)으로 나눈다 → SRT · ASS 에서 두 자막 사이 쉼 = 호흡.
     /// 마지막 자막 · 다음 컷이 빈 자막 · 줄인 길이가 <see cref="CaptionBreathMinShowSec"/> 미만인 자막은 그대로. 길이 합 · 자막 시작 시각 불변.
+    /// 💬 58차 — 다음 컷이 같은 문구(<see cref="IsSameCaptionText"/>)면 두 컷에 걸쳐 이어지는 한 자막이라 그대로(쉼을 두면 같은 문구가 호흡만큼 꺼졌다 다시 뜬다).
     /// 결과는 컷 인덱스와 어긋나므로 SRT · ASS 기록에만 쓴다(덕킹은 원본 컷 단위 배열). 호흡 ≤ 0 · 비정상 값 · 줄일 자막이 없으면 입력 그대로(같은 참조).
     /// </summary>
     public static IReadOnlyList<SubtitleCut> ApplyCaptionBreath(IReadOnlyList<SubtitleCut> cuts, double breathSec)
@@ -1403,7 +1404,8 @@ public sealed partial class FFmpegVideoStitchService
         for (var i = 0; i < cuts.Count; i++)
         {
             var c = cuts[i];
-            var breathe = i + 1 < cuts.Count && IsShownCaption(c) && IsShownCaption(cuts[i + 1]) && c.DurationSec - breathSec >= CaptionBreathMinShowSec;
+            var breathe = i + 1 < cuts.Count && IsShownCaption(c) && IsShownCaption(cuts[i + 1]) && !IsSameCaptionText(c.Script, cuts[i + 1].Script)
+                          && c.DurationSec - breathSec >= CaptionBreathMinShowSec;
             if (breathe && r is null)
             {
                 r = new List<SubtitleCut>(cuts.Count * 2);
@@ -1422,6 +1424,37 @@ public sealed partial class FFmpegVideoStitchService
 
     // SRT · ASS 에 실제로 찍히는 자막(문구 있음 · 길이 > 0) — BuildSrt / BuildKineticAss 와 같은 판정
     private static bool IsShownCaption(SubtitleCut c) => !string.IsNullOrWhiteSpace(c.Script) && c.DurationSec > 0 && double.IsFinite(c.DurationSec);
+
+    /// <summary>
+    /// 💬 58차 — 화면에 같은 글자로 찍히는 문구인지(서수 비교 · 앞뒤 공백 무시 · 공백/줄바꿈 연속은 구분자 1개로 봄 · 할당 없음).
+    /// 균형 줄바꿈(<see cref="BalanceCaptionLines"/>)으로 줄 나눔만 달라진 같은 문구도 같다고 본다. 띄어쓰기 유무(<c>"정밀 제어"</c> ↔ <c>"정밀제어"</c>)는 다른 문구.
+    /// </summary>
+    public static bool IsSameCaptionText(string? a, string? b)
+    {
+        if (a is null || b is null) return false;
+        int i = SkipCaptionSpace(a, 0), j = SkipCaptionSpace(b, 0);
+        while (i < a.Length && j < b.Length)
+        {
+            bool wa = char.IsWhiteSpace(a[i]), wb = char.IsWhiteSpace(b[j]);
+            if (wa || wb)
+            {
+                if (wa != wb) return false;
+                i = SkipCaptionSpace(a, i);
+                j = SkipCaptionSpace(b, j);
+                continue;
+            }
+            if (a[i] != b[j]) return false;
+            i++;
+            j++;
+        }
+        return SkipCaptionSpace(a, i) == a.Length && SkipCaptionSpace(b, j) == b.Length;
+    }
+
+    private static int SkipCaptionSpace(string s, int i)
+    {
+        while (i < s.Length && char.IsWhiteSpace(s[i])) i++;
+        return i;
+    }
 
     private static string CollapseWhitespace(string s)
     {
