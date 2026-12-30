@@ -1274,6 +1274,17 @@ public sealed partial class FFmpegVideoStitchService
         return "{\\fad(" + ms + "," + outMs + ")\\move(" + x + "," + (y + KineticSlideUp).ToString(inv) + "," + x + "," + y.ToString(inv) + ",0," + ms + ")}";
     }
 
+    /// <summary>
+    /// 💬 59차 — 같은 문구 이어짐(바로 앞 컷이 같은 문구 · <see cref="IsSameCaptionText"/>)의 둘째 이후 자막 태그: 등장 페이드인 · 슬라이드업 없이
+    /// 안착 위치(<see cref="KineticOverrideTag()"/> 의 <c>\move</c> 끝점 = <c>\pos</c>)에 그대로 찍는다. <paramref name="fadeOut"/> = 이어짐의 끝에서 <see cref="KineticFadeOutMs"/> 퇴장 페이드.
+    /// </summary>
+    public static string KineticHoldTag(bool fadeOut)
+    {
+        var inv = CultureInfo.InvariantCulture;
+        var outMs = fadeOut ? KineticFadeOutMs.ToString(inv) : "0";
+        return "{\\fad(0," + outMs + ")\\pos(" + (AssPlayResX / 2).ToString(inv) + "," + (AssPlayResY - CaptionMarginV).ToString(inv) + ")}";
+    }
+
     /// <summary>ASS 타임코드 <c>H:MM:SS.cc</c>(센티초 반올림 · 음수 0).</summary>
     public static string FormatAssTime(double seconds)
     {
@@ -1288,6 +1299,9 @@ public sealed partial class FFmpegVideoStitchService
     /// <summary>
     /// 💬 모션 자막 ASS 본문 — 타임라인은 <see cref="SubtitleGeneratorService.BuildSrt"/> 와 같은 규칙(앞 컷 길이 누적 · 빈 문구 컷은 시간만 소비).
     /// 스타일은 <see cref="BuildSubtitleForceStyle"/> 와 같은 값(하단 중앙 · 흰 글씨 · 반투명 다크 박스). 자막이 없으면 빈 문자열.
+    /// 💬 59차 — 바로 이웃한 두 컷이 같은 문구(58차 쉼 생략과 같은 판정)면 앞 자막은 퇴장 페이드 없이, 뒤 자막은 <see cref="KineticHoldTag"/> 로 이어 찍는다
+    /// (종전: 컷 경계에서 0.15초 꺼졌다가 0.25초 페이드인 + 슬라이드업으로 다시 뜸). 이어짐 끝 퇴장 페이드는 이어진 표시 길이 합 ≥ <see cref="KineticFadeOutMinSec"/>.
+    /// 이벤트 수 · 시각 · 문구는 종전과 같고, 같은 문구 이웃이 없으면 출력 바이트 동일.
     /// </summary>
     public static string BuildKineticAss(IReadOnlyList<SubtitleCut> cuts, string fontFamily)
     {
@@ -1295,14 +1309,25 @@ public sealed partial class FFmpegVideoStitchService
         var inv = CultureInfo.InvariantCulture;
         var events = new StringBuilder(cuts.Count * 96);
         string tagIn = KineticOverrideTag(fadeOut: false), tagInOut = KineticOverrideTag(fadeOut: true);   // 태그 2종을 한 번만 조립
+        string? holdTag = null, holdOutTag = null;   // 💬 59차 — 같은 문구 이어짐이 있을 때만 조립
         var start = 0.0;
+        var runSec = 0.0;   // 💬 59차 — 같은 문구 이어짐의 누적 표시 길이(이어짐 첫 자막부터)
         for (var i = 0; i < cuts.Count; i++)
         {
             var dur = cuts[i].DurationSec > 0 && double.IsFinite(cuts[i].DurationSec) ? cuts[i].DurationSec : 0;
             var text = AssText(cuts[i].Script);
             if (text.Length > 0 && dur > 0)
+            {
+                var held = i > 0 && IsShownCaption(cuts[i - 1]) && IsSameCaptionText(cuts[i - 1].Script, cuts[i].Script);
+                var holdsOn = i + 1 < cuts.Count && IsShownCaption(cuts[i + 1]) && IsSameCaptionText(cuts[i].Script, cuts[i + 1].Script);
+                runSec = held ? runSec + dur : dur;
+                string tag;
+                if (!held) tag = !holdsOn && dur >= KineticFadeOutMinSec ? tagInOut : tagIn;   // 💬 27차 — 충분히 긴 자막만 퇴장 페이드(이어지면 퇴장 없음)
+                else if (!holdsOn && runSec >= KineticFadeOutMinSec) tag = holdOutTag ??= KineticHoldTag(fadeOut: true);
+                else tag = holdTag ??= KineticHoldTag(fadeOut: false);
                 events.Append("Dialogue: 0,").Append(FormatAssTime(start)).Append(',').Append(FormatAssTime(start + dur)).Append(",Default,,0,0,0,,")
-                      .Append(dur >= KineticFadeOutMinSec ? tagInOut : tagIn).Append(text).Append('\n');   // 💬 27차 — 충분히 긴 자막만 퇴장 페이드
+                      .Append(tag).Append(text).Append('\n');
+            }
             start += dur;
         }
         if (events.Length == 0) return "";
