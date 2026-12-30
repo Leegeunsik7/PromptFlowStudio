@@ -1445,6 +1445,7 @@ public sealed partial class FFmpegVideoStitchService
     /// 마지막 자막 · 다음 컷이 빈 자막 · 줄인 길이가 <see cref="CaptionBreathMinShowSec"/> 미만인 자막은 그대로. 길이 합 · 자막 시작 시각 불변.
     /// 💬 58차 — 다음 컷이 같은 문구(<see cref="IsSameCaptionText"/>)면 두 컷에 걸쳐 이어지는 한 자막이라 그대로(쉼을 두면 같은 문구가 호흡만큼 꺼졌다 다시 뜬다).
     /// 💬 60차 — 줄인 길이에서 읽기 속도가 상한을 넘는 자막(<see cref="FitsCaptionReadingSpeed"/> false)도 그대로(쉼보다 읽을 시간이 먼저 · 그 경계만 쉼 0).
+    /// 💬 61차 — 같은 문구 이어짐(58 · 59차)의 끝 자막은 이어진 표시 길이 합(첫 자막부터 · 쉼 뺀 뒤)으로 읽기 속도를 잰다(종전: 마지막 컷 길이만 — 2.75초 보이는 18자도 1.25초로 재서 쉼 생략).
     /// 결과는 컷 인덱스와 어긋나므로 SRT · ASS 기록에만 쓴다(덕킹은 원본 컷 단위 배열). 호흡 ≤ 0 · 비정상 값 · 줄일 자막이 없으면 입력 그대로(같은 참조).
     /// </summary>
     public static IReadOnlyList<SubtitleCut> ApplyCaptionBreath(IReadOnlyList<SubtitleCut> cuts, double breathSec)
@@ -1452,12 +1453,14 @@ public sealed partial class FFmpegVideoStitchService
         ArgumentNullException.ThrowIfNull(cuts);
         if (!(breathSec > 0) || !double.IsFinite(breathSec)) return cuts;
         List<SubtitleCut>? r = null;
+        var runSec = 0.0;   // 💬 61차 — 같은 문구 이어짐의 누적 표시 길이(BuildKineticAss 59차와 같은 판정 · 이어짐 안에는 쉼이 없어 원본 길이 합)
         for (var i = 0; i < cuts.Count; i++)
         {
             var c = cuts[i];
+            runSec = i > 0 && IsShownCaption(c) && IsShownCaption(cuts[i - 1]) && IsSameCaptionText(cuts[i - 1].Script, c.Script) ? runSec + c.DurationSec : c.DurationSec;
             var breathe = i + 1 < cuts.Count && IsShownCaption(c) && IsShownCaption(cuts[i + 1]) && !IsSameCaptionText(c.Script, cuts[i + 1].Script)
                           && c.DurationSec - breathSec >= CaptionBreathMinShowSec
-                          && FitsCaptionReadingSpeed(c.Script, c.DurationSec - breathSec);   // 💬 60차
+                          && FitsCaptionReadingSpeed(c.Script, runSec - breathSec);   // 💬 60차 · 61차 이어짐 합
             if (breathe && r is null)
             {
                 r = new List<SubtitleCut>(cuts.Count * 2);
