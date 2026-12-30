@@ -1416,6 +1416,12 @@ public sealed partial class FFmpegVideoStitchService
     public const double CaptionBreathMinShowSec = KineticFadeOutMinSec;
 
     /// <summary>
+    /// 💬 62차 — 같은 문구 이어짐(58 · 59차)의 끝 컷이 쉼을 뺀 뒤 남겨야 하는 최소 길이(초) = 퇴장 페이드 길이(<see cref="KineticFadeOutMs"/>).
+    /// 이어짐 끝 자막의 최소 표시 길이(<see cref="CaptionBreathMinShowSec"/>)는 이어진 길이 합으로 재고, 꼬리 컷에는 퇴장 페이드만 담기면 된다.
+    /// </summary>
+    public const double CaptionBreathHoldTailMinSec = KineticFadeOutMs / 1000.0;
+
+    /// <summary>
     /// 💬 60차 — 호흡을 뺀 뒤의 읽기 속도 상한(공백 · 줄바꿈 제외 글자/초). 한글이 섞인 문구 = <see cref="CaptionBreathMaxCpsHangul"/>, 그 외 = <see cref="CaptionBreathMaxCpsLatin"/>
     /// (언어 카탈로그 <c>GlobalLanguageCatalog</c> 한국어 · 영어 MaxCps 와 같은 값 — 균형 줄바꿈의 라틴 1줄 상한 <see cref="KineticLatinLineChars"/> 도 같은 표).
     /// </summary>
@@ -1446,6 +1452,8 @@ public sealed partial class FFmpegVideoStitchService
     /// 💬 58차 — 다음 컷이 같은 문구(<see cref="IsSameCaptionText"/>)면 두 컷에 걸쳐 이어지는 한 자막이라 그대로(쉼을 두면 같은 문구가 호흡만큼 꺼졌다 다시 뜬다).
     /// 💬 60차 — 줄인 길이에서 읽기 속도가 상한을 넘는 자막(<see cref="FitsCaptionReadingSpeed"/> false)도 그대로(쉼보다 읽을 시간이 먼저 · 그 경계만 쉼 0).
     /// 💬 61차 — 같은 문구 이어짐(58 · 59차)의 끝 자막은 이어진 표시 길이 합(첫 자막부터 · 쉼 뺀 뒤)으로 읽기 속도를 잰다(종전: 마지막 컷 길이만 — 2.75초 보이는 18자도 1.25초로 재서 쉼 생략).
+    /// 💬 62차 — 최소 표시 길이도 이어진 표시 길이 합으로 재고(<see cref="BuildKineticAss"/> 이어짐 끝 퇴장 페이드와 같은 합 · 같은 덧셈 순서), 꼬리 컷은
+    /// <see cref="CaptionBreathHoldTailMinSec"/> 만 남으면 된다(종전: 꼬리 컷 길이로만 재서 2.9초 보이는 자막도 꼬리 0.9초면 쉼 생략). 사진 스토리 컷(≥ 1.5초)은 결과 불변.
     /// 결과는 컷 인덱스와 어긋나므로 SRT · ASS 기록에만 쓴다(덕킹은 원본 컷 단위 배열). 호흡 ≤ 0 · 비정상 값 · 줄일 자막이 없으면 입력 그대로(같은 참조).
     /// </summary>
     public static IReadOnlyList<SubtitleCut> ApplyCaptionBreath(IReadOnlyList<SubtitleCut> cuts, double breathSec)
@@ -1453,14 +1461,20 @@ public sealed partial class FFmpegVideoStitchService
         ArgumentNullException.ThrowIfNull(cuts);
         if (!(breathSec > 0) || !double.IsFinite(breathSec)) return cuts;
         List<SubtitleCut>? r = null;
-        var runSec = 0.0;   // 💬 61차 — 같은 문구 이어짐의 누적 표시 길이(BuildKineticAss 59차와 같은 판정 · 이어짐 안에는 쉼이 없어 원본 길이 합)
+        // 💬 61차 · 62차 — 같은 문구 이어짐에서 이 컷 앞까지의 표시 길이 합(이어짐 아님 = 0). BuildKineticAss 59차와 같은 판정 · 같은 덧셈 순서
+        //   (이어짐 안에는 쉼이 없어 원본 길이 합 + 쉼 뺀 꼬리 = 그 함수가 이어짐 끝 퇴장 페이드를 재는 runSec).
+        var heldSec = 0.0;
         for (var i = 0; i < cuts.Count; i++)
         {
             var c = cuts[i];
-            runSec = i > 0 && IsShownCaption(c) && IsShownCaption(cuts[i - 1]) && IsSameCaptionText(cuts[i - 1].Script, c.Script) ? runSec + c.DurationSec : c.DurationSec;
+            var held = i > 0 && IsShownCaption(c) && IsShownCaption(cuts[i - 1]) && IsSameCaptionText(cuts[i - 1].Script, c.Script);
+            heldSec = held ? heldSec + cuts[i - 1].DurationSec : 0;
+            var tailSec = c.DurationSec - breathSec;
+            var shownSec = heldSec + tailSec;   // 쉼 뺀 뒤 화면에 이어 보이는 길이(이어짐 아님 = tailSec)
             var breathe = i + 1 < cuts.Count && IsShownCaption(c) && IsShownCaption(cuts[i + 1]) && !IsSameCaptionText(c.Script, cuts[i + 1].Script)
-                          && c.DurationSec - breathSec >= CaptionBreathMinShowSec
-                          && FitsCaptionReadingSpeed(c.Script, runSec - breathSec);   // 💬 60차 · 61차 이어짐 합
+                          && tailSec >= (held ? CaptionBreathHoldTailMinSec : CaptionBreathMinShowSec)   // 💬 62차 — 이어짐 꼬리 컷은 퇴장 페이드 길이만
+                          && shownSec >= CaptionBreathMinShowSec                                          // 💬 62차 — 최소 표시 길이도 이어진 길이로
+                          && FitsCaptionReadingSpeed(c.Script, shownSec);                                 // 💬 60차 · 61차 이어짐 합
             if (breathe && r is null)
             {
                 r = new List<SubtitleCut>(cuts.Count * 2);

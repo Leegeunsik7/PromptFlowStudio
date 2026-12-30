@@ -211,8 +211,8 @@ public sealed class PhotoStorySixtyFirstPassTests : IDisposable
         // 빈 컷이 끼면 이어짐이 아님 → 뒤 자막 단독 1.5초로 판정
         SubtitleCut[] broken = [new(1.5, a), new(1.5, ""), new(1.5, a), new(1.5, b)];
         Assert.Same(broken, FFmpegVideoStitchService.ApplyCaptionBreath(broken, breath));
-        // 이어짐 마지막 컷이 최소 표시 길이 미만이면 종전대로 그대로(0.9 − 0.25 < 1.0)
-        SubtitleCut[] tail = [new(2.0, a), new(0.9, a), new(1.5, Short)];
+        // 이어짐 마지막 컷이 너무 짧으면 그대로 — 62차부터 꼬리 하한은 퇴장 페이드 길이(0.35 − 0.25 < 0.15 · 종전 사례 2.0 + 0.9초는 62차 테스트로 옮김)
+        SubtitleCut[] tail = [new(2.0, a), new(0.35, a), new(1.5, Short)];
         Assert.Same(tail, FFmpegVideoStitchService.ApplyCaptionBreath(tail, breath));
     }
 
