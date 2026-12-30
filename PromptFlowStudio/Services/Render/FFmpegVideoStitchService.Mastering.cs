@@ -1416,9 +1416,35 @@ public sealed partial class FFmpegVideoStitchService
     public const double CaptionBreathMinShowSec = KineticFadeOutMinSec;
 
     /// <summary>
+    /// 💬 60차 — 호흡을 뺀 뒤의 읽기 속도 상한(공백 · 줄바꿈 제외 글자/초). 한글이 섞인 문구 = <see cref="CaptionBreathMaxCpsHangul"/>, 그 외 = <see cref="CaptionBreathMaxCpsLatin"/>
+    /// (언어 카탈로그 <c>GlobalLanguageCatalog</c> 한국어 · 영어 MaxCps 와 같은 값 — 균형 줄바꿈의 라틴 1줄 상한 <see cref="KineticLatinLineChars"/> 도 같은 표).
+    /// </summary>
+    public const double CaptionBreathMaxCpsHangul = 12, CaptionBreathMaxCpsLatin = 17;
+
+    /// <summary>
+    /// 💬 60차 — <paramref name="script"/> 를 <paramref name="showSec"/> 초 보여 줄 때 읽기 속도(공백 제외 글자/초)가 상한 이하인지(할당 없음 · 빈 문구 = true · 길이 ≤ 0 · 비정상 = false).
+    /// 57차부터 🎯 목표 길이 숏폼은 톤과 무관하게 쉼을 두는데, 🏢 신뢰 톤의 문장형 자막(18자 안팎)이 1.5~1.7초 컷에 오면 쉼 0.25초가 읽을 시간을 깎아 상한을 넘긴다.
+    /// </summary>
+    public static bool FitsCaptionReadingSpeed(string? script, double showSec)
+    {
+        if (string.IsNullOrWhiteSpace(script)) return true;
+        if (!(showSec > 0) || !double.IsFinite(showSec)) return false;
+        var chars = 0;
+        var hangul = false;
+        foreach (var ch in script)
+        {
+            if (char.IsWhiteSpace(ch)) continue;
+            chars++;
+            if (ch is >= '가' and <= '힣') hangul = true;
+        }
+        return chars <= (hangul ? CaptionBreathMaxCpsHangul : CaptionBreathMaxCpsLatin) * showSec + 1e-9;
+    }
+
+    /// <summary>
     /// 💬 48차 — 표시용 자막 타임라인. 자막 i 의 바로 다음 컷(i+1)도 자막이면 i 를 (길이 − 호흡) + 빈 컷(호흡)으로 나눈다 → SRT · ASS 에서 두 자막 사이 쉼 = 호흡.
     /// 마지막 자막 · 다음 컷이 빈 자막 · 줄인 길이가 <see cref="CaptionBreathMinShowSec"/> 미만인 자막은 그대로. 길이 합 · 자막 시작 시각 불변.
     /// 💬 58차 — 다음 컷이 같은 문구(<see cref="IsSameCaptionText"/>)면 두 컷에 걸쳐 이어지는 한 자막이라 그대로(쉼을 두면 같은 문구가 호흡만큼 꺼졌다 다시 뜬다).
+    /// 💬 60차 — 줄인 길이에서 읽기 속도가 상한을 넘는 자막(<see cref="FitsCaptionReadingSpeed"/> false)도 그대로(쉼보다 읽을 시간이 먼저 · 그 경계만 쉼 0).
     /// 결과는 컷 인덱스와 어긋나므로 SRT · ASS 기록에만 쓴다(덕킹은 원본 컷 단위 배열). 호흡 ≤ 0 · 비정상 값 · 줄일 자막이 없으면 입력 그대로(같은 참조).
     /// </summary>
     public static IReadOnlyList<SubtitleCut> ApplyCaptionBreath(IReadOnlyList<SubtitleCut> cuts, double breathSec)
@@ -1430,7 +1456,8 @@ public sealed partial class FFmpegVideoStitchService
         {
             var c = cuts[i];
             var breathe = i + 1 < cuts.Count && IsShownCaption(c) && IsShownCaption(cuts[i + 1]) && !IsSameCaptionText(c.Script, cuts[i + 1].Script)
-                          && c.DurationSec - breathSec >= CaptionBreathMinShowSec;
+                          && c.DurationSec - breathSec >= CaptionBreathMinShowSec
+                          && FitsCaptionReadingSpeed(c.Script, c.DurationSec - breathSec);   // 💬 60차
             if (breathe && r is null)
             {
                 r = new List<SubtitleCut>(cuts.Count * 2);
