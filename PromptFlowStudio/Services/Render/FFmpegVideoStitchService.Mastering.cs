@@ -1312,14 +1312,17 @@ public sealed partial class FFmpegVideoStitchService
         string? holdTag = null, holdOutTag = null;   // 💬 59차 — 같은 문구 이어짐이 있을 때만 조립
         var start = 0.0;
         var runSec = 0.0;   // 💬 59차 — 같은 문구 이어짐의 누적 표시 길이(이어짐 첫 자막부터)
+        var prev = -1;      // 💬 63차 — 바로 앞의 시간을 쓰는 컷(0초 · NaN 컷은 화면에 없어 이웃 판정에서 건너뜀 · ApplyCaptionBreath 와 같은 판정)
         for (var i = 0; i < cuts.Count; i++)
         {
             var dur = cuts[i].DurationSec > 0 && double.IsFinite(cuts[i].DurationSec) ? cuts[i].DurationSec : 0;
+            if (!(dur > 0)) continue;   // 시간 0 컷: 이벤트 없음 · 시각 누적 없음(종전과 같음) · 이어짐을 끊지 않음(63차)
             var text = AssText(cuts[i].Script);
-            if (text.Length > 0 && dur > 0)
+            if (text.Length > 0)
             {
-                var held = i > 0 && IsShownCaption(cuts[i - 1]) && IsSameCaptionText(cuts[i - 1].Script, cuts[i].Script);
-                var holdsOn = i + 1 < cuts.Count && IsShownCaption(cuts[i + 1]) && IsSameCaptionText(cuts[i].Script, cuts[i + 1].Script);
+                var next = NextTimedCut(cuts, i);
+                var held = prev >= 0 && IsShownCaption(cuts[prev]) && IsSameCaptionText(cuts[prev].Script, cuts[i].Script);
+                var holdsOn = next >= 0 && IsShownCaption(cuts[next]) && IsSameCaptionText(cuts[i].Script, cuts[next].Script);
                 runSec = held ? runSec + dur : dur;
                 string tag;
                 if (!held) tag = !holdsOn && dur >= KineticFadeOutMinSec ? tagInOut : tagIn;   // 💬 27차 — 충분히 긴 자막만 퇴장 페이드(이어지면 퇴장 없음)
@@ -1328,6 +1331,7 @@ public sealed partial class FFmpegVideoStitchService
                 events.Append("Dialogue: 0,").Append(FormatAssTime(start)).Append(',').Append(FormatAssTime(start + dur)).Append(",Default,,0,0,0,,")
                       .Append(tag).Append(text).Append('\n');
             }
+            prev = i;
             start += dur;
         }
         if (events.Length == 0) return "";
@@ -1454,6 +1458,8 @@ public sealed partial class FFmpegVideoStitchService
     /// 💬 61차 — 같은 문구 이어짐(58 · 59차)의 끝 자막은 이어진 표시 길이 합(첫 자막부터 · 쉼 뺀 뒤)으로 읽기 속도를 잰다(종전: 마지막 컷 길이만 — 2.75초 보이는 18자도 1.25초로 재서 쉼 생략).
     /// 💬 62차 — 최소 표시 길이도 이어진 표시 길이 합으로 재고(<see cref="BuildKineticAss"/> 이어짐 끝 퇴장 페이드와 같은 합 · 같은 덧셈 순서), 꼬리 컷은
     /// <see cref="CaptionBreathHoldTailMinSec"/> 만 남으면 된다(종전: 꼬리 컷 길이로만 재서 2.9초 보이는 자막도 꼬리 0.9초면 쉼 생략). 사진 스토리 컷(≥ 1.5초)은 결과 불변.
+    /// 💬 63차 — '바로 앞 · 바로 다음 컷'은 시간을 쓰는 컷(길이 &gt; 0 · 유한)끼리 센다. 사이에 낀 0초 · NaN 컷은 화면에 없으므로 이어짐을 끊지 않고 쉼도 막지 않는다
+    /// (종전: 같은 문구 사이 0초 컷 하나로 이어짐이 끊겨 한 화면 자막이 꺼졌다 다시 뜨고, 다른 문구 사이면 쉼 0). <see cref="BuildKineticAss"/> 도 같은 판정. 0초 · NaN 컷이 없으면 결과 불변.
     /// 결과는 컷 인덱스와 어긋나므로 SRT · ASS 기록에만 쓴다(덕킹은 원본 컷 단위 배열). 호흡 ≤ 0 · 비정상 값 · 줄일 자막이 없으면 입력 그대로(같은 참조).
     /// </summary>
     public static IReadOnlyList<SubtitleCut> ApplyCaptionBreath(IReadOnlyList<SubtitleCut> cuts, double breathSec)
@@ -1464,14 +1470,22 @@ public sealed partial class FFmpegVideoStitchService
         // 💬 61차 · 62차 — 같은 문구 이어짐에서 이 컷 앞까지의 표시 길이 합(이어짐 아님 = 0). BuildKineticAss 59차와 같은 판정 · 같은 덧셈 순서
         //   (이어짐 안에는 쉼이 없어 원본 길이 합 + 쉼 뺀 꼬리 = 그 함수가 이어짐 끝 퇴장 페이드를 재는 runSec).
         var heldSec = 0.0;
+        var prev = -1;   // 💬 63차 — 바로 앞의 '시간을 쓰는' 컷(길이 > 0 · 유한). 0초 · NaN 컷은 화면에 없으므로 이웃 판정에서 건너뛴다
         for (var i = 0; i < cuts.Count; i++)
         {
             var c = cuts[i];
-            var held = i > 0 && IsShownCaption(c) && IsShownCaption(cuts[i - 1]) && IsSameCaptionText(cuts[i - 1].Script, c.Script);
-            heldSec = held ? heldSec + cuts[i - 1].DurationSec : 0;
+            if (!IsTimedCut(c))
+            {
+                r?.Add(c);   // 시간 0 컷은 그대로 통과(이어짐 누적 · 이웃 관계 불변)
+                continue;
+            }
+            var held = prev >= 0 && IsShownCaption(c) && IsShownCaption(cuts[prev]) && IsSameCaptionText(cuts[prev].Script, c.Script);
+            heldSec = held ? heldSec + cuts[prev].DurationSec : 0;
+            prev = i;
+            var next = NextTimedCut(cuts, i);
             var tailSec = c.DurationSec - breathSec;
             var shownSec = heldSec + tailSec;   // 쉼 뺀 뒤 화면에 이어 보이는 길이(이어짐 아님 = tailSec)
-            var breathe = i + 1 < cuts.Count && IsShownCaption(c) && IsShownCaption(cuts[i + 1]) && !IsSameCaptionText(c.Script, cuts[i + 1].Script)
+            var breathe = next >= 0 && IsShownCaption(c) && IsShownCaption(cuts[next]) && !IsSameCaptionText(c.Script, cuts[next].Script)
                           && tailSec >= (held ? CaptionBreathHoldTailMinSec : CaptionBreathMinShowSec)   // 💬 62차 — 이어짐 꼬리 컷은 퇴장 페이드 길이만
                           && shownSec >= CaptionBreathMinShowSec                                          // 💬 62차 — 최소 표시 길이도 이어진 길이로
                           && FitsCaptionReadingSpeed(c.Script, shownSec);                                 // 💬 60차 · 61차 이어짐 합
@@ -1492,7 +1506,18 @@ public sealed partial class FFmpegVideoStitchService
     }
 
     // SRT · ASS 에 실제로 찍히는 자막(문구 있음 · 길이 > 0) — BuildSrt / BuildKineticAss 와 같은 판정
-    private static bool IsShownCaption(SubtitleCut c) => !string.IsNullOrWhiteSpace(c.Script) && c.DurationSec > 0 && double.IsFinite(c.DurationSec);
+    private static bool IsShownCaption(SubtitleCut c) => !string.IsNullOrWhiteSpace(c.Script) && IsTimedCut(c);
+
+    // 💬 63차 — 타임라인에서 시간을 쓰는 컷(길이 > 0 · 유한). 아니면 BuildSrt / BuildKineticAss 가 길이 0 으로 세는 컷(문구가 있어도 화면에 없음)
+    private static bool IsTimedCut(SubtitleCut c) => c.DurationSec > 0 && double.IsFinite(c.DurationSec);
+
+    // 💬 63차 — i 뒤에서 처음 만나는 시간을 쓰는 컷의 인덱스(없으면 -1). 0초 · NaN 컷 뒤의 자막이 화면에서는 바로 이웃이다
+    private static int NextTimedCut(IReadOnlyList<SubtitleCut> cuts, int i)
+    {
+        for (var j = i + 1; j < cuts.Count; j++)
+            if (IsTimedCut(cuts[j])) return j;
+        return -1;
+    }
 
     /// <summary>
     /// 💬 58차 — 화면에 같은 글자로 찍히는 문구인지(서수 비교 · 앞뒤 공백 무시 · 공백/줄바꿈 연속은 구분자 1개로 봄 · 할당 없음).
