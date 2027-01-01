@@ -183,6 +183,33 @@ public static class PhotoStoryStylePresets
         }
     }
 
+    /// <summary>
+    /// 🎛 68차 — <see cref="Apply"/> 와 같은 적용 + 바뀐 카드 내역. 65~67차부터 반환 수에는 🎬 영상 카드의 휩 팬 키 변경(🏢 정리 · 🎬 CF 휩 팬 자리 기입 · 자리 밖 정리)도
+    /// 들어가는데, 화면 문구는 그 수를 모두 '사진 컷 모션' 으로 적었다(7장 · 2번째 영상에 남은 휩 팬 → 사진 컷은 그대로인데 '사진 컷 모션 1장 조정').
+    /// 영상 카드 키 변경은 곧 합본 경계 전환(0.3초 + 효과음 · 예상 길이 0.3초)의 추가/정리이므로 따로 센다. 카드 · 토글에 적는 값은 <see cref="Apply"/> 와 같다.
+    /// </summary>
+    public static PhotoStoryStyleApplyResult ApplyDetailed(PhotoStoryProject project, PhotoStoryStylePreset preset)
+    {
+        ArgumentNullException.ThrowIfNull(project);
+        var cards = project.Cards;
+        var before = new bool[cards.Count];
+        for (var i = 0; i < before.Length; i++) before[i] = cards[i].IsVideo && IsWhipKey(cards[i].MotionKey);
+        var moved = Apply(project, preset);
+        int video = 0, added = 0, cleared = 0;
+        for (var i = 0; i < before.Length && i < cards.Count; i++)
+        {
+            if (!cards[i].IsVideo) continue;
+            var now = IsWhipKey(cards[i].MotionKey);
+            if (now == before[i]) continue;
+            video++;
+            if (i == 0) continue;   // 첫 카드의 휩 팬 키는 전환이 아니다(전환 = 2번째 이후 진입 경계)
+            if (now) added++; else cleared++;
+        }
+        return new PhotoStoryStyleApplyResult(moved, Math.Max(0, moved - video), added, cleared);
+    }
+
+    private static bool IsWhipKey(string? key) => string.Equals(key, CinematicMotionPresets.WhipPan.Key, StringComparison.OrdinalIgnoreCase);
+
     /// <summary>현재 토글 조합이 일치하는 프리셋(모션 배치는 보지 않음) — 없으면 <see cref="PhotoStoryStylePreset.Custom"/>.</summary>
     public static PhotoStoryStylePreset Detect(PhotoStoryProject project)
     {
@@ -278,6 +305,12 @@ public static class PhotoStoryStylePresets
         return changed;
     }
 }
+
+/// <summary>
+/// 🎛 68차 — 스타일 프리셋 적용 내역. <paramref name="Moved"/> = <see cref="PhotoStoryStylePresets.Apply"/> 반환 수(바뀐 카드 전체) ·
+/// <paramref name="PhotoMoved"/> = 그중 사진 컷 · <paramref name="VideoWhipAdded"/>/<paramref name="VideoWhipCleared"/> = 2번째 이후 🎬 영상 카드에 생긴/없어진 휩 팬 전환 수.
+/// </summary>
+public readonly record struct PhotoStoryStyleApplyResult(int Moved, int PhotoMoved, int VideoWhipAdded, int VideoWhipCleared);
 
 /// <summary>✨ 스토리 리듬 자동 배치 결과 —카드별 모션·길이 · 휩 팬 전환이 걸리는 카드(진입 경계) · 효과음/아웃트로 권장값.</summary>
 public sealed record PhotoStoryRhythmPlan(string[] MotionKeys, double[] DurationsSec, int[] WhipCutIndices, bool TransitionSfx, bool BrandOutro);

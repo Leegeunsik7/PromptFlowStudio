@@ -446,10 +446,14 @@ public sealed class PhotoStoryViewModel : IDisposable
     public bool ApplyStylePreset(PhotoStoryStylePreset preset)
     {
         if (IsBusy || preset == PhotoStoryStylePreset.Custom) return false;
-        var moved = PhotoStoryStylePresets.Apply(Project, preset);
+        // 🎛 68차 — 영상 카드의 휩 팬 전환 추가/정리는 '사진 컷 모션' 수에서 빼고 따로 적는다(사진만 있는 세트 = 종전 문구)
+        var applied = PhotoStoryStylePresets.ApplyDetailed(Project, preset);
         Commit();
+        var inv = CultureInfo.InvariantCulture;
         SetStatus(PhotoStoryStylePresets.LabelOf(preset) + " 스타일 적용"
-                  + (moved > 0 ? " · 사진 컷 모션 " + moved.ToString(CultureInfo.InvariantCulture) + "장 조정" : "")
+                  + (applied.PhotoMoved > 0 ? " · 사진 컷 모션 " + applied.PhotoMoved.ToString(inv) + "장 조정" : "")
+                  + (applied.VideoWhipAdded > 0 ? " · 영상 컷 휩 팬 전환 추가 " + applied.VideoWhipAdded.ToString(inv) + "곳" : "")
+                  + (applied.VideoWhipCleared > 0 ? " · 영상 컷 휩 팬 전환 정리 " + applied.VideoWhipCleared.ToString(inv) + "곳" : "")
                   + " · 예상 " + EstimatedSeconds.ToString("0.0", CultureInfo.InvariantCulture) + "초");
         Raise();
         return true;
