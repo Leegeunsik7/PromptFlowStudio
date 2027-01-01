@@ -361,7 +361,8 @@ public sealed class PhotoStoryViewModel : IDisposable
     {
         // ✨ 46차 — 지금 스타일(🏢 기업 신뢰형 · 🖼 미니멀 = 오버슈트 · 휩 팬 없음)과 🎯 목표 길이를 리듬 배치에 넘긴다(그 외 · 목표 0 = 종전 배치)
         Project.TargetSeconds = PhotoStoryComposer.ClampTargetSeconds(Project.TargetSeconds);
-        var plan = PhotoStoryComposer.ArrangeRhythm(Count, ActiveStylePreset, Project.TargetSeconds);
+        // 🏢 64차 — 영상 카드 표지도 넘겨 🏢 오빗 · 패럴랙스 교차를 프리셋처럼 사진 컷끼리만 센다(영상 카드 없음 = 종전)
+        var plan = PhotoStoryComposer.ArrangeRhythm(Count, ActiveStylePreset, Project.TargetSeconds, PhotoStoryComposer.VideoCardMask(Project.Cards));
         PhotoStoryComposer.ApplyRhythm(Project.Cards, plan);
         Project.TransitionSfx = plan.TransitionSfx;
         Project.BrandOutro = plan.BrandOutro;

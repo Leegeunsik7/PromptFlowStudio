@@ -535,21 +535,32 @@ public static class PhotoStoryComposer
     ///     (<see cref="FitDurationsToBody"/> — 1.5~4.5초 클램프 · 남는 몫은 클램프되지 않은 컷에 재분배 · 24fps 프레임 정렬). 0 · 비유한 = 종전 길이.
     ///     (45차 원장: "15초 CF" 6컷 → 예상 17.6초 · 실측 17.58초)
     /// </summary>
-    public static PhotoStoryRhythmPlan ArrangeRhythm(int count, PhotoStoryStylePreset tone, double targetSec)
+    public static PhotoStoryRhythmPlan ArrangeRhythm(int count, PhotoStoryStylePreset tone, double targetSec) => ArrangeRhythm(count, tone, targetSec, null);
+
+    /// <summary>
+    /// 🏢 64차 — <paramref name="videoCards"/>[i] = true 인 자리는 🎬 영상 카드. 🏢 기업 신뢰형의 오빗 · 패럴랙스 교차를 프리셋(ApplyStableMotions — 사진 컷끼리만 센다)과 같이
+    /// 사진 컷끼리만 세고, 길이(오빗 3.0 · 패럴랙스 2.5초)도 그 사진의 궤적을 따른다. 영상 카드 자리는 종전 자리별 키 · 길이 그대로(영상 카드 모션은 컷 렌더에 쓰이지 않는다).
+    /// 63차까지는 카드 번호로 교차해 영상 카드 뒤 사진부터 프리셋과 반대 궤적 · 길이가 되어, 같은 🏢 요청이 '스타일 → 리듬 배치' · '리듬 배치 → 스타일' 순서에 따라 다른 컷이 됐다.
+    /// null · 영상 카드 없음 = 종전과 같은 결과. 다른 톤(사용자 지정 · CF · 미니멀)은 이 값을 쓰지 않는다.
+    /// </summary>
+    public static PhotoStoryRhythmPlan ArrangeRhythm(int count, PhotoStoryStylePreset tone, double targetSec, IReadOnlyList<bool>? videoCards)
     {
         var n = Math.Clamp(count, 0, MaxPhotos);
         var keys = new string[n];
         var durs = new double[n];
         var whips = new List<int>(n / RhythmWhipEvery + 1);
         var develop = 0;
+        var photo = 0;   // 🏢 64차 — 사진 컷 순번(영상 카드는 세지 않음)
         var calm = tone is PhotoStoryStylePreset.CorporateTrust or PhotoStoryStylePreset.MinimalOriginal;
         for (var i = 0; i < n; i++)
         {
             if (tone == PhotoStoryStylePreset.CorporateTrust)
             {
                 // 🏢 프리셋(ApplyStableMotions)과 같은 교차 — 길이는 자리별 리듬(오프닝 3.0 · 엔딩 3.5 · 오빗 3.0 · 패럴랙스 2.5)
-                keys[i] = i % 2 == 0 ? CinematicMotionPresets.Orbit.Key : CinematicMotionPresets.Parallax.Key;
-                durs[i] = i == 0 ? OpeningSec : i == n - 1 ? EndingSec : i % 2 == 0 ? OrbitSec : ParallaxSec;
+                var video = videoCards is not null && i < videoCards.Count && videoCards[i];
+                var orbit = (video ? i : photo++) % 2 == 0;
+                keys[i] = orbit ? CinematicMotionPresets.Orbit.Key : CinematicMotionPresets.Parallax.Key;
+                durs[i] = i == 0 ? OpeningSec : i == n - 1 ? EndingSec : orbit ? OrbitSec : ParallaxSec;
                 continue;
             }
             if (i == 0)
@@ -566,6 +577,15 @@ public static class PhotoStoryComposer
         if (n > 0 && targetSec > 0 && double.IsFinite(targetSec))
             FitDurationsToBody(durs, targetSec - BrandOutro.DurationSec + whips.Count * MotionFilterCompiler.WhipPanTransitionSec);   // 계획은 아웃트로 ON(BrandOutro: n > 0)
         return new PhotoStoryRhythmPlan(keys, durs, whips.ToArray(), TransitionSfx: whips.Count > 0, BrandOutro: n > 0);
+    }
+
+    /// <summary>🏢 64차 — 카드별 🎬 영상 카드 여부(리듬 배치의 영상 카드 표지 입력).</summary>
+    public static bool[] VideoCardMask(IReadOnlyList<PhotoStoryCard> cards)
+    {
+        ArgumentNullException.ThrowIfNull(cards);
+        var mask = new bool[cards.Count];
+        for (var i = 0; i < mask.Length; i++) mask[i] = cards[i].IsVideo;
+        return mask;
     }
 
     /// <summary>
