@@ -16,5 +16,5 @@
 - 덕킹 7.67 dB · 세로 띠 1.25/1.24/1.24(md5 2ab7d72f… = eval48 기준) · SRT 11개 = eval65 바이트 동일 · 원장 113줄 = eval65(시간 · CPU · 커밋 열만 가림 · 1필드 변이 검출 · 원본 차이 27줄)
 - 감시기(-AbortMb 800 · -MaxMinutes 60 · 빌드 전 선기동): 첫 표본 25,090 MB · 전체 최저 19,584 MB(562 s) · testhost 구간 최저 19,821 MB(741 s · eval) · 중단 0 · 표본 1,457 · 컷 ffmpeg 최고 785 MB(n=32) · 그 외 최고 1,110 MB
 ## 다음
-- fef7c65..HEAD 를 origin/master · origin/main 에 push(이 커밋 포함) · 전수 xUnit 2청크는 이번 차수 미실행(지정 범위만) · 직전 전수 잔여(ServiceLifecycleTests 1건 · 유휴 창 재실행) 그대로
+- 59616a0 = origin/master · origin/main(ls-remote 16:36) · 유휴 창 전수 xUnit 2청크(17:07~17:49 · 59616a0 · 빌드 0/0): 청크1 3011/3011(15:13) · 청크2 87/87(21:04) · 중단 0 · ServiceLifecycleTests 단독 4/4 · 40·41차 Ledger 실렌더 6/6(PromptEval · 40·41차는 전수 청크2에선 opt-in 미지정)
 - 사전 여백(14:52:48): 가용 RAM 17,760 MB · 커밋 여유 25,183 MB · VRAM 7,066/8,151 MiB · CPU 94/100/99%(타 세션 QuantumVault 테스트 · 무종료) · testhost/ffmpeg 0개 · dotnet 4개(유휴 MSBuild 노드) · claude 7개
