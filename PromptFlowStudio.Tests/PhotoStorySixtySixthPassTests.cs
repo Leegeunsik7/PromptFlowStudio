@@ -147,10 +147,15 @@ public sealed class PhotoStorySixtySixthPassTests
                     Assert.Equal(Whip, after[i]);
                     if (IsWhip(keys[i])) alreadyWhip++; else added++;
                 }
+                else if (video[i] && IsWhip(keys[i]))
+                {
+                    // 🎬 67차 — 휩 팬 자리 밖 영상 카드에 남은 휩 팬은 자리별 계획 키로 정리된다(66차까지는 유지)
+                    Assert.Equal(plan.MotionKeys[i], after[i]);
+                    staleWhipKept++;
+                }
                 else
                 {
                     Assert.Equal(legacy[i], after[i]);
-                    if (video[i] && IsWhip(keys[i])) staleWhipKept++;
                 }
             }
             Assert.Equal(secs, project.Cards.Select(static c => c.DurationSec).ToArray());
@@ -184,16 +189,17 @@ public sealed class PhotoStorySixtySixthPassTests
         Assert.Equal(new[] { 4 }, plan.WhipCutIndices);
         var moved = PhotoStoryStylePresets.Apply(project, PhotoStoryStylePreset.DynamicCf);
         var after = project.Cards.Select(static c => c.MotionKey).ToArray();
-        // 영상 카드 5장 — 휩 팬 자리(4)는 이미 휩 팬(대소문자 무시)이라 그대로 · 나머지 자리도 그대로(남아 있던 휩 팬 포함)
-        Assert.Equal("WHIP_PAN", after[0]);
-        Assert.Equal(Whip, after[2]);
+        // 영상 카드 5장 — 휩 팬 자리(4)는 이미 휩 팬(대소문자 무시)이라 그대로 · 휩 팬이 아닌 키도 그대로
+        // 🎬 67차 — 휩 팬 자리 밖(0 · 2)에 남아 있던 휩 팬은 자리별 계획 키로 정리(66차까지는 유지 · 전환 자리 { 2, 4 })
+        Assert.Equal(plan.MotionKeys[0], after[0]);
+        Assert.Equal(plan.MotionKeys[2], after[2]);
         Assert.Equal(Orbit, after[3]);
         Assert.Equal("Whip_Pan", after[4]);
         Assert.Equal(MotionFilterCompiler.ZoomOutKey, after[5]);
         Assert.Equal(plan.MotionKeys[1], after[1]);
         Assert.Equal(plan.MotionKeys[6], after[6]);
         Assert.Equal(Enumerable.Range(0, video.Length).Count(i => !string.Equals(keys[i], after[i], StringComparison.OrdinalIgnoreCase)), moved);
-        Assert.Equal(new[] { 2, 4 }, PhotoStoryComposer.WhipCutIndices(project.Cards));
+        Assert.Equal(new[] { 4 }, PhotoStoryComposer.WhipCutIndices(project.Cards));
     }
 
     [Theory]

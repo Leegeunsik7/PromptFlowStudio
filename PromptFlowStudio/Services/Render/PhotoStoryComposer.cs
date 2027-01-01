@@ -246,11 +246,14 @@ public static class PhotoStoryStylePresets
     }
 
     /// <summary>
-    /// 🎬 사진 컷에 스토리 리듬 모션(오프닝 오버슈트 → 오빗·패럴랙스 → 휩 팬 전환 → 줌아웃 엔딩)만 배분 — 길이(비트 스냅 포함)는 유지. 영상 카드는 그대로.
-    /// 🎬 66차 — 단, 리듬 계획의 휩 팬 자리(4번째 자리마다)에 놓인 🎬 영상 카드에는 휩 팬 키를 적는다(CF 리듬 배치가 그 자리에 적는 값).
+    /// 🎬 사진 컷에 스토리 리듬 모션(오프닝 오버슈트 → 오빗·패럴랙스 → 휩 팬 전환 → 줌아웃 엔딩)만 배분 — 길이(비트 스냅 포함)는 유지. 영상 카드는 휩 팬 키만 손댄다.
+    /// 🎬 66차 — 리듬 계획의 휩 팬 자리(4번째 자리마다)에 놓인 🎬 영상 카드에는 휩 팬 키를 적는다(CF 리듬 배치가 그 자리에 적는 값).
     /// 영상 카드 모션 키 중 렌더에 쓰이는 것은 휩 팬뿐이라(합본 진입 경계 0.3초 전환 + 효과음 자리), 65차까지는 휩 팬 자리에 영상 카드가 오면
     /// 🎬 CF 프리셋만으로는 그 전환 포인트가 빠져(7장 · 5번째가 영상 = 전환 0곳) 같은 CF 요청이 '스타일' 과 '리듬 배치' 에서 다른 경계가 됐다.
-    /// 휩 팬 자리가 아닌 영상 카드 키(남아 있던 휩 팬 포함) · 길이 · 영상 카드 없는 세트 = 종전.
+    /// 🎬 67차 — 반대로 휩 팬 자리가 아닌 🎬 영상 카드에 남은 휩 팬 키는 그 자리의 리듬 계획 키(CF 리듬 배치가 그 자리에 적는 값)로 바꾼다.
+    /// 66차까지는 그 키가 남아 계획에 없는 전환(0.3초 + 효과음 · 예상 길이 차감 · 경계 디졸브 제외)이 그 영상 컷 진입에 걸려,
+    /// 같은 CF 요청이 '스타일' 과 '리듬 배치' 에서 다른 경계가 됐다(65차 🏢 정리의 CF 쪽 짝). 이제 CF 프리셋 뒤 전환 자리 = 리듬 계획의 휩 팬 자리.
+    /// 휩 팬이 아닌 영상 카드 키(휩 팬 자리 밖) · 길이 · 영상 카드 없는 세트 = 종전.
     /// </summary>
     private static int ApplyRhythmMotions(List<PhotoStoryCard> cards)
     {
@@ -260,10 +263,11 @@ public static class PhotoStoryStylePresets
         {
             if (cards[i].IsVideo)
             {
-                if (string.Equals(plan.MotionKeys[i], CinematicMotionPresets.WhipPan.Key, StringComparison.Ordinal)
-                    && !string.Equals(cards[i].MotionKey, CinematicMotionPresets.WhipPan.Key, StringComparison.OrdinalIgnoreCase))
+                var slot = string.Equals(plan.MotionKeys[i], CinematicMotionPresets.WhipPan.Key, StringComparison.Ordinal);
+                var whip = string.Equals(cards[i].MotionKey, CinematicMotionPresets.WhipPan.Key, StringComparison.OrdinalIgnoreCase);
+                if (slot != whip)
                 {
-                    cards[i].MotionKey = CinematicMotionPresets.WhipPan.Key;
+                    cards[i].MotionKey = plan.MotionKeys[i];   // 휩 팬 자리 = 휩 팬 키 · 그 밖 = 자리별 계획 키(휩 팬 아님)
                     changed++;
                 }
                 continue;

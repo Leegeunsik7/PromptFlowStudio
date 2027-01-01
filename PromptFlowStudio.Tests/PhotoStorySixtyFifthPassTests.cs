@@ -177,8 +177,10 @@ public sealed class PhotoStorySixtyFifthPassTests
             var video = Mask(pattern);
             var project = Project(video, i => video[i] ? Whip : MotionFilterCompiler.ZoomInKey);
             PhotoStoryStylePresets.Apply(project, preset);
+            // 🎬 67차 — CF 프리셋만은 휩 팬 자리 밖 영상 카드의 휩 팬을 자리별 리듬 계획 키로 정리한다(휩 팬 자리 = 그대로) · 미니멀 · 사용자 지정 = 그대로
+            var plan = PhotoStoryComposer.ArrangeRhythm(video.Length);
             for (var i = 0; i < video.Length; i++)
-                if (video[i]) Assert.Equal(Whip, project.Cards[i].MotionKey);
+                if (video[i]) Assert.Equal(preset == PhotoStoryStylePreset.DynamicCf ? plan.MotionKeys[i] : Whip, project.Cards[i].MotionKey);
         }
     }
 
