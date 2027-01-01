@@ -216,14 +216,28 @@ public static class PhotoStoryStylePresets
         p.HighlightBloom = bloom;
     }
 
-    /// <summary>🏢 사진 컷을 오빗 · 패럴랙스 교차로(2.5D 이중 레이어가 걸리는 안정적 궤적). 영상 카드는 그대로.</summary>
+    /// <summary>
+    /// 🏢 사진 컷을 오빗 · 패럴랙스 교차로(2.5D 이중 레이어가 걸리는 안정적 궤적). 영상 카드는 그대로.
+    /// 🏢 65차 — 단, 🎬 영상 카드에 남은 휩 팬 키는 자리별 키(짝수 자리 오빗 · 홀수 자리 패럴랙스 — 🏢 리듬 배치가 영상 카드 자리에 적는 값)로 바꾼다.
+    /// 영상 카드 모션 키 중 렌더에 쓰이는 것은 휩 팬뿐이다(2번째 이후 = 합본 진입 경계 0.3초 전환 + 효과음 · 예상 길이 차감 · 사진 ↔ 영상 경계 디졸브 제외).
+    /// 64차까지는 CF 리듬 배치가 영상 카드에 적은 휩 팬이 🏢 전환 뒤에도 남아, 휩 팬 없는 톤인데 그 영상 컷 진입에만 전환이 걸리고
+    /// 같은 🏢 요청이 '스타일' 과 '스타일 → 리듬 배치' 에서 다른 경계가 됐다. 휩 팬이 아닌 영상 카드 키 · 길이 · 영상 카드 없는 세트 = 종전.
+    /// </summary>
     private static int ApplyStableMotions(List<PhotoStoryCard> cards)
     {
         var changed = 0;
         var k = 0;
         for (var i = 0; i < cards.Count; i++)
         {
-            if (cards[i].IsVideo) continue;
+            if (cards[i].IsVideo)
+            {
+                if (string.Equals(cards[i].MotionKey, CinematicMotionPresets.WhipPan.Key, StringComparison.OrdinalIgnoreCase))
+                {
+                    cards[i].MotionKey = i % 2 == 0 ? CinematicMotionPresets.Orbit.Key : CinematicMotionPresets.Parallax.Key;
+                    changed++;
+                }
+                continue;
+            }
             var key = k++ % 2 == 0 ? CinematicMotionPresets.Orbit.Key : CinematicMotionPresets.Parallax.Key;
             if (!string.Equals(cards[i].MotionKey, key, StringComparison.OrdinalIgnoreCase)) changed++;
             cards[i].MotionKey = key;
