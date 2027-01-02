@@ -454,6 +454,7 @@ public sealed class PhotoStoryViewModel : IDisposable
                   + (applied.PhotoMoved > 0 ? " · 사진 컷 모션 " + applied.PhotoMoved.ToString(inv) + "장 조정" : "")
                   + (applied.VideoWhipAdded > 0 ? " · 영상 컷 휩 팬 전환 추가 " + applied.VideoWhipAdded.ToString(inv) + "곳" : "")
                   + (applied.VideoWhipCleared > 0 ? " · 영상 컷 휩 팬 전환 정리 " + applied.VideoWhipCleared.ToString(inv) + "곳" : "")
+                  + PhotoStoryStylePresets.KeptWhipNote(preset, Project.Cards)   // 🖼 69차 — 미니멀은 컷 모션을 안 바꾼다: 남은 휩 팬 전환 수를 적는다(없으면 빈 문자열 = 68차 문구)
                   + " · 예상 " + EstimatedSeconds.ToString("0.0", CultureInfo.InvariantCulture) + "초");
         Raise();
         return true;

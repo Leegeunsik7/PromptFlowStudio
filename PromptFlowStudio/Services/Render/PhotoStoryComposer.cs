@@ -210,6 +210,39 @@ public static class PhotoStoryStylePresets
 
     private static bool IsWhipKey(string? key) => string.Equals(key, CinematicMotionPresets.WhipPan.Key, StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// 🖼 69차 — 휩 팬 전환 자리 수(2번째 이후 카드의 휩 팬 키 — <see cref="PhotoStoryComposer.WhipCutIndices"/> 와 같은 규칙) · <paramref name="video"/> = 그중 🎬 영상 카드.
+    /// </summary>
+    public static int CountWhipTransitions(IReadOnlyList<PhotoStoryCard> cards, out int video)
+    {
+        ArgumentNullException.ThrowIfNull(cards);
+        var total = 0;
+        video = 0;
+        for (var i = 1; i < cards.Count; i++)
+        {
+            if (!IsWhipKey(cards[i].MotionKey)) continue;
+            total++;
+            if (cards[i].IsVideo) video++;
+        }
+        return total;
+    }
+
+    /// <summary>
+    /// 🖼 69차 — 프리셋 적용 뒤 상태 문구에 붙이는 '남은 휩 팬 전환' 조각. 🖼 미니멀 원본형은 컷 모션을 바꾸지 않아(<see cref="Apply"/> 반환 0)
+    /// 앞서 CF · 리듬 배치가 적은 휩 팬 전환(0.3초 + 효과음 · 예상 길이 차감)이 사진 컷 · 🎬 영상 컷에 그대로 남는데, 68차까지 문구는 '스타일 적용 · 예상 N초' 뿐이었다
+    /// (효과를 끈다는 프리셋인데 전환이 남은 것을 알 수 없음). 남은 자리가 있을 때만 ' · 컷 모션 유지 — 휩 팬 전환 N곳(영상 컷 V곳)' 을 돌려준다.
+    /// 🏢 · 🎬 CF 는 모션을 다시 배치하므로(전환 추가/정리는 68차 문구) 빈 문자열 · 남은 자리 0 = 빈 문자열(68차 문구 그대로). 카드 · 토글은 읽기만 한다.
+    /// </summary>
+    public static string KeptWhipNote(PhotoStoryStylePreset preset, IReadOnlyList<PhotoStoryCard> cards)
+    {
+        ArgumentNullException.ThrowIfNull(cards);
+        if (preset != PhotoStoryStylePreset.MinimalOriginal) return "";
+        var total = CountWhipTransitions(cards, out var video);
+        if (total <= 0) return "";
+        var inv = CultureInfo.InvariantCulture;
+        return " · 컷 모션 유지 — 휩 팬 전환 " + total.ToString(inv) + "곳" + (video > 0 ? "(영상 컷 " + video.ToString(inv) + "곳)" : "");
+    }
+
     /// <summary>현재 토글 조합이 일치하는 프리셋(모션 배치는 보지 않음) — 없으면 <see cref="PhotoStoryStylePreset.Custom"/>.</summary>
     public static PhotoStoryStylePreset Detect(PhotoStoryProject project)
     {
